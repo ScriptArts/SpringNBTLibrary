@@ -336,7 +336,8 @@ Cuboid { min_x, min_y, min_z, max_x, max_y, max_z }
 - `size_x` `size_y` `size_z`は64ビット整数で返す。両端が`i32`の下限と上限なら4294967296になる（C#とJavaは`long`、Rustは`i64`）
 - `volume`が64ビット整数に収まらなければ`INVALID_ARGUMENT`。Rustの`volume`は`Result`を返す
 - `positions`は、座標が`i32`の上限に達していても桁あふれせずに終わる
-- TypeScriptの`number`は小数や32ビットを超える値も持てる。そのままでは別のブロックを指すので、座標を受け取る`world`のメソッドは`i32`に収まる整数でない値を`INVALID_ARGUMENT`にする
+- `offset`などの座標の計算は、結果が`i32`に収まらなければ`INVALID_ARGUMENT`にする。Rustの`offset`は`Result`を返す
+- TypeScriptの`number`とPythonの`int`は32ビットを超える値も持てる。小数も含めて、そのままでは別のブロックを指すので、座標を受け取るメソッドは`i32`に収まる整数でない値を`INVALID_ARGUMENT`にする。Pythonは`__index__`を持つ整数の型（NumPyの整数など）を`int`に直して受け付け、`bool`は受け付けない
 
 `positions()`の並びは**Y、Z、Xの順**とし、Xをいちばん内側で動かす。
 Xはチャンク内で連続するので、同じセクションに続けてアクセスできる。

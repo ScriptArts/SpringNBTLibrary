@@ -28,6 +28,7 @@ def to_float64(value) -> float:
     try:
         return float(value)
     except OverflowError:
+        # 収まらない大きさの整数は、符号に合わせた無限大にする
         if value > 0:
             return _INFINITY
 

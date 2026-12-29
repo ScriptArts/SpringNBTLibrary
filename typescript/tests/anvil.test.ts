@@ -7,6 +7,8 @@
  */
 
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import {
   chmodSync,
   chownSync,
@@ -27,6 +29,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -46,7 +49,9 @@ import {
   SECTOR_SIZE,
 } from "../src/anvil/index.js";
 import { NbtByteArray, NbtCompound, NbtInt, NbtString } from "../src/nbt/index.js";
-import { canSyncDirectory, recordReplacements } from "./fsCalls.js";
+import { canSyncDirectory, recordReplacements, withPatchedFs } from "./fsCalls.js";
+import { makeFifo, withFifoRelease } from "./fifo.js";
+import { renameRetry } from "../src/anvil/files.js";
 import { decompressChunk } from "../src/anvil/regionFile.js";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
@@ -2088,6 +2093,7 @@ test("RegionFile: i32の外の座標になるリージョンも、optimizeで詰
 
     // このリージョンのチャンクはi32の座標で指せないので、どの操作も担当外になる
     assert.deepEqual(region.chunkPositions(), []);
+    // 読む操作と書く操作のすべてを試す
     for (const call of [
       () => region.hasChunk(0, 0),
       () => region.timestamp(2147483647, 0),
@@ -2145,5 +2151,473 @@ test("RegionFile: 1GiBを超える長さを宣言するチャンクは、読む�
 
   withWorkDir((work) => {
     assertErrorCode(() => readLz4(work, payload), ErrorCode.LimitExceeded);
+  });
+});
+
+/** パスに通常のファイルでないものを置き、この環境で作れなければfalseを返す */
+type Place = (path: string) => boolean;
+
+/** シンボリックリンクを作り、作れない環境ではfalseを返す */
+function tryLink(target: string, path: string, type: "file" | "dir"): boolean {
+  try {
+    symlinkSync(target, path, type);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 通常のファイルでないものの種類と、置き方の一覧
+ * `pipe`と`folder`にはリンク先にするFIFOとフォルダを作る
+ */
+function notRegularFiles(work: string): Array<[string, Place]> {
+  const pipe = join(work, "pipe");
+  const folder = join(work, "folder");
+  mkdirSync(folder);
+  const hasPipe = makeFifo(pipe);
+
+  return [
+    ["フォルダ", (path) => mkdirSync(path, { recursive: true }) !== undefined],
+    ["フォルダへのリンク", (path) => tryLink(folder, path, "dir")],
+    ["FIFO", (path) => makeFifo(path)],
+    ["FIFOへのリンク", (path) => hasPipe && tryLink(pipe, path, "file")],
+    ["自分を指すリンク", (path) => tryLink(path, path, "file")],
+    // /dev/nullはWindowsに無いので、FIFOを作れる環境でだけ確かめる
+    ["デバイスへのリンク", (path) => hasPipe && tryLink("/dev/null", path, "file")],
+  ];
+}
+
+/** 置いたものを開いて止まる実装でも、テストが終わるようにして処理する */
+function guardFifo(path: string, action: () => void): void {
+  // FIFOでなければ開いても止まらない
+  // 自分を指すリンクは種類を調べられないので、FIFOでないとする
+  let isPipe = false;
+
+  try {
+    isPipe = statSync(path).isFIFO();
+  } catch {
+    isPipe = false;
+  }
+
+  if (isPipe) {
+    withFifoRelease(path, action);
+    return;
+  }
+
+  action();
+}
+
+test("RegionFile: .mcaの場所が通常のファイルでなければ、読むときも書くときもIOになる", () => {
+  withWorkDir((work) => {
+    // 種類ごとに、別のフォルダのr.0.0.mcaの場所へ置く
+    for (const [index, [label, place]] of notRegularFiles(work).entries()) {
+      const directory = join(work, `case${index}`);
+      mkdirSync(directory);
+      const path = join(directory, "r.0.0.mca");
+
+      // この環境で作れない種類は確かめない
+      if (!place(path)) {
+        continue;
+      }
+
+      guardFifo(path, () => {
+        assertErrorCode(() => RegionFile.open(path), ErrorCode.Io);
+        assertErrorCode(() => RegionFile.open(path, RegionFileMode.ReadWrite), ErrorCode.Io);
+        const folder = RegionFolder.open(directory, RegionFileMode.ReadWrite);
+
+        // 読む操作も書く操作も、開くところで失敗する
+        for (const call of [
+          () => folder.hasChunk(0, 0),
+          () => folder.readChunk(0, 0),
+          () => folder.region(0, 0),
+          () => folder.writeChunk(0, 0, sampleChunk(0, 0)),
+          () => folder.deleteChunk(0, 0),
+        ]) {
+          assertErrorCode(call, ErrorCode.Io);
+        }
+
+        // 一覧はフォルダの場合と同じく、名前だけで数える
+        assert.deepEqual(folder.regionPositions(), [new RegionPos(0, 0)], label);
+        assert.equal(folder.cachedRegionCount, 0, label);
+        folder.close();
+      });
+    }
+  });
+});
+
+test("RegionFile: 開いたあとで.mcaの場所がFIFOになったら、止まらずにIOになる", (context) => {
+  withWorkDir((work) => {
+    const path = makeTwoChunkRegion(work);
+    const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+    region.writeChunk(2, 0, sampleChunk(2, 0));
+    const folder = RegionFolder.open(work, RegionFileMode.ReadWrite);
+    folder.region(0, 0);
+    unlinkSync(path);
+
+    // FIFOを作れない環境では確かめられない
+    if (!makeFifo(path)) {
+      context.skip();
+      return;
+    }
+
+    withFifoRelease(path, () => {
+      assertErrorCode(() => region.flush(), ErrorCode.Io);
+      // 変更の無いリージョンは、変える前に弾く
+      assertErrorCode(() => folder.writeChunk(2, 0, sampleChunk(2, 0)), ErrorCode.Io);
+    });
+
+    assert.ok(statSync(path).isFIFO());
+    assert.deepEqual(readdirSync(work), ["r.0.0.mca"]);
+    unlinkSync(path);
+    region.close();
+    folder.close();
+    assert.equal(readXPos(RegionFile.open(path), 2, 0), 2);
+  });
+});
+
+test("RegionFile: .mccの場所が通常のファイルでなければ、読むときも書くときもIOになる", () => {
+  withWorkDir((work) => {
+    // 種類ごとに、内部と外部のチャンクを持つリージョンの.mccを置き換える
+    for (const [index, [label, place]] of notRegularFiles(work).entries()) {
+      const directory = join(work, `case${index}`);
+      mkdirSync(directory);
+      const path = makeRegion(directory);
+      const external = join(directory, "c.0.0.mcc");
+      const before = readFileSync(path);
+      unlinkSync(external);
+
+      // この環境で作れない種類は確かめない
+      if (!place(external)) {
+        continue;
+      }
+
+      guardFifo(external, () => {
+        const reader = RegionFile.open(path, RegionFileMode.ReadWrite);
+        assertErrorCode(() => reader.readChunkRaw(0, 0), ErrorCode.Io);
+        assertErrorCode(() => reader.optimize(), ErrorCode.Io);
+
+        // .mccを書く変更も、要らなくなった.mccを消す変更も、書き出せない
+        for (const change of [
+          (region: RegionFile) => region.writeChunkRaw(0, 0, rawChunk(externalBytes(2))),
+          (region: RegionFile) => region.writeChunk(0, 0, sampleChunk(0, 0)),
+          (region: RegionFile) => region.deleteChunk(0, 0),
+        ]) {
+          const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+          change(region);
+          assertErrorCode(() => region.flush(), ErrorCode.Io);
+          assertSameBytes(readFileSync(path), before);
+          assert.ok(lstatSync(external, { throwIfNoEntry: false }) !== undefined, label);
+        }
+      });
+    }
+  });
+});
+
+test("RegionFile: リンク先の無い.mccのリンクは、要らなくなれば消す", (context) => {
+  withWorkDir((work) => {
+    const path = makeRegion(work);
+    const external = join(work, "c.0.0.mcc");
+    unlinkSync(external);
+
+    // リンクを作れない環境では確かめられない
+    if (!tryLink(join(work, "nowhere"), external, "file")) {
+      context.skip();
+      return;
+    }
+
+    const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+    assertErrorCode(() => region.readChunkRaw(0, 0), ErrorCode.MalformedData);
+    region.deleteChunk(0, 0);
+    region.flush();
+    assert.equal(lstatSync(external, { throwIfNoEntry: false }), undefined);
+  });
+});
+
+test("RegionFolder: フォルダに一時ファイルを作れないリージョンは、変える前にIOになる", (context) => {
+  withWorkDir((work) => {
+    const directory = join(work, "region");
+    mkdirSync(directory);
+    const path = makeTwoChunkRegion(directory);
+    const folder = RegionFolder.open(directory, RegionFileMode.ReadWrite, 1);
+    const before = folder.region(0, 0)!.toBytes();
+
+    // 権限による制限が効かない環境では確かめられない
+    if (!restrict(directory, 0o555, () => !canCreateIn(directory))) {
+      context.skip();
+      return;
+    }
+
+    try {
+      // 既にあるファイルは書き込めても、置き換えに使う一時ファイルを作れない
+      assert.ok(canWrite(path));
+      assertErrorCode(() => folder.writeChunk(2, 0, sampleChunk(2, 0)), ErrorCode.Io);
+      assertErrorCode(() => folder.deleteChunk(1, 0), ErrorCode.Io);
+      // 消すチャンクが無ければ確かめない
+      assert.equal(folder.deleteChunk(5, 0), false);
+      assertSameBytes(folder.region(0, 0)!.toBytes(), before);
+      // ファイルの無いリージョンも同じ
+      assertErrorCode(() => folder.writeChunk(32, 0, sampleChunk(32, 0)), ErrorCode.Io);
+      // 変更が溜まらないので、ほかのリージョンは読める
+      assert.equal(folder.readChunk(0, 0)!.getInt("xPos"), 0);
+      folder.flush();
+    } finally {
+      chmodSync(directory, 0o755);
+    }
+
+    folder.writeChunk(2, 0, sampleChunk(2, 0));
+    folder.close();
+    assert.deepEqual(readdirSync(directory), ["r.0.0.mca"]);
+  });
+});
+
+test("RegionFolder: 置き換え先のフォルダに空の一時ファイルを作って、すぐに消す", () => {
+  withWorkDir((work) => {
+    const path = makeTwoChunkRegion(work);
+    const folder = RegionFolder.open(work, RegionFileMode.ReadWrite);
+    folder.region(0, 0);
+    const created: string[] = [];
+    const open = fs.openSync;
+    let deny = true;
+
+    withPatchedFs(
+      {
+        openSync: (target, flags, mode) => {
+          // 一時ファイルを作る呼び出しだけを記録し、指定があれば失敗させる
+          if (String(target).endsWith(".tmp")) {
+            created.push(String(target));
+
+            // 権限が無いフォルダでの失敗を作る
+            if (deny) {
+              throw Object.assign(new Error("denied"), { code: "EACCES" });
+            }
+          }
+
+          return open(target, flags, mode);
+        },
+      },
+      () => {
+        assertErrorCode(() => folder.writeChunk(2, 0, sampleChunk(2, 0)), ErrorCode.Io);
+        deny = false;
+        folder.writeChunk(2, 0, sampleChunk(2, 0));
+      },
+    );
+
+    assert.equal(created.length, 2);
+    // 一時ファイルは、置き換えのときと同じ形の名前で、毎回違う
+    for (const temporary of created) {
+      assert.match(temporary.slice(path.length), /^\.[0-9a-f]{8}\.tmp$/);
+      assert.ok(temporary.startsWith(path));
+    }
+    assert.notEqual(created[0], created[1]);
+    assert.deepEqual(readdirSync(work), ["r.0.0.mca"]);
+    folder.close();
+  });
+});
+
+test("RegionFolder: リンクのリージョンは、リンク先のフォルダに一時ファイルを作れるかを確かめる", (context) => {
+  withWorkDir((work) => {
+    const store = join(work, "store");
+    const directory = join(work, "region");
+    mkdirSync(store);
+    mkdirSync(directory);
+    renameSync(makeTwoChunkRegion(directory), join(store, "data.mca"));
+
+    // リンクを作れないか、権限による制限が効かない環境では確かめられない
+    if (!tryLink(join("..", "store", "data.mca"), join(directory, "r.0.0.mca"), "file")
+        || !restrict(store, 0o555, () => !canCreateIn(store))) {
+      context.skip();
+      return;
+    }
+
+    const folder = RegionFolder.open(directory, RegionFileMode.ReadWrite);
+
+    try {
+      assertErrorCode(() => folder.writeChunk(2, 0, sampleChunk(2, 0)), ErrorCode.Io);
+    } finally {
+      chmodSync(store, 0o755);
+    }
+
+    folder.close();
+  });
+});
+
+test("RegionFile: 直接開いたリージョンは、フォルダに書けなくても書き出すまで失敗しない", (context) => {
+  withWorkDir((work) => {
+    const path = makeTwoChunkRegion(work);
+    const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+
+    // 権限による制限が効かない環境では確かめられない
+    if (!restrict(work, 0o555, () => !canCreateIn(work))) {
+      context.skip();
+      return;
+    }
+
+    try {
+      region.writeChunk(2, 0, sampleChunk(2, 0));
+      assertErrorCode(() => region.flush(), ErrorCode.Io);
+    } finally {
+      chmodSync(work, 0o755);
+    }
+
+    region.close();
+  });
+});
+
+/**
+ * 名前の変更の試し直しを、OSの判定を差し替えて実行する
+ * `.mca`への名前の変更は、`failures`回だけ`code`の例外にする
+ */
+function withFailingRename(
+  windows: boolean,
+  failures: number,
+  code: string,
+  action: () => void,
+): { attempts: number; delays: number[] } {
+  const result = { attempts: 0, delays: [] as number[] };
+  const rename = fs.renameSync;
+  const isWindows = renameRetry.isWindows;
+  const wait = renameRetry.wait;
+  renameRetry.isWindows = () => windows;
+  renameRetry.wait = (milliseconds) => {
+    result.delays.push(milliseconds);
+  };
+
+  try {
+    withPatchedFs(
+      {
+        renameSync: (from, to) => {
+          // リージョンへの名前の変更だけを数える
+          if (String(to).endsWith(".mca")) {
+            result.attempts += 1;
+
+            // 指定の回数までは、ほかのプロセスが開いているときの失敗を作る
+            if (result.attempts <= failures) {
+              throw Object.assign(new Error("held"), { code });
+            }
+          }
+
+          rename(from, to);
+        },
+      },
+      action,
+    );
+  } finally {
+    renameRetry.isWindows = isWindows;
+    renameRetry.wait = wait;
+  }
+
+  return result;
+}
+
+test("RegionFile: Windowsでは、開かれていて失敗した名前の変更を待ってやり直す", () => {
+  // アクセス拒否はEPERM、共有違反とロック違反はEBUSYになる
+  for (const code of ["EPERM", "EBUSY"]) {
+    withWorkDir((work) => {
+      const path = makeTwoChunkRegion(work);
+      const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+      region.writeChunk(2, 0, sampleChunk(2, 0));
+
+      const result = withFailingRename(true, 6, code, () => region.flush());
+
+      assert.deepEqual(result, { attempts: 7, delays: [10, 20, 40, 80, 160, 320] }, code);
+      region.close();
+      assert.equal(readXPos(RegionFile.open(path), 2, 0), 2);
+    });
+  }
+});
+
+test("RegionFile: やり直しても失敗する名前の変更は、7回でIOになる", () => {
+  withWorkDir((work) => {
+    const path = makeTwoChunkRegion(work);
+    const before = readFileSync(path);
+    const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+    region.writeChunk(2, 0, sampleChunk(2, 0));
+
+    const result = withFailingRename(true, 100, "EPERM", () => {
+      assertErrorCode(() => region.flush(), ErrorCode.Io);
+    });
+
+    assert.deepEqual(result, { attempts: 7, delays: [10, 20, 40, 80, 160, 320] });
+    assertSameBytes(readFileSync(path), before);
+    assert.deepEqual(readdirSync(work), ["r.0.0.mca"]);
+    region.close();
+  });
+});
+
+test("RegionFile: Windows以外と、ほかの種類の失敗では、名前の変更をやり直さない", () => {
+  withWorkDir((work) => {
+    const path = makeTwoChunkRegion(work);
+    const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+    region.writeChunk(2, 0, sampleChunk(2, 0));
+
+    // ほかのOSでの失敗と、開かれていることが原因でない失敗は、1回で知らせる
+    for (const [windows, code] of [[false, "EPERM"], [false, "EBUSY"], [true, "EACCES"], [true, "ENOSPC"]] as const) {
+      const result = withFailingRename(windows, 1, code, () => {
+        assertErrorCode(() => region.flush(), ErrorCode.Io);
+      });
+      assert.deepEqual(result, { attempts: 1, delays: [] }, `${windows} ${code}`);
+    }
+
+    region.close();
+  });
+});
+
+test("RegionFile: 試し直しの待ち時間は、指定の時間だけ止まる", () => {
+  const started = performance.now();
+  renameRetry.wait(30);
+  // タイマーの粗い環境でも落ちないよう、少し短い時間と比べる
+  assert.ok(performance.now() - started >= 20);
+  assert.equal(renameRetry.isWindows(), process.platform === "win32");
+});
+
+test("RegionFile: ほかのプロセスが置き換え先を短い間開いていても、flushは成功する", async (context) => {
+  // 開いているファイルを置き換えられないのは、Windowsだけ
+  if (process.platform !== "win32") {
+    context.skip();
+    return;
+  }
+
+  const work = makeWorkDir();
+
+  try {
+    const path = makeTwoChunkRegion(work);
+    const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+    region.writeChunk(2, 0, sampleChunk(2, 0));
+    // 削除を許さずに開いて知らせ、100ミリ秒で閉じる
+    const script =
+      "$held = [System.IO.File]::Open($env:SPRINGNBT_HELD, 'Open', 'Read', 'ReadWrite'); " +
+      "[Console]::Out.WriteLine('ready'); [Console]::Out.Flush(); " +
+      "Start-Sleep -Milliseconds 100; $held.Close()";
+    const holder = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
+      env: { ...process.env, SPRINGNBT_HELD: path },
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    const exited = once(holder, "exit");
+
+    // 開けずに終わった場合は、知らせを待ち続けない
+    const first = await Promise.race([once(holder.stdout, "data").then(() => "ready"), exited.then(() => "exit")]);
+    assert.equal(first, "ready");
+    region.flush();
+    await exited;
+    region.close();
+    assert.equal(readXPos(RegionFile.open(path), 2, 0), 2);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+});
+
+test("RegionFolder: 開いておく数が1以上の整数でなければINVALID_ARGUMENT", () => {
+  withWorkDir((work) => {
+    const bad: unknown[] = [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "8", null, true, 8n, Symbol("8")];
+
+    // 型の合わない値は、型を偽って渡す
+    for (const value of bad) {
+      const open = () => RegionFolder.open(work, RegionFileMode.ReadWrite, value as number);
+      assertErrorCode(open, ErrorCode.InvalidArgument);
+    }
+
+    assert.equal(RegionFolder.open(work, RegionFileMode.ReadWrite, 1).maxCachedRegions, 1);
+    assert.equal(RegionFolder.open(work, RegionFileMode.ReadWrite, undefined).maxCachedRegions, 8);
   });
 });

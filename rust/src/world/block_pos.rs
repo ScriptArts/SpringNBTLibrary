@@ -42,6 +42,7 @@ impl BlockPos {
     ///
     /// ずらした先がi32に収まらなければ[`ErrorCode::InvalidArgument`]
     pub fn offset(&self, dx: i32, dy: i32, dz: i32) -> Result<BlockPos> {
+        // 3軸とも収まる場合だけ、新しい座標を返す
         match (self.x.checked_add(dx), self.y.checked_add(dy), self.z.checked_add(dz)) {
             (Some(x), Some(y), Some(z)) => Ok(BlockPos::new(x, y, z)),
             _ => Err(Error::new(

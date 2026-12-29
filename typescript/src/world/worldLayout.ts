@@ -40,8 +40,10 @@ const L1_DIFFICULTIES: readonly string[] = ["peaceful", "easy", "normal", "hard"
 /**
  * ディレクトリか
  * 権限が無くて調べられない場合はIOになる
+ *
+ * @internal
  */
-function isDirectory(path: string): boolean {
+export function isDirectory(path: string): boolean {
   const info = statEntry(path);
   return info !== undefined && info.isDirectory();
 }
@@ -57,6 +59,11 @@ function leadsUp(target: string, chain: readonly string[]): boolean {
   // 区切りで終わらせて、名前の前半が同じだけのフォルダと区別する
   const prefix = join(target, sep);
   return chain.some((passed) => passed === target || passed.startsWith(prefix));
+}
+
+/** 次元のIDの一部がフォルダの名前になりうるか */
+function isFolderName(part: string): boolean {
+  return part !== "" && part !== "." && part !== "..";
 }
 
 /** 次元の中身にあたるフォルダを直接持つか */
@@ -78,10 +85,15 @@ function childDirectories(directory: string): string[] {
   return entryNames(directory).filter((name) => isDirectory(join(directory, name)));
 }
 
-/** フォルダの実体のパス */
+/**
+ * フォルダの実体のパス
+ *
+ * 大文字小文字を区別しないファイルシステムでも比べられるよう、実際の綴りに直す
+ */
 function realPath(directory: string): string {
   try {
-    return realpathSync(directory);
+    // realpathSyncはリンク先に書かれた綴りをそのまま返すので、OSの関数を使う
+    return realpathSync.native(directory);
   } catch (error) {
     throw new SpringNbtError(ErrorCode.Io, `dimensionsを走査できない: ${directory}`, { cause: error });
   }
@@ -128,6 +140,7 @@ function collectDimensions(directory: string, prefix: string, chain: string[], f
 function walkDimension(worldDirectory: string, names: readonly string[]): string | undefined {
   let current = join(worldDirectory, "dimensions");
 
+  // dimensions/が無ければ、データパックの次元は無い
   if (!isDirectory(current)) {
     return undefined;
   }
@@ -143,6 +156,7 @@ function walkDimension(worldDirectory: string, names: readonly string[]): string
 
     current = join(current, name);
 
+    // 途中にフォルダでないものがあれば、その次元は無い
     if (!isDirectory(current)) {
       return undefined;
     }
@@ -262,14 +276,20 @@ export class WorldLayout {
     }
 
     const colon = dimensionId.indexOf(":");
+    const namespaceName = dimensionId.slice(0, colon);
     const parts = dimensionId.slice(colon + 1).split("/");
+
+    // 一覧に出ない形のIDは、フォルダを調べる前に無いものとする
+    if (namespaceName.includes("/") || ![namespaceName, ...parts].every(isFolderName)) {
+      return false;
+    }
 
     // 次元の中身のフォルダは次元のパスにならない
     if (parts.some((part) => DIMENSION_CONTENTS.includes(part))) {
       return false;
     }
 
-    const directory = walkDimension(worldDirectory, [dimensionId.slice(0, colon), ...parts]);
+    const directory = walkDimension(worldDirectory, [namespaceName, ...parts]);
     return directory !== undefined && holdsDimension(directory);
   }
 

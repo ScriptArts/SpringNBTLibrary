@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Net.Sockets;
 using SpringNBTLibrary.Anvil;
 using SpringNBTLibrary.Nbt;
 using SpringNBTLibrary.World;
@@ -2257,42 +2256,6 @@ public class WorldBehaviorTests
     // FIFOとソケット
     // ------------------------------------------------------------------
 
-    /// <summary>FIFOを作る
-    /// 作れない環境ではfalse</summary>
-    private static bool MakeFifo(string path)
-    {
-        if (OperatingSystem.IsWindows())
-        {
-            return false;
-        }
-
-        using Process process = Process.Start("mkfifo", new[] { path });
-        process.WaitForExit();
-        return process.ExitCode == 0;
-    }
-
-    /// <summary>別のスレッドで処理して、時間内に終わることを確かめる
-    /// FIFOを開くと、書き手が現れるまで止まるため</summary>
-    private static void WithinTimeout(Action action)
-    {
-        Exception? failure = null;
-        Thread worker = new Thread(() =>
-        {
-            try
-            {
-                action();
-            }
-            catch (Exception error)
-            {
-                failure = error;
-            }
-        }) { IsBackground = true };
-        worker.Start();
-
-        Assert.True(worker.Join(TimeSpan.FromSeconds(10)));
-        Assert.Null(failure);
-    }
-
     [Fact]
     public void FIFOとソケットは通常のファイルとみなさない()
     {
@@ -2309,23 +2272,20 @@ public class WorldBehaviorTests
             player.SetInt("Health", 20);
             NbtIo.WriteFile(Path.Combine(players, "a.dat"), new NamedTag("", player));
 
-            if (!MakeFifo(Path.Combine(players, "pipe.dat")) || !MakeFifo(Path.Combine(data, "pipe.dat"))
-                || !MakeFifo(Path.Combine(dimensionData, "pipe.dat")))
+            // FIFOを作れない環境では確かめられない
+            if (!SpecialFiles.MakeFifo(Path.Combine(players, "pipe.dat")) || !SpecialFiles.MakeFifo(Path.Combine(data, "pipe.dat"))
+                || !SpecialFiles.MakeFifo(Path.Combine(dimensionData, "pipe.dat")))
             {
                 return;
             }
 
             File.CreateSymbolicLink(Path.Combine(players, "link.dat"), Path.Combine(players, "pipe.dat"));
 
-            // ソケットのパスは長さに上限があるので、短いパスで作ってから移す
-            string shortPath = Path.Combine(Path.GetTempPath(), "s" + Guid.NewGuid().ToString("N")[..8]);
-            using Socket socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-            socket.Bind(new UnixDomainSocketEndPoint(shortPath));
-            File.Move(shortPath, Path.Combine(players, "socket.dat"));
+            Assert.True(SpecialFiles.Make(Path.Combine(players, "socket.dat"), "socket"));
 
             using MinecraftWorld world = MinecraftWorld.Open(root);
 
-            WithinTimeout(() =>
+            SpecialFiles.WithinTimeout(() =>
             {
                 Assert.Equal(new[] { "a" }, world.PlayerIds().ToArray());
                 Assert.Null(world.Player("pipe"));
@@ -2342,12 +2302,572 @@ public class WorldBehaviorTests
     {
         WithTempWorld(root =>
         {
-            if (!MakeFifo(Path.Combine(root, "level.dat")))
+            // FIFOを作れない環境では確かめられない
+            if (!SpecialFiles.MakeFifo(Path.Combine(root, "level.dat")))
             {
                 return;
             }
 
-            WithinTimeout(() => Assert.Equal(ErrorCode.Io, CodeOf(() => MinecraftWorld.Open(root))));
+            SpecialFiles.WithinTimeout(() => Assert.Equal(ErrorCode.Io, CodeOf(() => MinecraftWorld.Open(root))));
         });
+    }
+
+    // ------------------------------------------------------------------
+    // level.datの置き換えのやり直しと後始末
+    // ------------------------------------------------------------------
+
+    /// <summary>ファイルの大きさや空きが足りない場合のような、試し直さない失敗</summary>
+    private static IOException RenameFailure() => new IOException("置き換えられない", unchecked((int)0x80070070));
+
+    /// <summary>置き換えの操作を差し替えて処理する</summary>
+    private static void WithOperations(ReplaceOperations operations, Action body)
+    {
+        RegionFiles.OperationsForTests = operations;
+
+        try
+        {
+            body();
+        }
+        finally
+        {
+            RegionFiles.OperationsForTests = null;
+        }
+    }
+
+    [Fact]
+    public void save_levelもWindowsでは開かれている間だけ試し直す()
+    {
+        WithTempWorld(root =>
+        {
+            MakeNamedWorld(root);
+            using MinecraftWorld world = OpenWritable(root);
+            List<int> waits = new List<int>();
+            ReplaceOperations operations = ReplaceOperations.Default with
+            {
+                IsWindows = true,
+                Wait = waits.Add,
+                Move = (source, destination) =>
+                {
+                    // 2回目の試し直しまで、開かれているものとする
+                    if (waits.Count < 2)
+                    {
+                        throw new IOException("開かれている", unchecked((int)0x80070020));
+                    }
+
+                    File.Move(source, destination, overwrite: true);
+                },
+            };
+
+            WithOperations(operations, () => RenameAndSave(world, "after"));
+
+            Assert.Equal(new[] { 10, 20 }, waits);
+            Assert.Equal("after", LevelNameOf(Path.Combine(root, "level.dat")));
+            Assert.Empty(TemporaryFiles(root));
+        });
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void 読み取り専用の属性を付け直せなくても置き換えの結果は変わらない(bool renameFails)
+    {
+        WithTempWorld(root =>
+        {
+            MakeNamedWorld(root);
+            string level = Path.Combine(root, "level.dat");
+            File.SetAttributes(level, FileAttributes.ReadOnly);
+            using MinecraftWorld world = OpenWritable(root);
+            IOException failure = RenameFailure();
+            int restores = 0;
+            ReplaceOperations operations = ReplaceOperations.Default with
+            {
+                IsWindows = true,
+                Move = (source, destination) =>
+                {
+                    // level.datの置き換えだけを失敗させる
+                    if (renameFails && Path.GetFileName(destination) == "level.dat")
+                    {
+                        throw failure;
+                    }
+
+                    File.Move(source, destination, overwrite: true);
+                },
+                SetAttributes = (path, attributes) =>
+                {
+                    // 属性を外すのは通し、付け直すのを失敗させる
+                    if ((attributes & FileAttributes.ReadOnly) != 0)
+                    {
+                        restores += 1;
+                        throw new UnauthorizedAccessException("付け直せない");
+                    }
+
+                    File.SetAttributes(path, attributes);
+                },
+            };
+
+            Exception? error = null;
+            WithOperations(operations, () => error = Record.Exception(() => RenameAndSave(world, "after")));
+
+            Assert.Equal(1, restores);
+
+            // 置き換えに失敗した場合は、そのエラーが残り、内容は前のまま
+            if (renameFails)
+            {
+                Assert.Equal(ErrorCode.Io, Assert.IsType<SpringNbtException>(error).Code);
+                Assert.Same(failure, error!.InnerException);
+                Assert.Equal("before", LevelNameOf(level));
+            }
+            else
+            {
+                Assert.Null(error);
+                Assert.Equal("after", LevelNameOf(level));
+            }
+
+            Assert.Empty(TemporaryFiles(root));
+            File.SetAttributes(level, FileAttributes.Normal);
+        });
+    }
+
+    [Fact]
+    public void save_levelはlevel_datが無くてもlevel_dat_oldがフォルダならIOになる()
+    {
+        WithTempWorld(root =>
+        {
+            MakeNamedWorld(root);
+            using MinecraftWorld world = OpenWritable(root);
+            File.Delete(Path.Combine(root, "level.dat"));
+            System.IO.Directory.CreateDirectory(Path.Combine(root, "level.dat_old"));
+
+            Assert.Equal(ErrorCode.Io, CodeOf(() => RenameAndSave(world, "after")));
+
+            Assert.False(File.Exists(Path.Combine(root, "level.dat")));
+            Assert.Empty(System.IO.Directory.GetFileSystemEntries(Path.Combine(root, "level.dat_old")));
+            Assert.Empty(TemporaryFiles(root));
+        });
+    }
+
+    [Fact]
+    public void save_chunkの書き込みに失敗すると移すチャンクのキャッシュは変わらない()
+    {
+        WithTempWorld(root =>
+        {
+            MakeWorld(root, (0, 0), (1, 0));
+            // 途中で失敗したときにCloseの例外で隠れないよう、usingにしない
+            MinecraftWorld world = OpenWritable(root);
+            Dimension overworld = world.Dimension("overworld")!;
+            Chunk moved = overworld.Chunk(1, 0)!;
+            moved.SetBlock(1, 0, 1, "minecraft:dirt");
+            // 読んだあとでxPosを書き換えて、別の位置へ移す
+            moved.Raw.SetInt("xPos", 2);
+            BlockRegionFile(RegionPath(root, 0, 0));
+
+            Assert.Equal(ErrorCode.Io, CodeOf(() => overworld.SaveChunk(moved)));
+
+            // 元の位置には同じインスタンスが残り、移した先はキャッシュに置かない
+            Assert.True(moved.IsModified);
+            Assert.Same(moved, overworld.Chunk(1, 0));
+            Assert.Null(overworld.Chunk(2, 0));
+
+            System.IO.Directory.Delete(RegionPath(root, 0, 0));
+            world.Close();
+            Assert.Equal(Block("minecraft:dirt"), SavedBlock(OverworldRegion(root), 1, 0, 1, 0, 1));
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // 次元の一覧とリンク
+    // ------------------------------------------------------------------
+
+    /// <summary>フォルダへのシンボリックリンクを作る
+    /// 作れない環境ではfalse</summary>
+    private static bool LinkDirectory(string path, string target)
+    {
+        try
+        {
+            System.IO.Directory.CreateSymbolicLink(path, target);
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    [Theory]
+    [InlineData("ns")]
+    [InlineData("ns/x")]
+    [InlineData("minecraft")]
+    [InlineData("minecraft/overworld")]
+    [InlineData("minecraft/overworld/data")]
+    public void 調べられない場所を指す次元のリンクは一覧もIOになる(string linked)
+    {
+        WithTempWorld(root =>
+        {
+            string body = Path.Combine(root, "world");
+            MakeDataWorld(body);
+            string locked = Path.Combine(root, "locked");
+            string target = Path.Combine(locked, "target");
+            string link = Path.Combine(body, "dimensions", linked.Replace('/', Path.DirectorySeparatorChar));
+            System.IO.Directory.CreateDirectory(Path.Combine(target, "region"));
+
+            // リンクに置き換える場所は、いったん消す
+            if (System.IO.Directory.Exists(link))
+            {
+                System.IO.Directory.Delete(link, recursive: true);
+            }
+
+            System.IO.Directory.CreateDirectory(Path.GetDirectoryName(link)!);
+
+            // リンクを作れない環境では確かめられない
+            if (!LinkDirectory(link, target))
+            {
+                return;
+            }
+
+            using MinecraftWorld world = MinecraftWorld.Open(body);
+
+            AssertIoWithMode(locked, UnixFileMode.None, () => world.DimensionIds().ToArray());
+        });
+    }
+
+    [Fact]
+    public void 何段もたどる先が調べられないリンクも一覧はIOになる()
+    {
+        WithTempWorld(root =>
+        {
+            string body = Path.Combine(root, "world");
+            WriteLevel(body);
+            // dimensions/ns -> ../../links/hop/../locked/dim、hop -> ../a/b
+            // 実際の先はa/locked/dimで、文字列の上で".."を縮めると無い場所になる
+            string locked = Path.Combine(body, "a", "locked");
+            System.IO.Directory.CreateDirectory(Path.Combine(locked, "dim", "x", "region"));
+            System.IO.Directory.CreateDirectory(Path.Combine(body, "a", "b"));
+            System.IO.Directory.CreateDirectory(Path.Combine(body, "links"));
+            System.IO.Directory.CreateDirectory(Path.Combine(body, "dimensions"));
+
+            // リンクを作れない環境では確かめられない
+            if (!LinkDirectory(Path.Combine(body, "links", "hop"), Path.Combine("..", "a", "b"))
+                || !LinkDirectory(
+                    Path.Combine(body, "dimensions", "ns"),
+                    Path.Combine("..", "links", "hop", "..", "locked", "dim")))
+            {
+                return;
+            }
+
+            using MinecraftWorld world = MinecraftWorld.Open(body);
+
+            // Windowsはリンク先の".."を文字列の上で縮めるので、権限を変えて確かめるのはほかの環境だけ
+            AssertIoWithMode(locked, UnixFileMode.None, () => world.DimensionIds().ToArray());
+        });
+    }
+
+    [Fact]
+    public void 大文字小文字を変えて上の階層を指すリンクもたどらない()
+    {
+        WithTempWorld(root =>
+        {
+            string body = Path.Combine(root, "world");
+            WriteLevel(body);
+            string space = Path.Combine(body, "dimensions", "ns");
+            System.IO.Directory.CreateDirectory(Path.Combine(space, "real", "region"));
+            System.IO.Directory.CreateDirectory(Path.Combine(space, "a", "b", "region"));
+
+            // 大文字小文字を区別する環境では、リンク先の無いリンクになる
+            if (!LinkDirectory(Path.Combine(space, "loop"), Path.Combine("..", "NS"))
+                || !LinkDirectory(Path.Combine(space, "all"), Path.Combine("..", "..", "DIMENSIONS"))
+                || !LinkDirectory(Path.Combine(space, "up"), Path.Combine("..", "..", "..", "WORLD")))
+            {
+                return;
+            }
+
+            using MinecraftWorld world = MinecraftWorld.Open(body);
+
+            Assert.Equal(new[] { "ns:a/b", "ns:real" }, world.DimensionIds().ToArray());
+            Assert.Null(world.Dimension("ns:loop/real"));
+            Assert.Null(world.Dimension("ns:all/ns/real"));
+            Assert.Null(world.Dimension("ns:up/dimensions/ns/real"));
+        });
+    }
+
+    [Theory]
+    [InlineData("ns:..")]
+    [InlineData("ns:.")]
+    [InlineData("ns:real/")]
+    [InlineData("ns:/real")]
+    [InlineData("ns:real//x")]
+    [InlineData("ns:real/../real")]
+    [InlineData("my:")]
+    [InlineData(":real")]
+    [InlineData("..:real")]
+    [InlineData("a/b:real")]
+    public void 空や点の部分を含むIDは調べる前に無いものとする(string id)
+    {
+        WithTempWorld(root =>
+        {
+            MakeDataWorld(root);
+            string dimensions = Path.Combine(root, "dimensions");
+            using MinecraftWorld world = MinecraftWorld.Open(root);
+
+            Assert.Null(world.Dimension(id));
+
+            // 権限による制限が効かない環境では確かめられない
+            if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+            {
+                return;
+            }
+
+            UnixFileMode original = File.GetUnixFileMode(dimensions);
+            File.SetUnixFileMode(dimensions, UnixFileMode.None);
+
+            try
+            {
+                Assert.Null(world.Dimension(id));
+            }
+            finally
+            {
+                File.SetUnixFileMode(dimensions, original);
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // 長すぎる名前
+    // ------------------------------------------------------------------
+
+    /// <summary>26.2までの形式の、石だけのチャンク</summary>
+    private static NbtCompound OldChunkNbt()
+    {
+        NbtCompound root = ChunkNbt(0, 0, 3955);
+        NbtCompound stone = new NbtCompound();
+        stone.SetString("Name", "minecraft:stone");
+        ((NbtCompound)root.GetList("sections")[0]).GetCompound("block_states").Set("palette", CompoundList(stone));
+        return root;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void 長すぎる名前やプロパティはその場でINVALID_ARGUMENTにする(bool oldFormat)
+    {
+        WithTempWorld(root =>
+        {
+            WriteLevel(root);
+            NbtCompound nbt = ChunkNbt(0, 0);
+
+            // 26.2までの形式は、パレットの形が違う
+            if (oldFormat)
+            {
+                nbt = OldChunkNbt();
+            }
+
+            WriteChunk(root, 0, 0, nbt);
+            using MinecraftWorld world = OpenWritable(root);
+            Dimension dimension = world.Dimension("overworld")!;
+            Chunk chunk = dimension.Chunk(0, 0)!;
+
+            // MUTF-8で65535バイトを超える文字列
+            string name = "minecraft:" + new string('a', 70000);
+            string wide = new string('あ', 22000);
+            BlockState plain = Block("minecraft:dirt");
+            BlockState[] states =
+            {
+                new BlockState(name),
+                plain.With(new string('k', 65536), "v"),
+                plain.With(wide, "v"),
+                plain.With("k", new string('v', 65536)),
+            };
+
+            // どれもチャンクを変えずに失敗する
+            foreach (BlockState state in states)
+            {
+                Assert.Equal(ErrorCode.InvalidArgument, CodeOf(() => dimension.SetBlock(1, 0, 1, state)));
+            }
+
+            Assert.Equal(ErrorCode.InvalidArgument, CodeOf(() => dimension.SetBiome(1, 0, 1, name)));
+            Assert.False(chunk.IsModified);
+            Assert.Single(chunk.Section(0)!.BlockStates!.Palette);
+            Assert.Single(chunk.Section(0)!.Biomes!.Palette);
+
+            // 65535バイトちょうどは置ける
+            BlockState longest = plain.With(new string('k', 65535), new string('v', 65535));
+            dimension.SetBlock(1, 0, 1, longest);
+            dimension.Flush();
+            Assert.Equal(longest, SavedBlock(OverworldRegion(root), 0, 0, 1, 0, 1));
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // 座標の桁あふれ
+    // ------------------------------------------------------------------
+
+    [Theory]
+    // 16倍してintで計算すると、int.MinValue+1になる
+    [InlineData(134217728, int.MinValue + 1)]
+    // 16倍してintで計算すると、2147483633になる
+    [InlineData(-134217729, 2147483633)]
+    public void ブロック座標がintを超えるチャンクでほかの位置の付随データを消さない(int chunk, int wrapped)
+    {
+        NbtCompound nbt = ChunkNbt(chunk, chunk);
+        nbt.Set("block_entities", CompoundList(PositionEntry("minecraft:chest", wrapped, 0, wrapped)));
+        Chunk loaded = Chunk.FromNbt(nbt);
+
+        loaded.SetBlock(1, 0, 1, "minecraft:dirt");
+
+        Assert.Single(loaded.Raw.GetList("block_entities"));
+    }
+
+    [Fact]
+    public void ブロック座標がintに収まるチャンクの端の付随データは消す()
+    {
+        NbtCompound nbt = ChunkNbt(-134217728, -134217728);
+        nbt.Set("block_entities", CompoundList(PositionEntry("minecraft:chest", int.MinValue + 1, 0, int.MinValue + 1)));
+        Chunk loaded = Chunk.FromNbt(nbt);
+
+        loaded.SetBlock(1, 0, 1, "minecraft:dirt");
+
+        Assert.Empty(loaded.Raw.GetList("block_entities"));
+    }
+
+    // ------------------------------------------------------------------
+    // 要素数
+    // ------------------------------------------------------------------
+
+    /// <summary>パレットだけを持つコンテナのNBT</summary>
+    private static NbtCompound SingleValueNbt()
+    {
+        NbtCompound nbt = new NbtCompound();
+        nbt.Set("palette", StringList("minecraft:stone"));
+        return nbt;
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(int.MinValue)]
+    public void 負の要素数はINVALID_ARGUMENT(int count)
+    {
+        NbtString stone = new NbtString("minecraft:stone");
+        NbtCompound withData = SingleValueNbt();
+        withData.SetLongArray("data", Array.Empty<long>());
+
+        Assert.Equal(ErrorCode.InvalidArgument, CodeOf(() => BitStorage.Create(4, count)));
+        Assert.Equal(ErrorCode.InvalidArgument, CodeOf(() => BitStorage.LongCount(4, count)));
+        Assert.Equal(ErrorCode.InvalidArgument, CodeOf(() => BitStorage.FromLongs(Array.Empty<long>(), 4, count)));
+        Assert.Equal(ErrorCode.InvalidArgument, CodeOf(() => PalettedContainer.Filled(stone, count, 4)));
+        Assert.Equal(ErrorCode.InvalidArgument, CodeOf(() => PalettedContainer.FromNbt(SingleValueNbt(), count, 4)));
+        Assert.Equal(ErrorCode.InvalidArgument, CodeOf(() => PalettedContainer.FromNbt(withData, count, 4)));
+        // 引数の誤りは、NBTの中身より先に調べる
+        Assert.Equal(ErrorCode.InvalidArgument, CodeOf(() => PalettedContainer.FromNbt(new NbtCompound(), count, 4)));
+    }
+
+    [Fact]
+    public void 要素数0のコンテナは作れる()
+    {
+        PalettedContainer empty = PalettedContainer.Filled(new NbtString("minecraft:stone"), 0, 4);
+
+        Assert.Equal(0, empty.EntryCount);
+        Assert.Equal(0, PalettedContainer.FromNbt(SingleValueNbt(), 0, 4).EntryCount);
+        Assert.Empty(BitStorage.Create(4, 0).ToLongs());
+    }
+
+    /// <summary>配列を確保できないものとして処理する
+    /// 大きなメモリを実際には使わない</summary>
+    private static void WithoutMemory(Action body)
+    {
+        BitStorage.AllocatorForTests = _ => throw new OutOfMemoryException();
+
+        try
+        {
+            body();
+        }
+        finally
+        {
+            BitStorage.AllocatorForTests = null;
+        }
+    }
+
+    [Fact]
+    public void 配列を確保できなければINVALID_ARGUMENT()
+    {
+        NbtString stone = new NbtString("minecraft:stone");
+        NbtString dirt = new NbtString("minecraft:dirt");
+        NbtCompound two = new NbtCompound();
+        two.Set("palette", StringList("minecraft:stone", "minecraft:dirt"));
+        two.SetLongArray("data", new long[4]);
+        BitStorage existing = BitStorage.Create(4, 64);
+        PalettedContainer filled = PalettedContainer.Filled(stone, int.MaxValue, 4);
+        PalettedContainer single = PalettedContainer.FromNbt(SingleValueNbt(), int.MaxValue, 4);
+
+        WithoutMemory(() =>
+        {
+            Assert.Equal(ErrorCode.InvalidArgument, CodeOf(() => BitStorage.Create(31, int.MaxValue)));
+            Assert.Equal(ErrorCode.InvalidArgument, CodeOf(() => existing.Resize(5)));
+            Assert.Equal(ErrorCode.InvalidArgument, CodeOf(() => PalettedContainer.FromNbt(two, 64, 4)));
+            // 寛容モードの詰め直しでも同じ
+            Assert.Equal(
+                ErrorCode.InvalidArgument,
+                CodeOf(() => BitStorage.FromLongs(new long[4], 4, 64, lenient: true).Resize(5)));
+            Assert.Equal(ErrorCode.InvalidArgument, CodeOf(() => filled.Set(0, dirt)));
+            Assert.Equal(ErrorCode.InvalidArgument, CodeOf(() => single.Set(0, dirt)));
+        });
+
+        // 失敗したコンテナは、元のまま使える
+        Assert.Equal(new NbtTag[] { stone }, filled.Palette);
+        Assert.Equal(0, filled.BitsPerEntry);
+        Assert.False(filled.IsModified);
+        Assert.Equal(new NbtTag[] { stone }, single.Palette);
+    }
+
+    // ------------------------------------------------------------------
+    // 渡したタグの複製
+    // ------------------------------------------------------------------
+
+    /// <summary>ブロックのパレットの要素</summary>
+    private static NbtCompound Entry(string id)
+    {
+        NbtCompound entry = new NbtCompound();
+        entry.SetString("id", id);
+        return entry;
+    }
+
+    [Fact]
+    public void filledとfillとsetに渡したタグを書き換えてもコンテナは変わらない()
+    {
+        NbtCompound first = Entry("minecraft:stone");
+        NbtCompound second = Entry("minecraft:dirt");
+        NbtCompound third = Entry("minecraft:glass");
+        PalettedContainer container = PalettedContainer.Filled(first, 4096, 4);
+        first.SetString("id", "minecraft:changed");
+        container.Set(0, second);
+        second.SetString("id", "minecraft:changed");
+
+        Assert.Equal(Entry("minecraft:dirt"), container.Get(0));
+        Assert.Equal(Entry("minecraft:stone"), container.Get(1));
+
+        container.Fill(third);
+        third.SetString("id", "minecraft:changed");
+
+        Assert.Equal(Entry("minecraft:glass"), container.Get(0));
+        Assert.Equal(new NbtTag[] { Entry("minecraft:glass") }, container.Palette);
+    }
+
+    [Fact]
+    public void パレットにある値を渡しても要素は入れ替えない()
+    {
+        PalettedContainer container = PalettedContainer.Filled(Entry("minecraft:stone"), 4096, 4);
+        container.Set(0, Entry("minecraft:dirt"));
+        NbtTag stone = container.Palette[0];
+        NbtTag dirt = container.Palette[1];
+
+        container.Set(1, Entry("minecraft:dirt"));
+        container.Set(2, container.Get(0));
+
+        Assert.Same(stone, container.Palette[0]);
+        Assert.Same(dirt, container.Palette[1]);
+        Assert.Equal(2, container.Palette.Count);
+
+        container.Fill(Entry("minecraft:dirt"));
+
+        Assert.Same(dirt, Assert.Single(container.Palette));
+        Assert.True(container.IsModified);
     }
 }

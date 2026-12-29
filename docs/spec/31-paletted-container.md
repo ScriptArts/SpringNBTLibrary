@@ -195,11 +195,13 @@ entry i の位置:
 - パレットの長さを表せる（`2^bits >= パレット長`）
 - 読み出した添字がすべてパレットの範囲に収まる
 
-ちょうど1つに決まれば、その幅で読む。読んだ値は本来の幅（1章の式）へ詰め直して持つので、書き戻すと正しい長さになる。
-0個か2個以上なら`MALFORMED_DATA`。
+条件を満たす幅が1つなら、その幅で読む。2つ以上あるときは、どの幅で読んでも中身が同じ場合だけ読む。
+読んだ値は本来の幅（1章の式）へ詰め直して持つので、書き戻すと正しい長さになる。
+条件を満たす幅が無いか、幅によって中身が変わるなら`MALFORMED_DATA`にする。
 64エントリのバイオームは、3ビットと4ビットがどちらも4 longになるため、値によっては決まらない。
 
-`BitStorage.from_longs`を寛容モードで直接呼ぶ場合はパレットが分からないので、長さに合う幅が1つだけのときに読み、2つ以上なら`MALFORMED_DATA`にする。
+`BitStorage.from_longs`を寛容モードで直接呼ぶ場合は、パレットが分からないので長さだけで幅を探す。
+長さに合う幅が2つ以上あれば、どの幅で読んでも中身が同じ場合だけ、いちばん小さい幅で読む。違えば`MALFORMED_DATA`にする。
 
 ---
 
@@ -247,14 +249,17 @@ NBTのcompoundは挿入順を保持するため、並びが変わると内容が
 ## 5. 論理API
 
 ビット幅は1〜31とする。32ビット幅の値はC#やJavaの`int`に収まらない。
-`BitStorage.create`と`from_longs`のビット幅、`PalettedContainer`の`min_bits`が範囲外なら`INVALID_ARGUMENT`。
+`BitStorage`の`create`、`from_longs`、`long_count`のビット幅と、`PalettedContainer`の`min_bits`が範囲外なら`INVALID_ARGUMENT`。
+要素数は0〜2147483647とする。範囲外の値と、メモリを確保できない大きさは`INVALID_ARGUMENT`。
 Rustの`PalettedContainer.filled`はエラーを返せないので、最初の`set`で`INVALID_ARGUMENT`になる。
 
 `set` / `fill` / `compact`で中身が変わると、コンテナに変更の印が付く。`Chunk.is_modified`はこの印も見る（→ [30 1.2](30-chunk-format.md#12-変更の検出と書き出した値の独立)）。
 
-コンテナを書き換えても、読み込みに使ったNBTや書き出したNBTの配列は変わらない。
-`PalettedContainer.from_nbt`は`data`の配列を複製して持ち、`to_nbt`は複製を返す。
+コンテナは読み込みに使ったNBTや書き出したNBTと何も共有しない。
+`PalettedContainer.from_nbt`は`data`の配列とパレットの要素を複製して持ち、`to_nbt`は複製を返す。
 言語によっては、チャンクの読み込みを速くするために複製を後回しにし、書き換える直前に複製する。
+`filled` / `set` / `fill`に渡したタグも、パレットに足すときに複製する。渡したあとでタグを書き換えても、コンテナの中身は変わらない。
+`get`と`palette`が返すタグはコンテナが持つものそのものなので、書き換えないこと。書き換えると、同じパレット要素を使うすべての位置の値が変わる。
 
 ```
 PalettedContainer<T>

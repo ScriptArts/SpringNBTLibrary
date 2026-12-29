@@ -153,8 +153,8 @@ public final class Compressions {
                 count = inflater.inflate(buffer, 0, length);
             } catch (DataFormatException error) {
                 // zlibは出力がいっぱいになった後も先を調べるので、上限を超えた位置より後ろの壊れも同じ呼び出しで見つかることがある
-                // gzipはヘッダーの無いストリームとして、zlibはヘッダーのあるストリームとして調べ直す
-                if (maxSize >= 0 && exceedsBeforeError(data, offset, checksum != null, maxSize - before)) {
+                // 壊れた位置の手前までに出力した量はgetBytesWrittenに残るので、それで上限を超えたかを決める
+                if (maxSize >= 0 && inflater.getBytesWritten() > maxSize - before) {
                     throw limitExceeded(maxSize);
                 }
 
@@ -178,76 +178,6 @@ public final class Compressions {
         }
 
         return data.length - inflater.getRemaining();
-    }
-
-    /**
-     * 壊れた位置より手前で、出力がremainingバイトを超えるかを返す
-     * 先頭から一部だけを渡し直し、失敗しない長さと失敗する長さの間を二分探索する
-     */
-    private static boolean exceedsBeforeError(byte[] data, int offset, boolean raw, long remaining) {
-        int readable = 0;
-        int broken = data.length - offset;
-
-        // 間が1バイトになるまで狭める
-        while (broken - readable > 1) {
-            int middle = (readable + broken) >>> 1;
-            long produced = producedLength(data, offset, middle, raw, remaining);
-
-            // この長さでは壊れた位置まで届くので、短くする
-            if (produced < 0) {
-                broken = middle;
-                continue;
-            }
-
-            // 壊れた位置より手前で上限を超えていた
-            if (produced > remaining) {
-                return true;
-            }
-
-            readable = middle;
-        }
-
-        return false;
-    }
-
-    /**
-     * offsetからlengthバイトだけを展開して、出力の長さを返す
-     * 出力がremainingを超えた時点で打ち切る
-     * 展開できなければ-1
-     */
-    private static long producedLength(byte[] data, int offset, int length, boolean raw, long remaining) {
-        Inflater inflater = new Inflater(raw);
-
-        try {
-            inflater.setInput(data, offset, length);
-            byte[] buffer = new byte[OUTPUT_STEP];
-            long total = 0;
-
-            // 渡した分を使い切るまで取り出す
-            while (!inflater.finished() && total <= remaining) {
-                int step = buffer.length;
-
-                // 超えると分かる1バイト先までにする
-                if (remaining - total < step) {
-                    step = (int) (remaining - total) + 1;
-                }
-
-                int count = inflater.inflate(buffer, 0, step);
-
-                // 渡した分からはこれ以上出力できない
-                if (count == 0) {
-                    break;
-                }
-
-                total += count;
-            }
-
-            return total;
-        } catch (DataFormatException error) {
-            return -1;
-        } finally {
-            inflater.end();
-        }
     }
 
     private static SpringNbtException limitExceeded(long maxSize) {

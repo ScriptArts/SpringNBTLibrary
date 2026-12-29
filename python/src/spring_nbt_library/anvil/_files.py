@@ -9,12 +9,38 @@ from __future__ import annotations
 
 import os
 import stat
+import time
 from typing import Dict, List, Optional, Tuple
 
 from ..errors import ErrorCode, SpringNbtError
 
+try:
+    import fcntl
+except ImportError:
+    # Windowsにはfcntlが無い
+    fcntl = None
+
+#: macOSで、ドライブのキャッシュまで書き出して同期する操作の番号
+#: ほかの環境ではNone
+_FULL_SYNC = getattr(fcntl, "F_FULLFSYNC", None)
+
 #: シンボリックリンクをたどる回数の上限
 _MAX_LINKS = 40
+
+#: 一時ファイルを作るときのフラグ
+#: 既にある名前は使わない
+_TEMPORARY_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+
+#: ほかのプログラムがファイルを開いているときに、Windowsの名前の変更が返すエラーの番号
+#: アクセス拒否、共有違反、ロック違反
+_BUSY_WINDOWS_ERRORS = (5, 32, 33)
+
+#: 名前の変更をやり直す前に待つ秒数
+_RENAME_RETRY_DELAYS = (0.01, 0.02, 0.04, 0.08, 0.16, 0.32)
+
+#: 待つ関数
+#: テストで差し替える
+_sleep = time.sleep
 
 
 def file_exists(path: str) -> bool:
@@ -29,6 +55,27 @@ def file_exists(path: str) -> bool:
     except (OSError, ValueError) as error:
         # 調べられないのと無いのとは区別する
         raise SpringNbtError(ErrorCode.IO, "ファイルを調べられない: %s" % path) from error
+
+    return True
+
+
+def regular_file_exists(path: str) -> bool:
+    """リンクをたどった先に通常のファイルがあるかを調べる
+    FIFOなどは開くと止まるので、開く前にこれで確かめる
+
+    :raises SpringNbtError: フォルダやFIFOなど、通常のファイルでないものがある場合と、調べられない場合（IO）
+    """
+    try:
+        mode = os.stat(path).st_mode
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as error:
+        # 調べられないのと無いのとは区別する
+        raise SpringNbtError(ErrorCode.IO, "ファイルを調べられない: %s" % path) from error
+
+    # フォルダ、FIFO、ソケット、デバイスは、ファイルとして扱わない
+    if not stat.S_ISREG(mode):
+        raise SpringNbtError(ErrorCode.IO, "通常のファイルでない: %s" % path)
 
     return True
 
@@ -80,25 +127,36 @@ def resolve_link(path: str) -> str:
 
 def ensure_replaceable(path: str) -> None:
     """既にあるファイルを置き換えてよいかを確かめる"""
-    if not file_exists(path):
+    # まだ無ければ、新しく作るだけになる
+    if not regular_file_exists(path):
         return
-
-    if os.path.isdir(path):
-        raise SpringNbtError(ErrorCode.IO, "ディレクトリは置き換えられない: %s" % path)
 
     # 書き込み禁止のファイルは置き換えないので、書き込み用に開けることを確かめる
     os.close(os.open(path, os.O_WRONLY))
 
 
 def ensure_removable(path: str) -> None:
-    """消すファイルの場所にディレクトリが無いことを確かめる"""
-    try:
-        info = os.lstat(path)
-    except FileNotFoundError:
+    """消すファイルの場所に、通常のファイルでないものが無いことを確かめる"""
+    regular_file_exists(path)
+
+
+def ensure_temporary_creatable(path: str) -> None:
+    """pathを置き換えるときに使う一時ファイルを、同じフォルダに作れるかを確かめる
+    空のファイルを作ってすぐに消す
+    フォルダがまだ無ければ、確かめない
+    """
+    directory = os.path.dirname(path)
+    # 名前だけのパスは、今のフォルダに置かれる
+    if directory == "":
+        directory = "."
+
+    # 無いフォルダは書き出すときに作るので、ここでは作らない
+    if not is_directory(directory):
         return
 
-    if stat.S_ISDIR(info.st_mode):
-        raise SpringNbtError(ErrorCode.IO, "ディレクトリは削除できない: %s" % path)
+    temporary = _temporary_path(path)
+    os.close(os.open(temporary, _TEMPORARY_FLAGS, 0o666))
+    _discard(temporary)
 
 
 def remove_if_exists(path: str) -> None:
@@ -137,11 +195,29 @@ def sync_directory(path: str) -> None:
         return
 
     try:
-        os.fsync(descriptor)
+        _sync(descriptor)
     except OSError:
         return
     finally:
         os.close(descriptor)
+
+
+def _sync(descriptor: int) -> None:
+    """開いているファイルかフォルダの内容をディスクへ同期する
+
+    macOSのfsyncはドライブのキャッシュまで書き出さないので、F_FULLFSYNCを使う
+    対応しないファイルシステムではfsyncにする
+    """
+    # F_FULLFSYNCのある環境だけで試す
+    if _FULL_SYNC is not None:
+        try:
+            fcntl.fcntl(descriptor, _FULL_SYNC)
+            return
+        except OSError:
+            # 対応していないので、下のfsyncで同期する
+            pass
+
+    os.fsync(descriptor)
 
 
 def replace_files(writes: List[Tuple[str, bytes]],
@@ -167,7 +243,7 @@ def replace_files(writes: List[Tuple[str, bytes]],
         # 書き終えた順に名前を本来の名前に変えて置き換える
         while temporaries:
             temporary, path = temporaries[0]
-            os.replace(temporary, path)
+            _rename(temporary, path)
             temporaries.pop(0)
 
         # 名前の変更をすべて終えてから、置いたフォルダを1回ずつ同期する
@@ -177,6 +253,36 @@ def replace_files(writes: List[Tuple[str, bytes]],
         # 置き換えに至らなかった一時ファイルを残さない
         for temporary, _ in temporaries:
             _discard(temporary)
+
+
+def _is_windows() -> bool:
+    """Windowsで動いているか
+    テストで差し替える
+    """
+    return os.name == "nt"
+
+
+def _rename(source: str, destination: str) -> None:
+    """sourceの名前をdestinationに変えて置き換える
+
+    Windowsは、ウイルス対策ソフトなどが置き換え先を開いている間、名前を変えられない
+    その失敗のときだけ、間隔を空けながら合わせて7回まで試す
+
+    :raises OSError: 名前を変えられない場合（最後のエラー）
+    """
+    # 最後の1回より前は、失敗したら待ってやり直す
+    for delay in _RENAME_RETRY_DELAYS:
+        try:
+            os.replace(source, destination)
+            return
+        except OSError as error:
+            # ほかのプログラムが開いているときの失敗でなければ、すぐに知らせる
+            if not _is_windows() or getattr(error, "winerror", None) not in _BUSY_WINDOWS_ERRORS:
+                raise
+
+        _sleep(delay)
+
+    os.replace(source, destination)
 
 
 def _write_temporary(path: str, data: bytes, source: str) -> str:
@@ -189,9 +295,8 @@ def _write_temporary(path: str, data: bytes, source: str) -> str:
     if file_exists(source):
         original = os.stat(source)
 
-    temporary = "%s.%s.tmp" % (path, os.urandom(4).hex())
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-    descriptor = os.open(temporary, flags, 0o666)
+    temporary = _temporary_path(path)
+    descriptor = os.open(temporary, _TEMPORARY_FLAGS, 0o666)
 
     try:
         with os.fdopen(descriptor, "wb") as handle:
@@ -206,12 +311,17 @@ def _write_temporary(path: str, data: bytes, source: str) -> str:
 
             handle.write(data)
             handle.flush()
-            os.fsync(handle.fileno())
+            _sync(handle.fileno())
     except BaseException:
         _discard(temporary)
         raise
 
     return temporary
+
+
+def _temporary_path(path: str) -> str:
+    """pathと同じフォルダの、重ならない名前の一時ファイルのパスを返す"""
+    return "%s.%s.tmp" % (path, os.urandom(4).hex())
 
 
 def _inherit_owner(descriptor: int, original: os.stat_result) -> None:

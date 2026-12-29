@@ -2039,6 +2039,561 @@ public class RegionFileTests : IDisposable
         Assert.Equal(!OperatingSystem.IsWindows(), DirectorySync.Sync(workDirectory));
     }
 
+    // -- 通常のファイルでないもの ------------------------------------------
+
+    [Theory]
+    [InlineData("folder")]
+    [InlineData("fifo")]
+    [InlineData("fifoLink")]
+    [InlineData("socket")]
+    [InlineData("deviceLink")]
+    public void NonRegularRegionFilesAreIoErrors(string kind)
+    {
+        string path = Path.Combine(workDirectory, "r.0.0.mca");
+
+        // 管理者は/devにも書けるので、不具合があるとデバイスを置き換えてしまう
+        if ((kind == "deviceLink" && Environment.IsPrivilegedProcess) || !SpecialFiles.Make(path, kind))
+        {
+            return;
+        }
+
+        List<string> before = Names(workDirectory);
+
+        SpecialFiles.WithinTimeout(() =>
+        {
+            AssertIo(() => RegionFile.Open(path));
+            AssertIo(() => RegionFile.Open(path, RegionFileMode.ReadWrite));
+
+            // 読み取り専用と読み書きのどちらでも同じ
+            foreach (RegionFileMode mode in new[] { RegionFileMode.ReadOnly, RegionFileMode.ReadWrite })
+            {
+                using RegionFolder folder = RegionFolder.Open(workDirectory, mode);
+                // 一覧はファイル名だけで決めるので、今までどおり含める
+                Assert.Equal(new[] { new RegionPos(0, 0) }, folder.RegionPositions());
+                AssertIo(() => folder.HasChunk(0, 0));
+                AssertIo(() => folder.ReadChunk(0, 0));
+                AssertIo(() => folder.ChunkPositions().ToArray());
+                AssertIo(() => folder.Region(0, 0));
+            }
+
+            using RegionFolder writable = RegionFolder.Open(workDirectory, RegionFileMode.ReadWrite);
+            AssertIo(() => writable.WriteChunk(0, 0, SampleChunk(0, 0)));
+            AssertIo(() => writable.DeleteChunk(0, 0));
+        });
+
+        Assert.Equal(before, Names(workDirectory));
+    }
+
+    [Theory]
+    [InlineData("folder")]
+    [InlineData("fifo")]
+    [InlineData("fifoLink")]
+    [InlineData("socket")]
+    [InlineData("deviceLink")]
+    public void FilesThatBecomeNonRegularAreNotWritten(string kind)
+    {
+        string path = Path.Combine(workDirectory, "r.0.0.mca");
+        string loaded = Path.Combine(workDirectory, "r.1.0.mca");
+
+        using (RegionFile existing = RegionFile.Open(loaded, RegionFileMode.ReadWrite))
+        {
+            existing.WriteChunk(32, 0, SampleChunk(32, 0));
+        }
+
+        // 失敗したときにCloseの例外で隠れないよう、usingにしない
+        RegionFile fresh = RegionFile.Open(path, RegionFileMode.ReadWrite);
+        fresh.WriteChunk(0, 0, SampleChunk(0, 0));
+        RegionFolder folder = RegionFolder.Open(workDirectory, RegionFileMode.ReadWrite);
+        Assert.True(folder.HasChunk(32, 0));
+
+        File.Delete(loaded);
+
+        // 管理者は/devにも書けるので、不具合があるとデバイスを置き換えてしまう
+        if ((kind == "deviceLink" && Environment.IsPrivilegedProcess)
+            || !SpecialFiles.Make(path, kind) || !SpecialFiles.Make(loaded, kind))
+        {
+            return;
+        }
+
+        SpecialFiles.WithinTimeout(() =>
+        {
+            // 開いたあとで置き換わった場所へは書かない
+            AssertIo(fresh.Flush);
+            // 変更の無いリージョンを変える前にも確かめる
+            AssertIo(() => folder.WriteChunk(32, 0, SampleChunk(32, 0)));
+            AssertIo(() => folder.DeleteChunk(32, 0));
+        });
+    }
+
+    [Theory]
+    [InlineData("folder")]
+    [InlineData("fifo")]
+    [InlineData("fifoLink")]
+    [InlineData("socket")]
+    [InlineData("deviceLink")]
+    public void NonRegularExternalFilesAreIoErrors(string kind)
+    {
+        string path = MakeRegion(workDirectory);
+        string external = Path.Combine(workDirectory, "c.0.0.mcc");
+        byte[] original = File.ReadAllBytes(path);
+        File.Delete(external);
+
+        // 管理者は/devにも書けるので、不具合があるとデバイスを置き換えてしまう
+        if ((kind == "deviceLink" && Environment.IsPrivilegedProcess) || !SpecialFiles.Make(external, kind))
+        {
+            return;
+        }
+
+        List<string> before = Names(workDirectory);
+
+        SpecialFiles.WithinTimeout(() =>
+        {
+            AssertIo(() => RegionFile.Open(path).ReadChunkRaw(0, 0));
+
+            // 内部に収まるチャンクを書くと.mccを消し、外部のチャンクを書くと.mccを置き換える
+            // 削除も.mccを消すので、どれも何も変えずにIOにする
+            Action<RegionFile>[] changes =
+            {
+                region => region.WriteChunk(0, 0, SampleChunk(0, 0)),
+                region => region.WriteChunkRaw(0, 0, Raw(ExternalBytes(2))),
+                region => region.DeleteChunk(0, 0),
+            };
+
+            // 変え方ごとに開き直す
+            foreach (Action<RegionFile> change in changes)
+            {
+                RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite);
+                change(region);
+                AssertIo(region.Flush);
+            }
+        });
+
+        Assert.Equal(original, File.ReadAllBytes(path));
+        Assert.Equal(before, Names(workDirectory));
+    }
+
+    [Theory]
+    [InlineData(@"\\?\C:\world\region", @"C:\world\region")]
+    [InlineData(@"\\?\UNC\server\share\world", @"\\server\share\world")]
+    [InlineData(@"C:\world", @"C:\world")]
+    public void DevicePrefixesAreRemovedFromRealPaths(string given, string expected)
+    {
+        // Windowsで実際の場所を問い合わせると付く前置きを外す
+        Assert.Equal(expected, RealPaths.RemoveDevicePrefix(given));
+    }
+
+    // -- 置き換え先のフォルダの確認 ----------------------------------------
+
+    [Fact]
+    public void RegionsInUnwritableFoldersAreNotChanged()
+    {
+        string directory = Path.Combine(workDirectory, "region");
+        Directory.CreateDirectory(directory);
+        string first = MakeRegion(directory);
+        string second = Path.Combine(directory, "r.1.0.mca");
+
+        using (RegionFile region = RegionFile.Open(second, RegionFileMode.ReadWrite))
+        {
+            region.WriteChunk(32, 0, SampleChunk(32, 0));
+        }
+
+        List<string> before = Snapshot(directory);
+
+        // 権限による制限が効かない環境では確かめられない
+        if (!Restrict(directory, 0b101_101_101, () => !CanCreateIn(directory)))
+        {
+            return;
+        }
+
+        try
+        {
+            RegionFolder folder = RegionFolder.Open(directory, RegionFileMode.ReadWrite, maxCachedRegions: 1);
+            AssertIo(() => folder.WriteChunk(1, 0, SampleChunk(1, 0)));
+            AssertIo(() => folder.DeleteChunk(1, 0));
+            // 消すチャンクが無ければ確かめない
+            Assert.False(folder.DeleteChunk(2, 0));
+            // 何も変えていないので、ほかのリージョンを開ける
+            Assert.NotNull(folder.ReadChunk(32, 0));
+            AssertIo(() => folder.WriteChunk(32, 0, SampleChunk(32, 0)));
+            Assert.NotNull(folder.ReadChunk(1, 0));
+            folder.Close();
+
+            // RegionFileを直接開いた場合は、書き出すときに失敗する
+            RegionFile direct = RegionFile.Open(first, RegionFileMode.ReadWrite);
+            Assert.True(direct.DeleteChunk(1, 0));
+            AssertIo(direct.Flush);
+        }
+        finally
+        {
+            SetMode(directory, 0b111_101_101);
+        }
+
+        Assert.Equal(before, Snapshot(directory));
+    }
+
+    [Fact]
+    public void TheFolderOfALinkTargetIsChecked()
+    {
+        string directory = Path.Combine(workDirectory, "region");
+        string store = Path.Combine(workDirectory, "store");
+        Directory.CreateDirectory(directory);
+        Directory.CreateDirectory(store);
+        string path = MakeRegion(directory);
+        string target = Path.Combine(store, "data.mca");
+        File.Move(path, target);
+
+        try
+        {
+            File.CreateSymbolicLink(path, Path.Combine("..", "store", "data.mca"));
+        }
+        catch (IOException)
+        {
+            return;
+        }
+
+        // 権限による制限が効かない環境では確かめられない
+        if (!Restrict(store, 0b101_101_101, () => !CanCreateIn(store)))
+        {
+            return;
+        }
+
+        try
+        {
+            RegionFolder folder = RegionFolder.Open(directory, RegionFileMode.ReadWrite);
+            AssertIo(() => folder.WriteChunk(1, 0, SampleChunk(1, 0)));
+            folder.Close();
+        }
+        finally
+        {
+            SetMode(store, 0b111_101_101);
+        }
+
+        Assert.Equal(new[] { "data.mca" }, Names(store));
+        Assert.Equal(new[] { "c.0.0.mcc", "r.0.0.mca" }, Names(directory));
+    }
+
+    [Fact]
+    public void CheckingTheFolderLeavesNoTemporaryFiles()
+    {
+        MakeRegion(workDirectory);
+        List<string> before = Names(workDirectory);
+
+        RegionFolder folder = RegionFolder.Open(workDirectory, RegionFileMode.ReadWrite);
+        folder.WriteChunk(1, 0, SampleChunk(1, 0));
+
+        // 確かめるために作った空のファイルは、すぐに消す
+        Assert.Equal(before, Names(workDirectory));
+        folder.Close();
+        Assert.Equal(before, Names(workDirectory));
+    }
+
+    // -- 置き換えの試し直し ------------------------------------------------
+
+    /// <summary>ディスクの空きが無い場合のHResult</summary>
+    private const int DiskFull = unchecked((int)0x80070070);
+
+    /// <summary>ほかのプログラムが開いているために、名前の変更が失敗した場合の例外</summary>
+    private static Exception Held(uint hresult)
+    {
+        // アクセス拒否は、.NETではUnauthorizedAccessExceptionになる
+        if (hresult == 0x80070005)
+        {
+            return new UnauthorizedAccessException("開かれている");
+        }
+
+        return new IOException("開かれている", unchecked((int)hresult));
+    }
+
+    /// <summary>OSの判定と名前の変更を差し替えて処理し、待った時間を返す</summary>
+    private static List<int> WithRenaming(bool windows, Action<string, string> move, Action body)
+    {
+        List<int> waits = new List<int>();
+        RegionFiles.OperationsForTests = ReplaceOperations.Default with
+        {
+            IsWindows = windows,
+            Wait = waits.Add,
+            Move = move,
+        };
+
+        try
+        {
+            body();
+        }
+        finally
+        {
+            RegionFiles.OperationsForTests = null;
+        }
+
+        return waits;
+    }
+
+    [Theory]
+    [InlineData(0x80070005u)]
+    [InlineData(0x80070020u)]
+    [InlineData(0x80070021u)]
+    public void RenamingIsRetriedWhileTheFileIsHeldOnWindows(uint hresult)
+    {
+        string path = MakeRegion(workDirectory);
+        RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite);
+        region.WriteChunk(2, 0, SampleChunk(2, 0));
+        int failures = 0;
+
+        List<int> waits = WithRenaming(
+            true,
+            (source, destination) =>
+            {
+                // 3回だけ失敗させる
+                if (failures < 3)
+                {
+                    failures += 1;
+                    throw Held(hresult);
+                }
+
+                File.Move(source, destination, overwrite: true);
+            },
+            region.Flush);
+
+        Assert.Equal(new[] { 10, 20, 40 }, waits);
+        Assert.True(RegionFile.Open(path).HasChunk(2, 0));
+        Assert.Equal(new[] { "c.0.0.mcc", "r.0.0.mca" }, Names(workDirectory));
+    }
+
+    [Fact]
+    public void RenamingGivesUpAfterSevenAttempts()
+    {
+        string path = MakeRegion(workDirectory);
+        List<string> before = Snapshot(workDirectory);
+        RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite);
+        region.WriteChunk(2, 0, SampleChunk(2, 0));
+        List<Exception> failures = new List<Exception>();
+        SpringNbtException? error = null;
+
+        List<int> waits = WithRenaming(
+            true,
+            (_, _) =>
+            {
+                Exception failure = Held(0x80070020);
+                failures.Add(failure);
+                throw failure;
+            },
+            () => error = Assert.Throws<SpringNbtException>(region.Flush));
+
+        Assert.Equal(new[] { 10, 20, 40, 80, 160, 320 }, waits);
+        Assert.Equal(7, failures.Count);
+        Assert.Equal(ErrorCode.Io, error!.Code);
+        // 最後の失敗をそのまま原因にする
+        Assert.Same(failures[^1], error.InnerException);
+        Assert.Equal(before, Snapshot(workDirectory));
+
+        region.Flush();
+        Assert.True(RegionFile.Open(path).HasChunk(2, 0));
+    }
+
+    [Theory]
+    [InlineData(true, 0x80070070u)]
+    [InlineData(true, 0x80131620u)]
+    [InlineData(false, 0x80070020u)]
+    [InlineData(false, 0x80070005u)]
+    public void OtherRenameFailuresAreNotRetried(bool windows, uint hresult)
+    {
+        string path = MakeRegion(workDirectory);
+        RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite);
+        region.WriteChunk(2, 0, SampleChunk(2, 0));
+        int attempts = 0;
+
+        List<int> waits = WithRenaming(
+            windows,
+            (_, _) =>
+            {
+                attempts += 1;
+                throw Held(hresult);
+            },
+            () => AssertIo(region.Flush));
+
+        Assert.Empty(waits);
+        Assert.Equal(1, attempts);
+    }
+
+    [Fact]
+    public void FlushWaitsForAFileThatIsClosedSoonOnWindows()
+    {
+        // ほかのOSでは、開いているファイルも置き換えられる
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string path = MakeRegion(workDirectory);
+        RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite);
+        region.WriteChunk(2, 0, SampleChunk(2, 0));
+
+        // 削除の共有を許さずに開いている間は、名前を変えられない
+        FileStream held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        Thread closer = new Thread(() =>
+        {
+            Thread.Sleep(100);
+            held.Dispose();
+        });
+        closer.Start();
+
+        region.Flush();
+        closer.Join();
+        Assert.True(RegionFile.Open(path).HasChunk(2, 0));
+    }
+
+    // -- リンク ------------------------------------------------------------
+
+    /// <summary>フォルダへのシンボリックリンクを作る
+    /// 作れない環境ではfalse</summary>
+    private static bool LinkDirectory(string path, string target)
+    {
+        try
+        {
+            Directory.CreateSymbolicLink(path, target);
+            return true;
+        }
+        catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    [Theory]
+    [InlineData("region", "region")]
+    [InlineData("parent", "parent/region")]
+    public void BrokenLinksAboveTheFolderAreNotFiles(string link, string folderName)
+    {
+        // リンク先の無いリンクは、ファイルとは数えない
+        if (!LinkDirectory(Path.Combine(workDirectory, link), Path.Combine(workDirectory, "missing")))
+        {
+            return;
+        }
+
+        using RegionFolder folder = RegionFolder.Open(Path.Combine(workDirectory, folderName), RegionFileMode.ReadWrite);
+        Assert.False(folder.HasChunk(0, 0));
+        Assert.Null(folder.ReadChunk(0, 0));
+        Assert.False(folder.DeleteChunk(0, 0));
+    }
+
+    [Fact]
+    public void LinksToFilesAboveTheFolderAreIoErrors()
+    {
+        File.WriteAllBytes(Path.Combine(workDirectory, "plain"), new byte[] { 1 });
+        string link = Path.Combine(workDirectory, "link");
+
+        try
+        {
+            File.CreateSymbolicLink(link, "plain");
+        }
+        catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
+        {
+            return;
+        }
+
+        AssertIo(() => RegionFolder.Open(Path.Combine(link, "region"), RegionFileMode.ReadWrite));
+    }
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public void LinksInTheMiddleOfALinkTargetAreFollowed(bool absolute, bool exists)
+    {
+        // Windowsは絶対パスのリンク先の".."を、リンクを作るときに文字列の上で縮める
+        if (absolute && OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        // region/r.0.0.mca -> ../links/hop/r.0.0.mca、hop -> ../x/y、x -> p/q
+        // そこにある r.0.0.mca -> ../../real/r.0.0.mca は、p/real/r.0.0.mcaを指す
+        // 文字列の上で".."を縮めると、real/r.0.0.mcaになる
+        string region = Path.Combine(workDirectory, "region");
+        string links = Path.Combine(workDirectory, "links");
+        string hop = Path.Combine(workDirectory, "p", "q", "y");
+        string real = Path.Combine(workDirectory, "p", "real");
+        string decoy = Path.Combine(workDirectory, "real");
+
+        // 本物と、取り違える先の両方を作っておく
+        foreach (string directory in new[] { region, links, hop, real, decoy })
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        string expected = Path.Combine(real, "r.0.0.mca");
+
+        // リンク先のファイルが既にある場合と、まだ無い場合を確かめる
+        if (exists)
+        {
+            MakeRegion(real);
+        }
+
+        string last = Path.Combine("..", "..", "real", "r.0.0.mca");
+
+        // 絶対パスのリンクの途中に".."がある場合も同じ
+        if (absolute)
+        {
+            last = Path.Combine(workDirectory, "x", "y", last);
+        }
+
+        // リンクを作れない環境では確かめられない
+        if (!LinkDirectory(Path.Combine(workDirectory, "x"), Path.Combine("p", "q"))
+            || !LinkDirectory(Path.Combine(links, "hop"), Path.Combine("..", "x", "y")))
+        {
+            return;
+        }
+
+        File.CreateSymbolicLink(Path.Combine(hop, "r.0.0.mca"), last);
+        File.CreateSymbolicLink(Path.Combine(region, "r.0.0.mca"), Path.Combine("..", "links", "hop", "r.0.0.mca"));
+
+        using (RegionFile file = RegionFile.Open(Path.Combine(region, "r.0.0.mca"), RegionFileMode.ReadWrite))
+        {
+            file.WriteChunk(2, 0, SampleChunk(2, 0));
+        }
+
+        Assert.True(RegionFile.Open(expected).HasChunk(2, 0));
+        Assert.Empty(Directory.GetFileSystemEntries(decoy));
+        Assert.NotNull(new FileInfo(Path.Combine(hop, "r.0.0.mca")).LinkTarget);
+        Assert.NotNull(new FileInfo(Path.Combine(region, "r.0.0.mca")).LinkTarget);
+    }
+
+    [Fact]
+    public void TheFolderOfALinkIsFollowedThroughEveryLink()
+    {
+        // links/deep -> ../x/..、x -> p/q なので、links/deepはpを指す
+        // p/r.0.0.mca -> real/r.0.0.mca は、p/real/r.0.0.mcaを指す
+        // 文字列の上で"x/.."を縮めると、real/r.0.0.mcaになる
+        string links = Path.Combine(workDirectory, "links");
+        string parent = Path.Combine(workDirectory, "p");
+        string real = Path.Combine(parent, "real");
+        string decoy = Path.Combine(workDirectory, "real");
+
+        // Windowsはリンク先の".."を文字列の上で縮めるので、この形のリンクは作れない
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        // 本物と、取り違える先の両方を作っておく
+        foreach (string directory in new[] { links, Path.Combine(parent, "q"), real, decoy })
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        Directory.CreateSymbolicLink(Path.Combine(workDirectory, "x"), Path.Combine("p", "q"));
+        Directory.CreateSymbolicLink(Path.Combine(links, "deep"), Path.Combine("..", "x", ".."));
+        File.CreateSymbolicLink(Path.Combine(parent, "r.0.0.mca"), Path.Combine("real", "r.0.0.mca"));
+
+        using (RegionFile file = RegionFile.Open(Path.Combine(links, "deep", "r.0.0.mca"), RegionFileMode.ReadWrite))
+        {
+            file.WriteChunk(2, 0, SampleChunk(2, 0));
+        }
+
+        Assert.True(RegionFile.Open(Path.Combine(real, "r.0.0.mca")).HasChunk(2, 0));
+        Assert.Empty(Directory.GetFileSystemEntries(decoy));
+    }
+
     // -- 乱数で操作を選ぶテスト ---------------------------------------------
 
     /// <summary>5言語で同じ操作の列になる疑似乱数</summary>

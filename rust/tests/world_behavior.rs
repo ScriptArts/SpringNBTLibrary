@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use spring_nbt_library::anvil::{RegionFile, RegionFileMode, ChunkCompression};
 use spring_nbt_library::error::{ErrorCode, Result};
 use spring_nbt_library::nbt::tag::{NbtCompound, NbtList, NbtString, NbtTag, TagType};
-use spring_nbt_library::nbt::{read_file, write_file, NamedTag, NbtReadOptions, NbtWriteOptions};
+use spring_nbt_library::nbt::{
+    read_file, write_bytes, write_file, NamedTag, NbtReadOptions, NbtWriteOptions,
+};
 use spring_nbt_library::world::{
     BitStorage, BlockState, Chunk, ChunkReadOptions, ChunkWriteOptions, Cuboid, Dimension,
     MinecraftWorld, PalettedContainer, VersionMismatchAction, WorldOpenOptions,
@@ -1696,6 +1698,7 @@ fn make_linked_world(name: &str) -> Option<(PathBuf, PathBuf)> {
 
 #[test]
 fn dimension_idsが返すidはすべて開ける() {
+    // リンクを作れない環境では確かめない
     let Some((base, work)) = make_linked_world("linked-listed") else {
         return;
     };
@@ -1716,6 +1719,7 @@ fn dimension_idsが返すidはすべて開ける() {
 
 #[test]
 fn 上の階層を指すリンクを通るidは無いものとする() {
+    // リンクを作れない環境では確かめない
     let Some((base, work)) = make_linked_world("linked-up") else {
         return;
     };
@@ -1741,6 +1745,7 @@ fn 上の階層を指すリンクを通るidは無いものとする() {
 
 #[test]
 fn dimension_idsに無い書き方のidは開けない() {
+    // リンクを作れない環境では確かめない
     let Some((base, work)) = make_linked_world("linked-spelling") else {
         return;
     };
@@ -1911,5 +1916,193 @@ fn 無いファイルや途中がファイルのパスは無いものとする()
         assert_eq!(vec!["minecraft:overworld"], world.dimension_ids().unwrap());
     }
 
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+// ------------------------------------------------------------------
+// 通常のファイルでないlevel.dat
+// ------------------------------------------------------------------
+
+/// 別のスレッドでワールドを開き、戻ってきたエラーの分類を返す
+/// FIFOを開いて止まった場合は、待ちきれずに失敗する
+fn open_code_without_blocking(directory: &Path) -> ErrorCode {
+    let directory = directory.to_path_buf();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = MinecraftWorld::open(&directory, WorldOpenOptions::default());
+        // 待つのをやめた後なら、送れなくてもよい
+        let _ = sender.send(code_of(result));
+    });
+    receiver.recv_timeout(std::time::Duration::from_secs(10)).expect("openが戻らない")
+}
+
+#[test]
+fn level_datがフォルダならioになる() {
+    let work = temp_world("open-level-directory");
+    std::fs::create_dir(work.join("level.dat")).unwrap();
+
+    assert_eq!(ErrorCode::Io, open_code_without_blocking(&work));
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn level_datがfifoやデバイスやソケットなら止まらずにioになる() {
+    let work = temp_world("level-special");
+    let level = work.join("level.dat");
+    let fifo = work.join("fifo");
+
+    // FIFOそのものと、FIFOを指すリンク
+    if std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|status| status.success()) {
+        std::os::unix::fs::symlink(&fifo, &level).unwrap();
+        assert_eq!(ErrorCode::Io, open_code_without_blocking(&work), "FIFOへのリンク");
+        std::fs::remove_file(&level).unwrap();
+        std::fs::rename(&fifo, &level).unwrap();
+        assert_eq!(ErrorCode::Io, open_code_without_blocking(&work), "FIFO");
+        std::fs::remove_file(&level).unwrap();
+    }
+
+    // 読むと空になるデバイス
+    std::os::unix::fs::symlink("/dev/null", &level).unwrap();
+    assert_eq!(ErrorCode::Io, open_code_without_blocking(&work), "デバイス");
+    std::fs::remove_file(&level).unwrap();
+
+    // ソケットのパスは長さに限りがあるので、作れない環境では確かめない
+    if let Ok(_socket) = std::os::unix::net::UnixListener::bind(&level) {
+        assert_eq!(ErrorCode::Io, open_code_without_blocking(&work), "ソケット");
+    }
+
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn 開いたあとでlevel_datがfifoになってもsave_levelは止まらない() {
+    let work = make_world("level-fifo-after-open", &[]);
+    let level = work.join("level.dat");
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let directory = work.clone();
+    std::thread::spawn(move || {
+        let mut world = open_writable(&directory);
+        let level = directory.join("level.dat");
+        std::fs::remove_file(&level).unwrap();
+
+        // mkfifoの無い環境では確かめない
+        if std::process::Command::new("mkfifo").arg(&level).status().is_ok_and(|status| status.success()) {
+            world.save_level().unwrap();
+        }
+
+        let _ = sender.send(());
+    });
+
+    receiver.recv_timeout(std::time::Duration::from_secs(10)).expect("save_levelが戻らない");
+
+    // FIFOは読まずに、新しいlevel.datへ置き換える
+    if level.exists() {
+        assert!(level.is_file());
+    }
+
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+// ------------------------------------------------------------------
+// フォルダ名にならない次元ID
+// ------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn 空や点の部分を含む次元idはフォルダを調べずに無いものとする() {
+    let work = make_world("odd-dimension-ids", &[(0, 0)]);
+    let dimensions = work.join("dimensions");
+    let mut world = open_readonly(&work);
+
+    // 権限の制限が効かない環境では確かめられない
+    if !deny(&dimensions, 0o000) {
+        return;
+    }
+
+    let ids = [
+        "ns:..", "ns:.", "ns:", "ns:real/", "ns:/real", "ns:a//b", "ns:a/../b", ":real", "..:real",
+        ".:real", "a/b:real", "",
+    ];
+    let found: Vec<(&str, std::result::Result<bool, ErrorCode>)> = ids
+        .iter()
+        .map(|id| (*id, world.dimension(id).map(|found| found.is_some()).map_err(|error| error.code())))
+        .collect();
+    // フォルダ名になるIDは、調べられないのでIOになる
+    let normal = world.dimension("ns:real").map(|found| found.is_some()).map_err(|error| error.code());
+    set_mode(&dimensions, 0o755);
+
+    // 権限を戻してから、まとめて確かめる
+    for (id, result) in found {
+        assert_eq!(Ok(false), result, "{id}");
+    }
+
+    assert_eq!(Err(ErrorCode::Io), normal);
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+// ------------------------------------------------------------------
+// NBTに書けない長さの名前
+// ------------------------------------------------------------------
+
+/// `minecraft:`を付けると、MUTF-8で`length`バイトになるブロック名
+fn block_name_of_length(length: usize) -> String {
+    format!("minecraft:{}", "a".repeat(length - "minecraft:".len()))
+}
+
+#[test]
+fn 長すぎる名前はset_blockとset_biomeがその場でinvalid_argumentにする() {
+    let mut chunk = load(chunk_nbt(0, 0));
+    let before = written(&chunk);
+    let too_long = "a".repeat(65536);
+    let property = |key: &str, value: &str| {
+        BlockState::of("minecraft:stone").with(key, value)
+    };
+    // UTF-8では短くても、MUTF-8で65535バイトを超える名前
+    // 3バイトの文字と、MUTF-8では6バイトになる補助文字
+    let wide = format!("minecraft:{}", "あ".repeat(21842));
+    let supplementary = format!("minecraft:{}", "\u{1F600}".repeat(10921));
+    let states = [
+        BlockState::of(block_name_of_length(65536)),
+        BlockState::of(wide),
+        BlockState::of(supplementary),
+        property(&too_long, "x"),
+        property("x", &too_long),
+        // NULはUTF-8では1バイトだが、MUTF-8では2バイトになる
+        property("x", &"\0".repeat(32768)),
+    ];
+
+    // 名前、プロパティ名、値のどれが長くても断る
+    for state in &states {
+        assert_eq!(ErrorCode::InvalidArgument, code_of(chunk.set_block(0, 0, 0, state)));
+    }
+
+    let text = block_name_of_length(65536);
+    assert_eq!(ErrorCode::InvalidArgument, code_of(chunk.set_block(0, 0, 0, text.as_str())));
+    assert_eq!(ErrorCode::InvalidArgument, code_of(chunk.set_biome(0, 0, 0, &too_long)));
+    assert!(!chunk.is_modified());
+    assert_eq!(before, written(&chunk));
+
+    // ちょうど65535バイトなら置けて、書き出せる
+    let limit = block_name_of_length(65535);
+    chunk.set_block(0, 0, 0, &property(&"k".repeat(65535), &"v".repeat(65535))).unwrap();
+    chunk.set_block(1, 0, 0, limit.as_str()).unwrap();
+    chunk.set_biome(0, 0, 0, &limit).unwrap();
+    write_bytes(&NamedTag::new("", written(&chunk)), &NbtWriteOptions::default()).unwrap();
+}
+
+#[test]
+fn 長すぎる名前を断ったあともflushできる() {
+    let work = make_world("long-names-flush", &[(0, 0)]);
+    let mut world = open_writable(&work);
+    let dimension = world.dimension("overworld").unwrap().unwrap();
+    let name = block_name_of_length(70000);
+
+    assert_eq!(ErrorCode::InvalidArgument, code_of(dimension.set_block(0, 0, 0, name.as_str())));
+    assert_eq!(ErrorCode::InvalidArgument, code_of(dimension.set_biome(0, 0, 0, &name)));
+
+    dimension.flush().unwrap();
+    world.close().unwrap();
     std::fs::remove_dir_all(&work).unwrap();
 }

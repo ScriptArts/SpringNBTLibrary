@@ -13,7 +13,7 @@
 
 import { SpringNbtError } from "../errors.js";
 import { NbtCompound, NbtList, NbtLongArray, NbtTag, TagType } from "../nbt/index.js";
-import { BitStorage, hasSameContent } from "./bitStorage.js";
+import { BitStorage, checkEntryCount, hasSameContent } from "./bitStorage.js";
 
 /**
  * パレットとビットストレージの組
@@ -48,6 +48,7 @@ export class PalettedContainer {
     alwaysHasData: boolean,
   ) {
     BitStorage.checkBits(minBits);
+    checkEntryCount(entryCount);
     this.#entryCount = entryCount;
     this.#minBits = minBits;
     this.#spanning = spanning;
@@ -90,10 +91,15 @@ export class PalettedContainer {
     return this.#storage.bitsPerEntry;
   }
 
-  /** 単一の値で埋めたコンテナを作る */
+  /**
+   * 単一の値で埋めたコンテナを作る
+   * 渡したタグは複製して持つので、あとで書き換えてもコンテナは変わらない
+   *
+   * @throws SpringNbtError `minBits`が1〜31の外か、要素数が0〜2147483647の外の場合（INVALID_ARGUMENT）
+   */
   static filled(value: NbtTag, entryCount: number, minBits: number): PalettedContainer {
     const result = new PalettedContainer(entryCount, minBits, false, false);
-    result.#palette.push(value);
+    result.#palette.push(value.copy());
     return result;
   }
 
@@ -119,7 +125,7 @@ export class PalettedContainer {
    * NBTから読み込む
    * パレットの要素とdataの配列は複製して持つので、渡したNBTとは何も共有しない
    *
-   * @throws SpringNbtError `minBits`が1〜31の外の場合（INVALID_ARGUMENT）、
+   * @throws SpringNbtError `minBits`が1〜31の外か、要素数が0〜2147483647の外の場合（INVALID_ARGUMENT）、
    * パレットが空、dataの長さが合わない、添字がパレット範囲外のいずれか（MALFORMED_DATA）
    */
   static fromNbt(
@@ -153,7 +159,9 @@ export class PalettedContainer {
     minBits: number,
     lenientBitStorage: boolean,
   ): PalettedContainer {
+    // 引数の誤りは、データを調べる前に知らせる
     BitStorage.checkBits(minBits);
+    checkEntryCount(entryCount);
     const paletteTag = nbt.optList("palette");
 
     if (paletteTag === undefined || paletteTag.size === 0) {
@@ -342,11 +350,27 @@ export class PalettedContainer {
 
   /**
    * 添字の値を書き換える
-   * パレットに無ければ追加する
+   * パレットに無ければ、渡したタグを複製して追加する
    */
   set(index: number, value: NbtTag): void {
     this.#checkIndex(index);
-    const paletteIndex = this.#indexOfOrAdd(value);
+    this.#put(index, value, true);
+  }
+
+  /**
+   * 添字の値を、呼び出し元が作ったばかりのタグに書き換える
+   * パレットに足すときも複製しないので、呼び出し元はこのあとタグを変えないこと
+   *
+   * @internal
+   */
+  setOwned(index: number, value: NbtTag): void {
+    this.#checkIndex(index);
+    this.#put(index, value, false);
+  }
+
+  /** 調べ済みの添字の値を書き換える */
+  #put(index: number, value: NbtTag, copy: boolean): void {
+    const paletteIndex = this.#indexOfOrAdd(value, copy);
 
     // 記憶域が無く、書き込む値も0番目なら何もしなくてよい
     if (this.#storage === undefined && paletteIndex === 0) {
@@ -368,6 +392,7 @@ export class PalettedContainer {
   /**
    * 全エントリを1つの値で埋める
    * パレットもその1要素だけにする
+   * パレットに無い値は渡したタグを複製して持つ
    */
   fill(value: NbtTag): void {
     // パレットがその値1つだけなら、中身は変わらない
@@ -375,8 +400,9 @@ export class PalettedContainer {
       this.#modified = true;
     }
 
+    const kept = this.#palette[this.#indexOfOrAdd(value, true)];
     this.#palette.length = 0;
-    this.#palette.push(value);
+    this.#palette.push(kept);
     this.#storage = undefined;
   }
 
@@ -438,9 +464,9 @@ export class PalettedContainer {
 
   /**
    * パレット内の位置を返す
-   * 無ければ末尾へ追加する
+   * 無ければ末尾へ追加し、`copy`がtrueなら複製を持つ
    */
-  #indexOfOrAdd(value: NbtTag): number {
+  #indexOfOrAdd(value: NbtTag, copy: boolean): number {
     // パレットは高々4096要素なので線形探索で足りる
     for (let index = 0; index < this.#palette.length; index++) {
       if (this.#palette[index].equals(value)) {
@@ -448,7 +474,13 @@ export class PalettedContainer {
       }
     }
 
-    this.#palette.push(value);
+    let added = value;
+    // 呼び出し元が持ち続けるタグは、あとで書き換えられても変わらないよう複製する
+    if (copy) {
+      added = value.copy();
+    }
+
+    this.#palette.push(added);
     return this.#palette.length - 1;
   }
 

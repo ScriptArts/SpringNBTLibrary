@@ -14,6 +14,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.github.scriptarts.springnbt.ErrorCode;
 import io.github.scriptarts.springnbt.SpringNbtException;
+import io.github.scriptarts.springnbt.SpecialFiles;
 import io.github.scriptarts.springnbt.anvil.RegionFile;
 import io.github.scriptarts.springnbt.anvil.RegionFileMode;
 import io.github.scriptarts.springnbt.anvil.RegionFolder;
@@ -34,6 +35,7 @@ import java.io.InputStreamReader;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -43,6 +45,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntFunction;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -1317,7 +1321,15 @@ class WorldBehaviorTest {
     }
 
     @Test
-    void 寛容モードで幅が1つに決まらなければMALFORMED_DATA() {
+    void 寛容モードで合う幅が無いか幅によって中身が変わればMALFORMED_DATA() {
+        String message = "に合うビット幅が無いか、幅によって中身が変わる";
+
+        // 3個のlongに合う幅は無い
+        SpringNbtException none = assertThrows(SpringNbtException.class,
+                () -> BitStorage.fromLongs(new long[3], 4, 64, true));
+        assertEquals(ErrorCode.MALFORMED_DATA, none.code());
+        assertTrue(none.getMessage().contains(message), none.getMessage());
+
         // 4個のlongに合う幅は3と4で、この内容は幅によって添字の値が変わる
         BitStorage four = BitStorage.create(4, 64);
         four.set(1, 1);
@@ -1326,12 +1338,16 @@ class WorldBehaviorTest {
         nbt.set("palette", stringList(
                 "minecraft:plains", "minecraft:desert", "minecraft:forest", "minecraft:swamp"));
 
-        assertEquals(ErrorCode.MALFORMED_DATA,
-                codeOf(() -> PalettedContainer.fromNbt(nbt, 64, 1, true)));
+        SpringNbtException container = assertThrows(SpringNbtException.class,
+                () -> PalettedContainer.fromNbt(nbt, 64, 1, true));
+        assertEquals(ErrorCode.MALFORMED_DATA, container.code());
+        assertTrue(container.getMessage().contains(message), container.getMessage());
 
         // BitStorageだけで読むときも決まらない
-        assertEquals(ErrorCode.MALFORMED_DATA,
-                codeOf(() -> BitStorage.fromLongs(four.toLongs(), 2, 64, true)));
+        SpringNbtException storage = assertThrows(SpringNbtException.class,
+                () -> BitStorage.fromLongs(four.toLongs(), 2, 64, true));
+        assertEquals(ErrorCode.MALFORMED_DATA, storage.code());
+        assertTrue(storage.getMessage().contains(message), storage.getMessage());
 
         // 長さが指定の幅と合っていれば、その幅で読む
         assertEquals(4, BitStorage.fromLongs(new long[4], 4, 64, true).bitsPerEntry());
@@ -1633,6 +1649,7 @@ class WorldBehaviorTest {
     private static void setReadOnly(Path path) {
         assumeTrue(path.toFile().setReadOnly(), "読み取り専用にできない");
 
+        // rootなどは読み取り専用のファイルにも書ける
         if (Files.isWritable(path)) {
             path.toFile().setWritable(true);
             assumeTrue(false, "この環境では権限による制限が効かない");
@@ -1649,6 +1666,7 @@ class WorldBehaviorTest {
 
         // パレットの要素を順に調べる
         for (NbtTag entry : palette) {
+            // 土が1つでもあれば終わる
             if (entry.equals(new NbtString("minecraft:dirt"))) {
                 return true;
             }
@@ -1956,6 +1974,7 @@ class WorldBehaviorTest {
         return new SafeFiles.Operations() {
             @Override
             public void rename(Path temporary, Path target) throws IOException {
+                // level.dat以外は、そのまま名前を変える
                 if (!target.getFileName().toString().equals("level.dat")) {
                     SafeFiles.Operations.super.rename(temporary, target);
                     return;
@@ -2006,5 +2025,245 @@ class WorldBehaviorTest {
 
         // 消せなかった一時ファイルは残る
         assertEquals(1, temporaries().size());
+    }
+
+    // ------------------------------------------------------------------
+    // level.datが通常のファイルでない場合
+    // ------------------------------------------------------------------
+
+    @ParameterizedTest
+    @ValueSource(strings = {"folder", "folder-link", "fifo", "fifo-link", "socket", "device-link"})
+    @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void level_datが通常のファイルでなければ開くときにIO(String kind) throws IOException, InterruptedException {
+        SpecialFiles.place(work.resolve("level.dat"), kind);
+
+        assertEquals(ErrorCode.IO, codeOf(() -> MinecraftWorld.open(work)));
+        assertEquals(ErrorCode.IO, codeOf(() -> openWritable()));
+    }
+
+    @Test
+    @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void 開いたあとでFIFOに変わったlevel_datは読まずに置き換える() throws IOException, InterruptedException {
+        writeLevel(5023, Map.of("LevelName", new NbtString("first")));
+        Path level = work.resolve("level.dat");
+
+        try (MinecraftWorld world = openWritable()) {
+            Files.delete(level);
+            SpecialFiles.fifo(level);
+            world.saveLevel();
+        }
+
+        assertEquals("first", levelName(level));
+        // 通常のファイルでないものは、level.dat_oldへ写さない
+        assertFalse(Files.exists(work.resolve("level.dat_old")));
+    }
+
+    @Test
+    void Windowsではlevel_datの置き換えもやり直す() throws IOException {
+        writeLevel(5023, Map.of("LevelName", new NbtString("first")));
+        List<Long> pauses = new ArrayList<>();
+        AtomicInteger failures = new AtomicInteger(2);
+
+        try (MinecraftWorld world = openWritable()) {
+            world.fileOperations = new SafeFiles.Operations() {
+                @Override
+                public void rename(Path temporary, Path target) throws IOException {
+                    // 最初の2回は、ほかのプログラムが開いているときと同じ失敗にする
+                    if (failures.getAndDecrement() > 0) {
+                        throw new AccessDeniedException(target.toString());
+                    }
+
+                    SafeFiles.Operations.super.rename(temporary, target);
+                }
+
+                @Override
+                public boolean isWindows() {
+                    return true;
+                }
+
+                @Override
+                public void pause(long millis) {
+                    pauses.add(millis);
+                }
+            };
+            world.level().data().setString("LevelName", "second");
+            world.saveLevel();
+        }
+
+        assertEquals(List.of(10L, 20L), pauses);
+        assertEquals("second", levelName(work.resolve("level.dat")));
+        assertEquals("first", levelName(work.resolve("level.dat_old")));
+        assertEquals(List.of(), temporaries());
+    }
+
+    // ------------------------------------------------------------------
+    // 長すぎる名前
+    // ------------------------------------------------------------------
+
+    @Test
+    void 長すぎる名前はset_blockとset_biomeがINVALID_ARGUMENTにしてチャンクを変えない() throws IOException {
+        makeWorld(new int[] {0, 0});
+        String tooLong = "a".repeat(65536);
+
+        try (MinecraftWorld world = openWritable()) {
+            Dimension dimension = world.dimension("overworld");
+            Chunk chunk = dimension.chunk(0, 0);
+            NbtCompound before = chunk.toNbt(null);
+            List<BlockState> states = List.of(
+                    new BlockState("minecraft:" + tooLong),
+                    new BlockState("minecraft:stone", Map.of(tooLong, "a")),
+                    new BlockState("minecraft:stone", Map.of("a", tooLong)),
+                    // MUTF-8ではU+0000が2バイトになるので、文字数は少なくても超える
+                    new BlockState("minecraft:stone", Map.of("\0".repeat(32768), "a")));
+
+            // 名前、プロパティ名、値のどれが長くても置けない
+            for (BlockState state : states) {
+                assertEquals(ErrorCode.INVALID_ARGUMENT, codeOf(() -> dimension.setBlock(0, 0, 0, state)));
+                assertEquals(ErrorCode.INVALID_ARGUMENT, codeOf(() -> chunk.setBlock(1, 0, 0, state)));
+            }
+
+            assertEquals(ErrorCode.INVALID_ARGUMENT,
+                    codeOf(() -> dimension.setBiome(0, 0, 0, "minecraft:" + tooLong)));
+            assertFalse(chunk.isModified());
+            assertEquals(before, chunk.toNbt(null));
+            dimension.flush();
+
+            // 65535バイトちょうどのプロパティ名は置ける
+            dimension.setBlock(0, 0, 0, new BlockState("minecraft:stone", Map.of("a".repeat(65535), "a")));
+            dimension.flush();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1519, 5023})
+    void 長すぎるプロパティ名はパレット要素にできない(int dataVersion) {
+        BlockState state = new BlockState("minecraft:stone", Map.of("a".repeat(65536), "a"));
+
+        assertEquals(ErrorCode.INVALID_ARGUMENT, codeOf(() -> state.toNbtForDataVersion(dataVersion)));
+    }
+
+    // ------------------------------------------------------------------
+    // 要素数とメモリの確保
+    // ------------------------------------------------------------------
+
+    @ParameterizedTest
+    @ValueSource(ints = {-1, Integer.MIN_VALUE})
+    void 要素数が負ならINVALID_ARGUMENT(int entryCount) {
+        NbtString air = new NbtString("minecraft:air");
+        NbtCompound single = new NbtCompound();
+        single.set("palette", stringList("minecraft:air"));
+        NbtCompound packed = new NbtCompound();
+        packed.set("palette", stringList("minecraft:air", "minecraft:stone"));
+        packed.setLongArray("data", new long[0]);
+        List<Executable> actions = List.of(
+                () -> PalettedContainer.filled(air, entryCount, 4),
+                () -> PalettedContainer.fromNbt(single, entryCount, 4, false),
+                () -> PalettedContainer.fromNbt(packed, entryCount, 4, false),
+                () -> PalettedContainer.fromNbt(packed, entryCount, 4, true),
+                () -> BitStorage.create(4, entryCount),
+                () -> BitStorage.fromLongs(new long[0], 4, entryCount, false),
+                () -> BitStorage.fromLongs(new long[0], 4, entryCount, true),
+                () -> BitStorage.longCount(4, entryCount));
+
+        // どの入口でも同じ
+        for (Executable action : actions) {
+            assertEquals(ErrorCode.INVALID_ARGUMENT, codeOf(action));
+        }
+    }
+
+    @Test
+    void 要素数は0からintの最大値まで受け付ける() {
+        NbtString air = new NbtString("minecraft:air");
+
+        assertEquals(0, PalettedContainer.filled(air, 0, 4).entryCount());
+        // 単一の値のコンテナは、要素数が大きくても記憶域を持たない
+        assertEquals(Integer.MAX_VALUE, PalettedContainer.filled(air, Integer.MAX_VALUE, 4).entryCount());
+        assertEquals(0, BitStorage.create(4, 0).toLongs().length);
+    }
+
+    @Test
+    void メモリを確保できない大きさはINVALID_ARGUMENT() {
+        NbtString air = new NbtString("minecraft:air");
+        PalettedContainer source = PalettedContainer.filled(air, 64, 1);
+        source.set(1, new NbtString("minecraft:stone"));
+        NbtCompound packed = source.toNbt();
+        BitStorage wide = BitStorage.create(4, 64);
+        PalettedContainer container = PalettedContainer.filled(air, 64, 1);
+        IntFunction<long[]> original = BitStorage.allocator;
+        // 巨大な配列は実際には作らず、確保の失敗だけを起こす
+        BitStorage.allocator = length -> {
+            throw new OutOfMemoryError("テスト");
+        };
+
+        try {
+            assertEquals(ErrorCode.INVALID_ARGUMENT, codeOf(() -> BitStorage.create(4, 64)));
+            assertEquals(ErrorCode.INVALID_ARGUMENT, codeOf(() -> wide.resize(5)));
+            assertEquals(ErrorCode.INVALID_ARGUMENT, codeOf(() -> PalettedContainer.fromNbt(packed, 64, 1, false)));
+            assertEquals(ErrorCode.INVALID_ARGUMENT,
+                    codeOf(() -> container.set(0, new NbtString("minecraft:dirt"))));
+        } finally {
+            BitStorage.allocator = original;
+        }
+
+        // 記憶域を作れなければ、パレットも増やさない
+        assertEquals(List.of(air), container.palette());
+        assertEquals(List.of("palette"), List.copyOf(container.toNbt().keys()));
+    }
+
+    // ------------------------------------------------------------------
+    // コンテナに渡したタグ
+    // ------------------------------------------------------------------
+
+    private static NbtCompound named(String name) {
+        NbtCompound result = new NbtCompound();
+        result.setString("Name", name);
+        return result;
+    }
+
+    @Test
+    void filledとsetとfillは足すタグを複製して持つ() {
+        NbtCompound air = named("minecraft:air");
+        PalettedContainer container = PalettedContainer.filled(air, 64, 4);
+        air.setString("Name", "changed");
+        assertEquals(named("minecraft:air"), container.get(0));
+
+        NbtCompound stone = named("minecraft:stone");
+        container.set(1, stone);
+        stone.setString("Name", "changed");
+        assertEquals(named("minecraft:stone"), container.get(1));
+
+        NbtCompound dirt = named("minecraft:dirt");
+        container.fill(dirt);
+        dirt.setString("Name", "changed");
+        assertEquals(named("minecraft:dirt"), container.get(0));
+        assertEquals(List.of(named("minecraft:dirt")), container.palette());
+    }
+
+    @Test
+    void パレットにある値を渡すと持っている要素を使う() {
+        PalettedContainer container = PalettedContainer.filled(named("minecraft:air"), 64, 4);
+        container.set(1, named("minecraft:stone"));
+        NbtTag air = container.get(0);
+        NbtTag stone = container.get(1);
+
+        container.set(2, named("minecraft:stone"));
+        assertSame(stone, container.get(2));
+        container.set(2, named("minecraft:air"));
+        assertSame(air, container.get(2));
+        container.fill(named("minecraft:stone"));
+        assertSame(stone, container.get(0));
+        // getとpaletteは、コンテナが持つタグをそのまま返す
+        assertSame(stone, container.palette().get(0));
+    }
+
+    @Test
+    void set_ownedは渡したタグをそのまま持つ() {
+        PalettedContainer container = PalettedContainer.filled(named("minecraft:air"), 64, 4);
+        NbtCompound stone = named("minecraft:stone");
+
+        // ライブラリの中で作ったタグは、もう一度複製しない
+        container.setOwned(1, stone);
+
+        assertSame(stone, container.get(1));
     }
 }

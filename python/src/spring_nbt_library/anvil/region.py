@@ -31,7 +31,8 @@ from ._files import (
     create_directories,
     ensure_removable,
     ensure_replaceable,
-    file_exists,
+    ensure_temporary_creatable,
+    regular_file_exists,
     remove_if_exists,
     replace_files,
     resolve_link,
@@ -175,6 +176,7 @@ class RegionPos:
         x = int(matched.group(1))
         z = int(matched.group(2))
 
+        # i32に収まらない座標の名前は、リージョンの名前とみなさない
         if not I32_MIN <= x <= I32_MAX or not I32_MIN <= z <= I32_MAX:
             return None
 
@@ -303,6 +305,7 @@ class RegionFile:
         :param path: ``r.X.Z.mca``という名前のファイル
         座標はファイル名から読み取る
         :param mode: 読み取り専用か読み書きか
+        :raises SpringNbtError: ファイルを読めない場合と、通常のファイルでない場合（IO）
         """
         position = RegionPos.from_file_name(os.path.basename(path))
 
@@ -310,7 +313,8 @@ class RegionFile:
             raise SpringNbtError.invalid_argument(
                 "リージョンファイル名として解釈できない: %s" % os.path.basename(path))
 
-        exists = file_exists(path)
+        # FIFOなどは開くと止まるので、開く前に種類を調べる
+        exists = regular_file_exists(path)
 
         # 既にあるファイルは読み込み、無ければ空のヘッダだけを組み立てる
         if exists:
@@ -747,12 +751,15 @@ class RegionFile:
     # -- 出力 ---------------------------------------------------------------
 
     def _ensure_target_replaceable(self) -> None:
-        """書き出すときに置き換えるファイルについて、置き換えてよいかを確かめる（内部用）
+        """書き出すときの置き換えができるかを確かめる（内部用）
 
-        :raises SpringNbtError: 書き込み禁止か、フォルダの場合（IO）
+        :raises SpringNbtError: ファイルが書き込み禁止か通常のファイルでない場合と、
+            そのフォルダに一時ファイルを作れない場合（IO）
         """
         try:
-            ensure_replaceable(resolve_link(self._path))
+            target = resolve_link(self._path)
+            ensure_replaceable(target)
+            ensure_temporary_creatable(target)
         except OSError as error:
             raise SpringNbtError(ErrorCode.IO, "ファイルへ書けない: %s" % self._path) from error
 
@@ -856,6 +863,9 @@ class RegionFile:
         external = self._external_path(chunk_x, chunk_z)
 
         try:
+            # 通常のファイルでなければ、開かずにIOにする
+            regular_file_exists(external)
+
             with open(external, "rb") as handle:
                 return handle.read()
         except FileNotFoundError as error:

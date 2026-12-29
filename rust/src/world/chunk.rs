@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::{Error, ErrorCode, Result};
+use crate::nbt::mutf8;
 use crate::nbt::tag::{NbtCompound, NbtList, NbtString, NbtTag, TagType};
 use crate::MIN_SUPPORTED_DATA_VERSION;
 
@@ -69,6 +70,39 @@ fn describe_chunk(data_version: Option<i32>) -> String {
         Some(version) => format!("DataVersion {version}のチャンク"),
         None => "DataVersionの無いチャンク".to_string(),
     }
+}
+
+/// NBTの文字列に書ける長さを超えていれば[`ErrorCode::InvalidArgument`]
+fn check_name_length(name: &str) -> Result<()> {
+    // MUTF-8はUTF-8の2倍より長くならないので、短い名前は数えない
+    if name.len() <= mutf8::MAX_BYTE_LENGTH / 2 {
+        return Ok(());
+    }
+
+    let length = mutf8::byte_length(name);
+
+    // NBTの文字列の長さは2バイトで書くので、65535が上限
+    if length > mutf8::MAX_BYTE_LENGTH {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!("名前が長すぎる: MUTF-8で{length}バイト（上限{}）", mutf8::MAX_BYTE_LENGTH),
+        ));
+    }
+
+    Ok(())
+}
+
+/// ブロックの名前とプロパティが、NBTに書ける長さかを確かめる
+fn check_state_lengths(state: &BlockState) -> Result<()> {
+    check_name_length(state.name())?;
+
+    // プロパティの名前と値も、それぞれ1つの文字列として書く
+    for (key, value) in state.properties() {
+        check_name_length(key)?;
+        check_name_length(value)?;
+    }
+
+    Ok(())
 }
 
 /// ブロック状態を置くときに使うパレット要素を決める
@@ -1012,6 +1046,8 @@ impl Chunk {
         let state: &BlockState = &borrowed;
         let format = self.require_format()?;
         check_local_coordinates(x, z)?;
+        // 書き出せない名前は、チャンクを変える前に断る
+        check_state_lengths(state)?;
         let section_y = y >> 4;
         let index = block_index(x, y, z);
 
@@ -1157,6 +1193,8 @@ impl Chunk {
     pub fn set_biome(&mut self, x: i32, y: i32, z: i32, biome: &str) -> Result<()> {
         let format = self.require_named_biomes()?;
         check_local_coordinates(x, z)?;
+        // 書き出せない名前は、チャンクを変える前に断る
+        check_name_length(biome)?;
         let section_y = y >> 4;
         let index = named_biome_index(format, x, y, z);
 

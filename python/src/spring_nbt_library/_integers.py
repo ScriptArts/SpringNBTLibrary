@@ -23,6 +23,7 @@ def describe(value) -> str:
 
     桁数の非常に多い整数は、10進の文字列にする時点で言語の例外になるので、ビット数で言い表す
     """
+    # 64bitを超える整数はビット数で表す
     if isinstance(value, int) and value.bit_length() > 64:
         return "%dビットの整数" % value.bit_length()
 
@@ -44,6 +45,7 @@ def to_i32(value, name: str) -> int:
     except TypeError as error:
         raise SpringNbtError.invalid_argument("%sが整数でない: %s" % (name, describe(value))) from error
 
+    # ほかの言語のintに収まらない値は受け付けない
     if not I32_MIN <= number <= I32_MAX:
         raise SpringNbtError.invalid_argument("%sがi32の範囲外: %s" % (name, describe(number)))
 

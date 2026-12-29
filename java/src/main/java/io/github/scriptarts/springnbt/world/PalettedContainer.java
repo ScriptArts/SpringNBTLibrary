@@ -45,6 +45,7 @@ public final class PalettedContainer {
 
     private PalettedContainer(int entryCount, int minBits, boolean spanning, boolean alwaysHasData) {
         BitStorage.checkBits(minBits);
+        BitStorage.checkEntryCount(entryCount);
         this.entryCount = entryCount;
         this.minBits = minBits;
         this.spanning = spanning;
@@ -106,16 +107,18 @@ public final class PalettedContainer {
 
     /**
      * 単一の値で埋めたコンテナを作る
+     * 値は複製して持つので、あとで書き換えてもコンテナは変わらない
      *
      * @param value      値
      * @param entryCount エントリ数
      * @param minBits    ビット幅の下限
      * @return コンテナ
+     * @throws SpringNbtException minBitsが1〜31の外か、entryCountが負の場合（INVALID_ARGUMENT）
      */
     public static PalettedContainer filled(NbtTag value, int entryCount, int minBits) {
         Objects.requireNonNull(value, "value");
         PalettedContainer result = new PalettedContainer(entryCount, minBits, false, false);
-        result.palette.add(value);
+        result.palette.add(value.copy());
         return result;
     }
 
@@ -127,7 +130,8 @@ public final class PalettedContainer {
      * @param minBits             ビット幅の下限
      * @param lenientBitStorage   dataの長さが合わないとき、長さから逆算するか
      * @return コンテナ
-     * @throws SpringNbtException minBitsが1〜31の外の場合（INVALID_ARGUMENT）、
+     * @throws SpringNbtException minBitsが1〜31の外か、entryCountが負の場合と、
+     * 記憶域のメモリを確保できない場合（INVALID_ARGUMENT）、
      * パレットが空、dataの長さが合わない、添字がパレット範囲外のいずれか（MALFORMED_DATA）
      */
     public static PalettedContainer fromNbt(
@@ -148,6 +152,7 @@ public final class PalettedContainer {
             NbtCompound nbt, int entryCount, int minBits, boolean lenientBitStorage) {
         Objects.requireNonNull(nbt, "nbt");
         BitStorage.checkBits(minBits);
+        BitStorage.checkEntryCount(entryCount);
         NbtList paletteTag = nbt.optList("palette");
 
         if (paletteTag == null || paletteTag.size() == 0) {
@@ -266,7 +271,7 @@ public final class PalettedContainer {
         // 候補が無いか、幅によって添字が変わるなら、値を取り違えうるので読まない
         if (!BitStorage.hasSameValues(found)) {
             throw SpringNbtException.malformed("dataの長さ" + data.length
-                    + "に合うビット幅が1つに決まらない（候補" + found.size() + "個、パレット" + paletteLength + "要素）");
+                    + "に合うビット幅が無いか、幅によって中身が変わる（候補" + found.size() + "個、パレット" + paletteLength + "要素）");
         }
 
         return found.get(0).resize(bits);
@@ -425,30 +430,68 @@ public final class PalettedContainer {
 
     /**
      * 添字の値を書き換える
-     * パレットに無ければ追加する
+     * パレットに無ければ、複製して追加する
      *
      * @param index 添字
      * @param value 値
+     * @throws SpringNbtException 添字が範囲外の場合と、記憶域のメモリを確保できない場合（INVALID_ARGUMENT）
      */
     public void set(int index, NbtTag value) {
         Objects.requireNonNull(value, "value");
+        write(index, value, true);
+    }
+
+    /**
+     * {@link #set}と同じだが、パレットに足すタグを複製しない
+     * ライブラリの中で作ったばかりで、ほかから書き換えられないタグに使う
+     */
+    void setOwned(int index, NbtTag value) {
+        write(index, value, false);
+    }
+
+    /**
+     * {@link #set}と{@link #setOwned}の本体
+     * copyWhenAddedがtrueなら、パレットに足すタグを複製する
+     */
+    private void write(int index, NbtTag value, boolean copyWhenAdded) {
         checkIndex(index);
 
-        int paletteIndex = indexOfOrAdd(value);
+        int paletteSize = palette.size();
+        int paletteIndex = palette.indexOf(value);
+
+        // パレットに無ければ末尾へ足す
+        if (paletteIndex < 0) {
+            NbtTag added = value;
+
+            // 呼び出し側があとで書き換えても中身が変わらないようにする
+            if (copyWhenAdded) {
+                added = value.copy();
+            }
+
+            palette.add(added);
+            paletteIndex = paletteSize;
+        }
 
         // 記憶域が無く、書き込む値も0番目なら何もしなくてよい
         if (storage == null && paletteIndex == 0) {
             return;
         }
 
-        ensureStorage();
+        try {
+            ensureStorage();
 
-        // 指す添字が変わらなければ、中身は変わらない
-        if (storage.get(index) == paletteIndex) {
-            return;
+            // 指す添字が変わらなければ、中身は変わらない
+            if (storage.get(index) == paletteIndex) {
+                return;
+            }
+
+            ownData();
+        } catch (SpringNbtException error) {
+            // 記憶域を用意できなければ、足した要素も取り消す
+            palette.subList(paletteSize, palette.size()).clear();
+            throw error;
         }
 
-        ownData();
         storage.set(index, paletteIndex);
         modified = true;
     }
@@ -456,6 +499,7 @@ public final class PalettedContainer {
     /**
      * 全エントリを1つの値で埋める
      * パレットもその1要素だけにする
+     * 値がパレットに無ければ、複製して持つ
      *
      * @param value 値
      */
@@ -467,8 +511,17 @@ public final class PalettedContainer {
             modified = true;
         }
 
+        int found = palette.indexOf(value);
+        NbtTag entry;
+        // パレットにある値は持っている要素を使い、新しく足すときだけ複製する
+        if (found < 0) {
+            entry = value.copy();
+        } else {
+            entry = palette.get(found);
+        }
+
         palette.clear();
-        palette.add(value);
+        palette.add(entry);
         storage = null;
     }
 
@@ -526,22 +579,6 @@ public final class PalettedContainer {
             storage = rebuilt;
             sharesData = false;
         }
-    }
-
-    /**
-     * パレット内の位置を返す
-     * 無ければ末尾へ追加する
-     */
-    private int indexOfOrAdd(NbtTag value) {
-        // パレットは高々4096要素なので線形探索で足りる
-        for (int index = 0; index < palette.size(); index++) {
-            if (palette.get(index).equals(value)) {
-                return index;
-            }
-        }
-
-        palette.add(value);
-        return palette.size() - 1;
     }
 
     /** 記憶域の配列をほかと共有していれば複製する */

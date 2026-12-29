@@ -74,6 +74,7 @@ public final class MinecraftWorld implements AutoCloseable {
      * nullなら既定値
      * @return ワールド
      * @throws SpringNbtException ディレクトリやlevel.datが無い場合、
+     *                            level.datが通常のファイルでない場合、
      *                            または書き込みモードでsession.lockを取得できない場合、
      *                            またはformatDataVersionが1519未満の場合
      */
@@ -93,8 +94,9 @@ public final class MinecraftWorld implements AutoCloseable {
 
         Path levelPath = directory.resolve("level.dat");
 
-        if (!Files.exists(levelPath)) {
-            throw new SpringNbtException(ErrorCode.IO, "level.dat が無い: " + levelPath);
+        // FIFOなどは開くと止まるので、通常のファイルだけを読む
+        if (!WorldLayout.isRegularFile(levelPath)) {
+            throw new SpringNbtException(ErrorCode.IO, "level.dat が無いか、通常のファイルではない: " + levelPath);
         }
 
         // 書き込むなら、Minecraftが起動中でないことを先に確かめる
@@ -216,6 +218,7 @@ public final class MinecraftWorld implements AutoCloseable {
         Path path = layout.playerDirectory(directory);
         List<String> found = new ArrayList<>();
 
+        // フォルダが無ければ、プレイヤーはいない
         if (!WorldLayout.isDirectory(path)) {
             return found;
         }
@@ -292,7 +295,8 @@ public final class MinecraftWorld implements AutoCloseable {
             List<SafeFiles.FileWrite> writes = new ArrayList<>();
 
             // 既存のlevel.datは、置き換える前にlevel.dat_oldへ退避する
-            if (Files.exists(path)) {
+            // 開いたあとでFIFOなどに変わっていた場合は、読むと止まるので退避しない
+            if (WorldLayout.isRegularFile(path)) {
                 Path backupTarget = SafeFiles.resolveLink(backup);
                 Path attributesFrom = backupTarget;
 

@@ -278,7 +278,8 @@ impl RegionFile {
             }
         };
 
-        let exists = files::exists(path)?;
+        // FIFOやデバイスは読まずにIOにする
+        let exists = files::regular_file_exists(path)?;
 
         let data = if exists {
             match std::fs::read(path) {
@@ -898,7 +899,8 @@ impl RegionFile {
 
             match data {
                 None => {
-                    files::ensure_removable(&external)?;
+                    // 消すのは、通常のファイル、それを指すリンク、リンク先の無いリンクだけ
+                    files::regular_file_exists(&external)?;
                     removals.push(external);
                 }
                 Some(bytes) => {
@@ -935,6 +937,7 @@ impl RegionFile {
     }
 
     /// 変更の無いリージョンを初めて変える前に、ファイルを置き換えられるか確かめる
+    /// ファイルが書き込めることに加えて、置き換え先のフォルダに一時ファイルを作れることを調べる
     ///
     /// 書き出せないリージョンが変更を持つと追い出せなくなるので、フォルダはメモリを変える前にここで断る
     pub(super) fn ensure_changeable(&self) -> Result<()> {
@@ -944,8 +947,10 @@ impl RegionFile {
         }
 
         // リンクなら、実際に置き換える先を調べる
-        let checked =
-            files::resolve_link(&self.path).and_then(|target| files::ensure_replaceable(&target));
+        let checked = files::resolve_link(&self.path).and_then(|target| {
+            files::ensure_replaceable(&target)?;
+            files::ensure_temporary_creatable(&target)
+        });
         checked.map_err(|error| {
             Error::with_source(
                 ErrorCode::Io,
@@ -1025,6 +1030,8 @@ impl RegionFile {
 
     fn read_external_file(&self, index: usize) -> Result<Vec<u8>> {
         let external = self.external_path(index);
+        // FIFOやデバイスは読まずにIOにする
+        files::regular_file_exists(&external)?;
 
         std::fs::read(&external).map_err(|error| {
             // ファイルが無いのはデータの誤り、それ以外は入出力の失敗

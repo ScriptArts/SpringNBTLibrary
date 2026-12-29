@@ -129,7 +129,8 @@ public final class RegionFile implements AutoCloseable {
      * 座標はファイル名から読み取る
      * @param mode 読み取り専用か読み書きか
      * @return 開いたリージョン
-     * @throws SpringNbtException ファイル名から座標を読み取れない、または読み込みに失敗した場合
+     * @throws SpringNbtException ファイル名から座標を読み取れない、または読み込みに失敗した場合と、
+     * その場所にフォルダやFIFOのような通常のファイルでないものがある場合
      */
     public static RegionFile open(Path path, RegionFileMode mode) {
         Objects.requireNonNull(path, "path");
@@ -147,7 +148,8 @@ public final class RegionFile implements AutoCloseable {
 
         byte[] raw;
 
-        boolean exists = SafeFiles.exists(path);
+        // FIFOなどは開くと止まるので、読む前に種類を確かめる
+        boolean exists = SafeFiles.regularFileExists(path);
 
         // 既にあるファイルは読み込み、無ければ空のヘッダだけを組み立てる
         if (exists) {
@@ -746,7 +748,8 @@ public final class RegionFile implements AutoCloseable {
 
             // 削除する.mccは場所を調べて覚えておく
             if (entry.getValue() == null) {
-                SafeFiles.ensureRemovable(external);
+                // 通常のファイルでないものがあれば、消さずにIOにする
+                SafeFiles.regularFileExists(external);
                 removals.add(external);
                 continue;
             }
@@ -807,18 +810,22 @@ public final class RegionFile implements AutoCloseable {
 
     /**
      * 変更の無いリージョンを初めて変える前に、ファイルを置き換えられるかを確かめる
+     * ファイルを書けることに加えて、置き換え先のフォルダに一時ファイルを作れることも確かめる
      * 書けないリージョンが変更を持ったまま残ると、閉じられなくなり、ほかのリージョンを開けなくなる
      * 読み取り専用で開いたリージョンは、書き込みと削除の側でエラーになるので調べない
      *
      * @throws SpringNbtException 置き換えられない場合（{@link ErrorCode#IO}）
      */
     void ensureReplaceableBeforeChange() {
+        // 変更のあるリージョンと、読み取り専用のリージョンは確かめない
         if (dirty || mode == RegionFileMode.READ_ONLY) {
             return;
         }
 
         try {
-            SafeFiles.ensureReplaceable(SafeFiles.resolveLink(path));
+            Path target = SafeFiles.resolveLink(path);
+            SafeFiles.ensureReplaceable(target);
+            SafeFiles.ensureTemporaryCreatable(target);
         } catch (IOException error) {
             throw new SpringNbtException(ErrorCode.IO, "ファイルを置き換えられない: " + path, error);
         }
@@ -883,6 +890,8 @@ public final class RegionFile implements AutoCloseable {
 
     private byte[] readExternalFile(int index) {
         Path external = externalPath(index);
+        // FIFOなどは開くと止まるので、読む前に種類を確かめる
+        SafeFiles.regularFileExists(external);
 
         try {
             return Files.readAllBytes(external);

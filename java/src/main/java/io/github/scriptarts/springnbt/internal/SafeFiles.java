@@ -5,6 +5,8 @@ import io.github.scriptarts.springnbt.SpringNbtException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
@@ -32,11 +34,18 @@ import java.util.concurrent.ThreadLocalRandom;
  * <p>新しい内容は同じフォルダの一時ファイルに書いてディスクへ同期し、名前を本来の名前に変えて元のファイルを置き換える
  * 元のファイルを直接は書き換えないので、途中で失敗しても元の内容が残る
  * すべての名前を変えたあとで、ファイルを置いたフォルダもディスクへ同期する
+ *
+ * <p>FIFOのような通常のファイルでないものは、開くと処理が止まったり中身を壊したりするので、開く前にIOにする
  */
 public final class SafeFiles {
 
     /** シンボリックリンクをたどる回数の上限 */
     private static final int MAX_LINKS = 40;
+
+    /** Windowsで名前の変更に失敗したときに、やり直すまで待つ時間（ミリ秒） */
+    private static final long[] RETRY_PAUSES = {10, 20, 40, 80, 160, 320};
+
+    private static final boolean WINDOWS = System.getProperty("os.name").startsWith("Windows");
 
     /** 実際のファイル操作をそのまま行う{@link Operations} */
     public static final Operations DEFAULT_OPERATIONS = new Operations() {
@@ -69,7 +78,7 @@ public final class SafeFiles {
     }
 
     /**
-     * 名前を変える操作とフォルダの同期
+     * 名前を変える操作とフォルダの同期、OSの判定と待ち方
      * テストで失敗させたり、順番を確かめたりするときに差し替える
      */
     public interface Operations {
@@ -92,6 +101,26 @@ public final class SafeFiles {
          */
         default void syncDirectory(Path directory) {
             SafeFiles.syncDirectory(directory);
+        }
+
+        /**
+         * Windowsの上で動いているか
+         * Windowsでは、名前の変更に失敗したときに待ってやり直す
+         *
+         * @return Windowsならtrue
+         */
+        default boolean isWindows() {
+            return WINDOWS;
+        }
+
+        /**
+         * 名前の変更をやり直す前に待つ
+         *
+         * @param millis 待つ時間（ミリ秒）
+         * @throws InterruptedException 待っている間に割り込まれた場合
+         */
+        default void pause(long millis) throws InterruptedException {
+            Thread.sleep(millis);
         }
     }
 
@@ -130,6 +159,7 @@ public final class SafeFiles {
 
         // リンクが循環していても止まるよう、たどる回数に上限を設ける
         for (int count = 0; count < MAX_LINKS; count++) {
+            // リンクでなくなれば、そこが置き換えるファイル
             if (!Files.isSymbolicLink(current)) {
                 return current;
             }
@@ -144,18 +174,43 @@ public final class SafeFiles {
     }
 
     /**
+     * 通常のファイルがあるかを調べる
+     * シンボリックリンクはたどった先で調べる
+     * フォルダ、FIFO、ソケット、デバイスがある場合と、権限が無いなどで調べられない場合はIOにする
+     *
+     * @param path パス
+     * @return 通常のファイルがあればtrue、何も無ければfalse
+     */
+    public static boolean regularFileExists(Path path) {
+        BasicFileAttributes attributes;
+
+        try {
+            attributes = Files.readAttributes(path, BasicFileAttributes.class);
+        } catch (NoSuchFileException error) {
+            return false;
+        } catch (IOException error) {
+            // 調べられないのと無いのとは区別する
+            throw new SpringNbtException(ErrorCode.IO, "ファイルを調べられない: " + path, error);
+        }
+
+        // 通常のファイルでないものは、読むことも置き換えることもしない
+        if (!attributes.isRegularFile()) {
+            throw new SpringNbtException(ErrorCode.IO, "通常のファイルではない: " + path);
+        }
+
+        return true;
+    }
+
+    /**
      * 既にあるファイルを置き換えてよいかを確かめる
      *
      * @param path パス
      * @throws IOException 書き込み用に開けない場合
      */
     public static void ensureReplaceable(Path path) throws IOException {
-        if (!exists(path)) {
+        // まだ無いファイルは、作るだけでよい
+        if (!regularFileExists(path)) {
             return;
-        }
-
-        if (Files.isDirectory(path)) {
-            throw new SpringNbtException(ErrorCode.IO, "ディレクトリは置き換えられない: " + path);
         }
 
         // 書き込み禁止のファイルは置き換えないので、書き込み用に開けることを確かめる
@@ -163,14 +218,23 @@ public final class SafeFiles {
     }
 
     /**
-     * 消すファイルの場所にディレクトリが無いことを確かめる
+     * 置き換え先のフォルダに一時ファイルを作れるかを確かめる
+     * 置き換えのときと同じ形の名前で空のファイルを作り、すぐに消す
+     * フォルダがまだ無ければ、書き出すときに作るので確かめない
      *
-     * @param path パス
+     * @param path 置き換え先
+     * シンボリックリンクはたどってあること
+     * @throws IOException 作れない場合
      */
-    public static void ensureRemovable(Path path) {
-        if (Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
-            throw new SpringNbtException(ErrorCode.IO, "ディレクトリは削除できない: " + path);
+    public static void ensureTemporaryCreatable(Path path) throws IOException {
+        // ファイル名だけのパスにも親があるよう、絶対パスにする
+        if (!exists(path.toAbsolutePath().getParent())) {
+            return;
         }
+
+        Path temporary = temporaryPath(path);
+        Files.createFile(temporary);
+        discard(temporary);
     }
 
     /**
@@ -234,13 +298,57 @@ public final class SafeFiles {
         }
 
         try {
-            operations.rename(next.temporary(), next.path());
+            renameWithRetry(next, operations);
         } finally {
             // 置き換えた新しいファイルにも、置き換えられなかった元のファイルにも、属性を付け直す
             if (readOnly != null) {
                 restoreReadOnly(readOnly);
             }
         }
+    }
+
+    /**
+     * 名前を変える
+     * Windowsでは、ウイルス対策ソフトなどがファイルを一瞬開いているだけで失敗するので、間隔を延ばしながら合計7回まで試す
+     */
+    private static void renameWithRetry(Temporary next, Operations operations) throws IOException {
+        // 失敗するたびに、次の時間だけ待ってやり直す
+        for (long millis : RETRY_PAUSES) {
+            try {
+                operations.rename(next.temporary(), next.path());
+                return;
+            } catch (IOException error) {
+                // ほかの環境の失敗と、待っても直らない失敗はやり直さない
+                if (!operations.isWindows() || !mayBeInUse(error)) {
+                    throw error;
+                }
+
+                pauseBeforeRetry(millis, operations, error);
+            }
+        }
+
+        // 最後の試行の失敗は、そのまま呼び出し元へ返す
+        operations.rename(next.temporary(), next.path());
+    }
+
+    /** 指定の時間だけ待つ */
+    private static void pauseBeforeRetry(long millis, Operations operations, IOException failure) throws IOException {
+        try {
+            operations.pause(millis);
+        } catch (InterruptedException interrupted) {
+            // 割り込まれたらやり直しをやめ、割り込みの状態は呼び出し側へ残す
+            Thread.currentThread().interrupt();
+            throw failure;
+        }
+    }
+
+    /**
+     * ほかのプログラムがファイルを開いているときに、Windowsで起きうる失敗か
+     * アクセス拒否はAccessDeniedExceptionになる
+     * 共有違反とロック違反には専用の型が無く、エラー番号も取れないので、下位の型ではないFileSystemExceptionかで判断する
+     */
+    private static boolean mayBeInUse(IOException error) {
+        return error instanceof AccessDeniedException || error.getClass() == FileSystemException.class;
     }
 
     /**
@@ -255,6 +363,7 @@ public final class SafeFiles {
 
         DosFileAttributeView view = Files.getFileAttributeView(path, DosFileAttributeView.class);
 
+        // 読み取り専用でなければ、属性を外す必要が無い
         if (view == null || !view.readAttributes().isReadOnly()) {
             return null;
         }
@@ -281,8 +390,7 @@ public final class SafeFiles {
             original = Files.readAttributes(source, PosixFileAttributes.class);
         }
 
-        String suffix = Integer.toHexString(ThreadLocalRandom.current().nextInt());
-        Path temporary = path.resolveSibling(path.getFileName() + "." + suffix + ".tmp");
+        Path temporary = temporaryPath(path);
         FileChannel channel = FileChannel.open(temporary, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
         boolean completed = false;
 
@@ -315,6 +423,12 @@ public final class SafeFiles {
         }
 
         return temporary;
+    }
+
+    /** 置き換え先と同じフォルダの、重ならない一時ファイルのパス */
+    private static Path temporaryPath(Path path) {
+        String suffix = Integer.toHexString(ThreadLocalRandom.current().nextInt());
+        return path.resolveSibling(path.getFileName() + "." + suffix + ".tmp");
     }
 
     /**

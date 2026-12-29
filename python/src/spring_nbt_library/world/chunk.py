@@ -857,6 +857,7 @@ class Chunk:
 
         section = self._sections.get(y >> 4)
 
+        # セクションかブロックが無ければ、返す値が無い
         if section is None or section.block_states is None:
             return None
 
@@ -912,7 +913,8 @@ class Chunk:
 
         # 書き戻すときに読んだときと同じ形式になるよう、世代ごとに決めたDataVersionで読み書きする
         entry = _palette_entry_for(section.block_states, state, chunk_format.palette_data_version)
-        section.block_states.set(block_index(x, y, z), entry)
+        # パレットに足すのは今作ったタグなので、複製しない
+        section.block_states._set_owned(block_index(x, y, z), entry)
 
         # 後ろの位置から並んでいるので、削除しても残りの位置はずれない
         for values, position in removals:
@@ -993,7 +995,8 @@ class Chunk:
             raise SpringNbtError.invalid_argument(
                 "Y=%d を含むセクション（Y=%d）が無いか、バイオームを持たない" % (y, section_y))
 
-        section.biomes.set(_named_biome_index(chunk_format, x, y, z), NbtString(biome))
+        # パレットに足すのは今作ったタグなので、複製しない
+        section.biomes._set_owned(_named_biome_index(chunk_format, x, y, z), NbtString(biome))
         self._modified = True
 
     def get_biome_id(self, x: int, y: int, z: int) -> Optional[int]:

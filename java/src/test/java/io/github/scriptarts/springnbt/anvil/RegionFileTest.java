@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -12,6 +13,7 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import io.github.scriptarts.springnbt.ErrorCode;
 import io.github.scriptarts.springnbt.SpringNbt;
 import io.github.scriptarts.springnbt.SpringNbtException;
+import io.github.scriptarts.springnbt.SpecialFiles;
 import io.github.scriptarts.springnbt.internal.Compressions;
 import io.github.scriptarts.springnbt.internal.SafeFiles;
 import io.github.scriptarts.springnbt.nbt.NbtByteArray;
@@ -19,12 +21,19 @@ import io.github.scriptarts.springnbt.nbt.NbtCompound;
 import io.github.scriptarts.springnbt.nbt.NbtInt;
 import io.github.scriptarts.springnbt.nbt.NbtString;
 import java.io.ByteArrayOutputStream;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.channels.FileChannel;
+import java.nio.file.AccessDeniedException;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
@@ -35,10 +44,13 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 import java.util.zip.GZIPOutputStream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.EnabledOnOs;
 import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
@@ -1893,5 +1905,355 @@ class RegionFileTest {
 
         region.close();
         checkFiles(work, current);
+    }
+
+    // -- 通常のファイルでないもの ------------------------------------------
+
+    @ParameterizedTest
+    @ValueSource(strings = {"folder", "folder-link", "fifo", "fifo-link", "socket", "device-link"})
+    @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void 通常のファイルでないmcaは読みも書きもIO(String kind) throws IOException, InterruptedException {
+        Path path = work.resolve("r.0.0.mca");
+        SpecialFiles.place(path, kind);
+
+        assertIo(() -> RegionFile.open(path, RegionFileMode.READ_ONLY));
+        assertIo(() -> RegionFile.open(path, RegionFileMode.READ_WRITE));
+
+        // 読み取り専用でも読み書きでも同じ
+        for (RegionFileMode mode : RegionFileMode.values()) {
+            try (RegionFolder folder = RegionFolder.open(work, mode)) {
+                // 名前だけを見る一覧には含まれる
+                assertEquals(List.of(new RegionPos(0, 0)), folder.regionPositions());
+                assertIo(() -> folder.hasChunk(0, 0));
+                assertIo(() -> folder.readChunk(0, 0));
+                assertIo(folder::chunkPositions);
+            }
+        }
+
+        try (RegionFolder folder = RegionFolder.open(work, RegionFileMode.READ_WRITE)) {
+            assertIo(() -> folder.writeChunk(0, 0, sampleChunk(0, 0)));
+            assertIo(() -> folder.deleteChunk(0, 0));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"folder", "folder-link", "fifo", "fifo-link", "socket", "device-link"})
+    @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void 通常のファイルでないmccは読みも書きもIO(String kind) throws IOException, InterruptedException {
+        Path path = makeRegion(work);
+        Path external = work.resolve("c.0.0.mcc");
+        Files.delete(external);
+        SpecialFiles.place(external, kind);
+        byte[] before = Files.readAllBytes(path);
+        RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+
+        assertIo(() -> region.readChunkRaw(0, 0));
+
+        // 外部へ退避する書き込みは、置き換えられない
+        region.writeChunkRaw(0, 0, raw(externalBytes(3)));
+        assertIo(region::flush);
+
+        // 内部に収まる書き込みと削除は.mccを消すので、これもできない
+        region.writeChunk(0, 0, sampleChunk(0, 0));
+        assertIo(region::flush);
+        assertTrue(region.deleteChunk(0, 0));
+        assertIo(region::flush);
+
+        assertArrayEquals(before, Files.readAllBytes(path));
+        assertTrue(Files.exists(external, LinkOption.NOFOLLOW_LINKS));
+
+        // 取り除けば書き出せる
+        Files.delete(external);
+        region.close();
+        assertFalse(RegionFile.open(path).hasChunk(0, 0));
+    }
+
+    @Test
+    @Timeout(value = 30, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
+    void 開いたあとでFIFOに変わったmcaは書き出しがIO() throws IOException, InterruptedException {
+        Path path = makeTwoChunkRegion();
+        RegionFolder folder = RegionFolder.open(work, RegionFileMode.READ_WRITE);
+        RegionFile region = folder.region(0, 0);
+        Files.delete(path);
+        SpecialFiles.fifo(path);
+
+        // 変更の無いリージョンは、変える前に分かる
+        assertIo(() -> folder.writeChunk(2, 0, sampleChunk(2, 0)));
+        assertFalse(folder.hasChunk(2, 0));
+
+        // 直接変更したリージョンは、書き出すときに分かる
+        region.writeChunk(2, 0, sampleChunk(2, 0));
+        assertIo(folder::flush);
+
+        Files.delete(path);
+        folder.close();
+        assertTrue(RegionFile.open(path).hasChunk(2, 0));
+    }
+
+    // -- 一時ファイルを作れないフォルダ --------------------------------------
+
+    @Test
+    void 一時ファイルを作れないフォルダのリージョンは変える前にIOになる() throws IOException {
+        Path directory = Files.createDirectory(work.resolve("region"));
+
+        try (RegionFolder writer = RegionFolder.open(directory, RegionFileMode.READ_WRITE)) {
+            writer.writeChunk(0, 0, sampleChunk(0, 0));
+            writer.writeChunk(32, 0, sampleChunk(32, 0));
+        }
+
+        List<String> before = snapshot(directory);
+        restrict(directory, "r-xr-xr-x", () -> !canCreateIn(directory));
+
+        try (RegionFolder folder = RegionFolder.open(directory, RegionFileMode.READ_WRITE, 1)) {
+            assertIo(() -> folder.writeChunk(1, 0, sampleChunk(1, 0)));
+            assertFalse(folder.hasChunk(1, 0));
+            assertIo(() -> folder.deleteChunk(0, 0));
+            assertTrue(folder.hasChunk(0, 0));
+            // 消すチャンクが無ければ確かめない
+            assertFalse(folder.deleteChunk(5, 0));
+            // ファイルの無いリージョンも、フォルダがあれば確かめる
+            assertIo(() -> folder.writeChunk(64, 0, sampleChunk(64, 0)));
+
+            // 書けないリージョンが変更を持たないので、ほかのリージョンを読める
+            assertIo(() -> folder.writeChunk(33, 0, sampleChunk(33, 0)));
+            assertTrue(folder.hasChunk(32, 0));
+            assertTrue(folder.hasChunk(0, 0));
+            folder.flush();
+            assertEquals(before, snapshot(directory));
+
+            setMode(directory, "rwxr-xr-x");
+            folder.writeChunk(1, 0, sampleChunk(1, 0));
+        } finally {
+            setMode(directory, "rwxr-xr-x");
+        }
+
+        // 確かめに使ったファイルは残らない
+        assertEquals(List.of("r.0.0.mca", "r.1.0.mca"), names(directory));
+    }
+
+    @Test
+    void 一時ファイルはリンク先のフォルダに作れるかを確かめる() throws IOException {
+        Path directory = Files.createDirectory(work.resolve("region"));
+        Path store = Files.createDirectory(work.resolve("store"));
+        makeTwoChunkRegion();
+        Files.move(work.resolve("r.0.0.mca"), store.resolve("data.mca"));
+
+        try {
+            Files.createSymbolicLink(directory.resolve("r.0.0.mca"), Path.of("..", "store", "data.mca"));
+        } catch (IOException | UnsupportedOperationException error) {
+            assumeTrue(false, "シンボリックリンクを作れない");
+        }
+
+        // リンクのあるフォルダに書けなくても、置き換える先のフォルダに書ければ変えられる
+        restrict(directory, "r-xr-xr-x", () -> !canCreateIn(directory));
+
+        try (RegionFolder folder = RegionFolder.open(directory, RegionFileMode.READ_WRITE)) {
+            folder.writeChunk(2, 0, sampleChunk(2, 0));
+        } finally {
+            setMode(directory, "rwxr-xr-x");
+        }
+
+        List<String> before = snapshot(store);
+        restrict(store, "r-xr-xr-x", () -> !canCreateIn(store));
+
+        try (RegionFolder folder = RegionFolder.open(directory, RegionFileMode.READ_WRITE)) {
+            assertIo(() -> folder.writeChunk(3, 0, sampleChunk(3, 0)));
+            folder.flush();
+        } finally {
+            setMode(store, "rwxr-xr-x");
+        }
+
+        assertEquals(before, snapshot(store));
+    }
+
+    @Test
+    void フォルダがまだ無ければ一時ファイルを作れるかは確かめない() throws IOException {
+        Path parent = Files.createDirectory(work.resolve("parent"));
+        Path directory = parent.resolve("region");
+        restrict(parent, "r-xr-xr-x", () -> !canCreateIn(parent));
+
+        try (RegionFolder folder = RegionFolder.open(directory, RegionFileMode.READ_WRITE)) {
+            folder.writeChunk(0, 0, sampleChunk(0, 0));
+            assertIo(folder::flush);
+            setMode(parent, "rwxr-xr-x");
+        } finally {
+            setMode(parent, "rwxr-xr-x");
+        }
+
+        assertEquals(List.of("r.0.0.mca"), names(directory));
+    }
+
+    // -- Windowsでの置き換えのやり直し ---------------------------------------
+
+    /** 名前の変更を指定の回数だけ失敗させ、待った時間を記録する */
+    private static final class Busy implements SafeFiles.Operations {
+
+        private final boolean windows;
+        private final Supplier<IOException> failure;
+        private final List<Long> pauses = new ArrayList<>();
+        private IOException last;
+        private int failures;
+        private int attempts;
+
+        Busy(boolean windows, int failures, Supplier<IOException> failure) {
+            this.windows = windows;
+            this.failures = failures;
+            this.failure = failure;
+        }
+
+        @Override
+        public void rename(Path temporary, Path target) throws IOException {
+            attempts++;
+
+            // 指定の回数を使い切るまでは失敗させる
+            if (failures > 0) {
+                failures--;
+                last = failure.get();
+                throw last;
+            }
+
+            SafeFiles.Operations.super.rename(temporary, target);
+        }
+
+        @Override
+        public boolean isWindows() {
+            return windows;
+        }
+
+        @Override
+        public void pause(long millis) {
+            pauses.add(millis);
+        }
+    }
+
+    private static final List<Long> RETRY_PAUSES = List.of(10L, 20L, 40L, 80L, 160L, 320L);
+
+    /** 置き換えの失敗の種類 */
+    private static Supplier<IOException> renameFailure(String kind) {
+        return switch (kind) {
+            case "access" -> () -> new AccessDeniedException("r.0.0.mca");
+            // 共有違反とロック違反は、下位の型を持たないFileSystemExceptionになる
+            case "sharing" -> () -> new FileSystemException("r.0.0.mca", null, "使用中");
+            case "missing" -> () -> new NoSuchFileException("r.0.0.mca");
+            case "exists" -> () -> new FileAlreadyExistsException("r.0.0.mca");
+            case "atomic" -> () -> new AtomicMoveNotSupportedException("a", "b", "c");
+            default -> () -> new IOException("置き換えの失敗");
+        };
+    }
+
+    @ParameterizedTest
+    @CsvSource({"access, 1", "access, 3", "access, 6", "sharing, 2"})
+    void Windowsでは使用中の失敗を待ってやり直す(String kind, int failures) {
+        Path path = work.resolve("r.0.0.mca");
+        Busy busy = new Busy(true, failures, renameFailure(kind));
+
+        try (RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE)) {
+            region.fileOperations = busy;
+            region.writeChunk(0, 0, sampleChunk(0, 0));
+            region.flush();
+        }
+
+        assertEquals(failures + 1, busy.attempts);
+        assertEquals(RETRY_PAUSES.subList(0, failures), busy.pauses);
+        assertTrue(RegionFile.open(path).hasChunk(0, 0));
+    }
+
+    @Test
+    void Windowsで7回失敗すれば最後のエラーでIOになる() throws IOException {
+        Path path = makeTwoChunkRegion();
+        List<String> before = snapshot(work);
+        Busy busy = new Busy(true, 7, renameFailure("access"));
+        RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+        region.fileOperations = busy;
+        region.writeChunk(2, 0, sampleChunk(2, 0));
+
+        SpringNbtException error = assertThrows(SpringNbtException.class, region::flush);
+
+        assertEquals(ErrorCode.IO, error.code());
+        assertSame(busy.last, error.getCause());
+        assertEquals(7, busy.attempts);
+        assertEquals(RETRY_PAUSES, busy.pauses);
+        assertEquals(before, snapshot(work));
+
+        // 変更は残っているので、あとから書き出せる
+        region.close();
+        assertTrue(RegionFile.open(path).hasChunk(2, 0));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "true, missing",
+        "true, exists",
+        "true, atomic",
+        "true, other",
+        "false, access",
+        "false, sharing",
+    })
+    void ほかの環境やほかの失敗ではやり直さない(boolean windows, String kind) {
+        Busy busy = new Busy(windows, 1, renameFailure(kind));
+        RegionFile region = RegionFile.open(work.resolve("r.0.0.mca"), RegionFileMode.READ_WRITE);
+        region.fileOperations = busy;
+        region.writeChunk(0, 0, sampleChunk(0, 0));
+
+        assertIo(region::flush);
+
+        assertEquals(1, busy.attempts);
+        assertEquals(List.of(), busy.pauses);
+    }
+
+    @Test
+    void 待っている間に割り込まれたらやり直さずにIOになる() throws IOException {
+        Busy busy = new Busy(true, 7, renameFailure("access"));
+        SafeFiles.Operations interrupted = new SafeFiles.Operations() {
+            @Override
+            public void rename(Path temporary, Path target) throws IOException {
+                busy.rename(temporary, target);
+            }
+
+            @Override
+            public boolean isWindows() {
+                return true;
+            }
+
+            @Override
+            public void pause(long millis) throws InterruptedException {
+                throw new InterruptedException("割り込み");
+            }
+        };
+        RegionFile region = RegionFile.open(work.resolve("r.0.0.mca"), RegionFileMode.READ_WRITE);
+        region.fileOperations = interrupted;
+        region.writeChunk(0, 0, sampleChunk(0, 0));
+
+        assertIo(region::flush);
+
+        // 割り込みの状態は呼び出し側へ残す
+        assertTrue(Thread.interrupted());
+        assertEquals(1, busy.attempts);
+        assertEquals(List.of(), names(work));
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void Windowsで開かれているリージョンは閉じられるのを待って置き換える() throws IOException, InterruptedException {
+        Path path = makeTwoChunkRegion();
+        RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+        region.writeChunk(2, 0, sampleChunk(2, 0));
+        // java.ioで開いたファイルは、閉じるまで置き換えられない
+        FileInputStream held = new FileInputStream(path.toFile());
+        Thread closer = new Thread(() -> {
+            try {
+                Thread.sleep(100);
+                held.close();
+            } catch (IOException | InterruptedException error) {
+                throw new IllegalStateException(error);
+            }
+        });
+        closer.start();
+
+        region.flush();
+
+        closer.join();
+        region.close();
+        assertTrue(RegionFile.open(path).hasChunk(2, 0));
     }
 }

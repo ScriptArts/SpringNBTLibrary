@@ -131,9 +131,11 @@ def test_dimension_and_chunk_reject_values_that_are_not_i32(tmp_path, value):
         for position in range(3):
             args = one_of(3, position, value)
 
+            # Chunkのブロックとバイオームの操作を確かめる
             for _, operation in BLOCK_OPERATIONS:
                 assert_invalid(lambda: operation(dimension, *args))
 
+            # Dimensionの操作は数値のIDのものも確かめる
             for _, operation in BLOCK_OPERATIONS + BIOME_ID_OPERATIONS:
                 assert_invalid(lambda: operation(chunk, *args))
 

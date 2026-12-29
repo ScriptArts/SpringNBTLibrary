@@ -16,7 +16,7 @@ import { NamedTag, NbtCompound, readFile, writeBytes } from "../nbt/index.js";
 import { checkCoordinates } from "./blockPos.js";
 import { Chunk, ChunkReadOptions, ChunkWriteOptions } from "./chunk.js";
 import { BlockState } from "./blockState.js";
-import { WorldLayout } from "./worldLayout.js";
+import { WorldLayout, isDirectory } from "./worldLayout.js";
 
 /** `LevelData`が決めた構成の世代 */
 const LEVEL_LAYOUTS = new WeakMap<LevelData, WorldLayout>();
@@ -689,7 +689,8 @@ export class Dimension {
     const path = join(this.directory, name);
 
     // 生成されていない次元にはディレクトリ自体が無い
-    if (statEntry(path) === undefined && !this.#writable) {
+    // ディレクトリでないもの（通常のファイルなど）がある場合も、無いものとする
+    if (!isDirectory(path) && !this.#writable) {
       return undefined;
     }
 
@@ -748,8 +749,9 @@ export class MinecraftWorld {
 
     const levelPath = join(directory, "level.dat");
 
-    if (!existsSync(levelPath)) {
-      throw new SpringNbtError(ErrorCode.Io, `level.dat が無い: ${levelPath}`);
+    // FIFOは開くと止まるので、通常のファイルだけを読む
+    if (!isFile(levelPath)) {
+      throw new SpringNbtError(ErrorCode.Io, `level.dat が無いか、通常のファイルでない: ${levelPath}`);
     }
 
     // 書き込むなら、Minecraftが起動中でないことを先に確かめる
@@ -818,7 +820,8 @@ export class MinecraftWorld {
     this.#ensureOpen();
     const path = this.#layout.playerDirectory(this.directory);
 
-    if (statEntry(path) === undefined) {
+    // フォルダが無いか、通常のファイルなどに置き換わっていれば、プレイヤーはいない
+    if (!isDirectory(path)) {
       return [];
     }
 
@@ -886,7 +889,8 @@ export class MinecraftWorld {
       const writes: FileWrite[] = [{ path: target, data: encoded }];
 
       // 今のlevel.datがあれば、その内容を先にlevel.dat_oldへ置く
-      if (statEntry(target) !== undefined) {
+      // 開いたあとでFIFOなどに変わっていると読む操作が止まるので、通常のファイルだけを読む
+      if (isFile(target)) {
         const write: FileWrite = { path: backup, data: readFileSync(target) };
 
         // level.dat_oldがまだ無ければ、level.datの所有者と権限を引き継ぐ
@@ -899,6 +903,7 @@ export class MinecraftWorld {
 
       withReplaceable(writes.map((write) => write.path), () => replaceFiles(writes));
     } catch (error) {
+      // ライブラリのエラーは、分類を変えずにそのまま伝える
       if (error instanceof SpringNbtError) {
         throw error;
       }

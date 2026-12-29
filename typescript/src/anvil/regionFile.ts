@@ -34,11 +34,12 @@ import {
   FileWrite,
   ensureRemovable,
   ensureReplaceable,
+  ensureTemporaryCreatable,
   makeDirectories,
   removeIfExists,
   replaceFiles,
   resolveLink,
-  statIfExists,
+  statRegularFile,
 } from "./files.js";
 import { decompressLz4 } from "./lz4.js";
 import { ChunkPos, RegionPos, ensureInt32Coordinates } from "./pos.js";
@@ -89,6 +90,7 @@ export let hasAnyChunk: (region: RegionFile) => boolean;
 
 /**
  * 変更の無いリージョンを初めて変える前に、ファイルを置き換えられるかを確かめる
+ * ファイルに書き込めることと、置き換え先のフォルダに一時ファイルを作れることを見る
  * 変更を持つリージョンと、読み取り専用で開いたリージョンには何もしない
  *
  * 書けないリージョンに変更が溜まると、閉じられないままキャッシュに残り、ほかのリージョンを開けなくなる
@@ -153,8 +155,10 @@ export class RegionFile {
       }
 
       try {
-        // リンクは、置き換える先のファイルを調べる
-        ensureReplaceable(resolveLink(region.#path));
+        // リンクはたどった先のファイルと、そのフォルダを調べる
+        const target = resolveLink(region.#path);
+        ensureReplaceable(target);
+        ensureTemporaryCreatable(target);
       } catch (error) {
         throw asIoError(error, `ファイルを置き換えられない: ${region.#path}`);
       }
@@ -195,7 +199,8 @@ export class RegionFile {
 
     let raw: Uint8Array;
 
-    const exists = statIfExists(path) !== undefined;
+    // FIFOなどは開くと止まるので、通常のファイルでなければここでIOにする
+    const exists = statRegularFile(path) !== undefined;
 
     // 既にあるファイルは読み込み、無ければ空のヘッダだけを組み立てる
     if (exists) {
@@ -834,6 +839,8 @@ export class RegionFile {
 
   #readExternalFile(chunkX: number, chunkZ: number): Uint8Array {
     const external = this.#externalPath(chunkX, chunkZ);
+    // FIFOなどは開くと止まるので、通常のファイルでなければ開かない
+    statRegularFile(external);
 
     try {
       return new Uint8Array(readFileSync(external));
@@ -866,6 +873,7 @@ export class RegionFile {
 
 /** ライブラリのエラーはそのまま返し、ほかの例外はIOのエラーに包んで返す */
 function asIoError(error: unknown, message: string): SpringNbtError {
+  // ライブラリのエラーは、分類を変えずにそのまま返す
   if (error instanceof SpringNbtError) {
     return error;
   }

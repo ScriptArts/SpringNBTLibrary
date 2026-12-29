@@ -739,7 +739,8 @@ public final class Chunk {
      * @param y     絶対Y座標
      * @param z     チャンク内相対Z座標 (0..15)
      * @param state ブロック
-     * @throws SpringNbtException 対象のセクションが無い、またはblock_statesを持たない場合、
+     * @throws SpringNbtException 対象のセクションが無い、またはblock_statesを持たない場合と、
+     * 名前、プロパティ名、値のどれかがMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）、
      * 元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）
      */
     public void setBlock(int x, int y, int z, BlockState state) {
@@ -773,7 +774,8 @@ public final class Chunk {
 
         // 書き戻すときに読んだときと同じ形式になるよう、世代ごとに決めたDataVersionで読み書きする
         NbtTag entry = paletteEntryFor(section.blockStates(), state, chunkFormat.paletteDataVersion());
-        section.blockStates().set(blockIndex(x, y, z), entry);
+        // entryは、パレットにある要素か、ここで作ったばかりのタグなので、複製しない
+        section.blockStates().setOwned(blockIndex(x, y, z), entry);
 
         // 後ろの位置から並んでいるので、削除しても残りの位置はずれない
         for (BlockData removal : removals) {
@@ -908,7 +910,7 @@ public final class Chunk {
                     + "）が無いか、バイオームを持たない");
         }
 
-        section.biomes().set(namedBiomeIndex(chunkFormat, x, y, z), new NbtString(biome));
+        section.biomes().setOwned(namedBiomeIndex(chunkFormat, x, y, z), new NbtString(biome));
         modified = true;
     }
 

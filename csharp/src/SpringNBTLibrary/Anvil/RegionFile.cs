@@ -136,6 +136,8 @@ public sealed class RegionFile : IDisposable
         // 既にあるファイルは読み込み、無ければ空のヘッダだけを組み立てる
         if (exists)
         {
+            RegionFiles.EnsureRegular(path);
+
             try
             {
                 raw = File.ReadAllBytes(path);
@@ -819,7 +821,7 @@ public sealed class RegionFile : IDisposable
     /// <inheritdoc/>
     public void Dispose() => Close();
 
-    /// <summary>変更の無いリージョンを初めて変える前に、ファイルを置き換えられるかを確かめる</summary>
+    /// <summary>変更の無いリージョンを初めて変える前に、ファイルを置き換えられるかと、置き換え先のフォルダに一時ファイルを作れるかを確かめる</summary>
     /// <remarks>書けないリージョンが変更を持ったまま溜まると、<see cref="RegionFolder"/>がほかのリージョンを開けなくなる</remarks>
     /// <exception cref="SpringNbtException">置き換えられない場合（<see cref="ErrorCode.Io"/>）</exception>
     internal void EnsureChangeable()
@@ -833,7 +835,10 @@ public sealed class RegionFile : IDisposable
         try
         {
             // リンクなら、実際に置き換える先を調べる
-            RegionFiles.EnsureReplaceable(RegionFiles.ResolveLink(path));
+            string target = RegionFiles.ResolveLink(path);
+            RegionFiles.EnsureReplaceable(target);
+            // ファイルが置き換えられても、フォルダに一時ファイルを作れなければ書き出せない
+            RegionFiles.EnsureTemporaryCreatable(target);
         }
         catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
         {
@@ -861,6 +866,7 @@ public sealed class RegionFile : IDisposable
     private byte[] ReadExternalFile(int index)
     {
         string external = ExternalPath(index);
+        RegionFiles.EnsureRegular(external);
 
         try
         {

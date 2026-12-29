@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import operator
 import os
 from collections import OrderedDict
 from typing import List, Optional
@@ -63,13 +64,11 @@ class RegionFolder:
              max_cached_regions: int = DEFAULT_MAX_CACHED_REGIONS) -> "RegionFolder":
         """リージョンフォルダを開く
 
-        :raises SpringNbtError: 読み取り専用でディレクトリが存在しない場合、
-            ディレクトリでないパスを渡した場合、または上限が1未満の場合
+        :raises SpringNbtError: 読み取り専用でディレクトリが存在しない場合と、
+            ディレクトリでないパスを渡した場合（IO）、
+            上限が1以上の整数でない場合（INVALID_ARGUMENT）
         """
-        if max_cached_regions < 1:
-            raise SpringNbtError.invalid_argument(
-                "max_cached_regions は 1 以上でなければならない: %s" % describe(max_cached_regions))
-
+        max_cached_regions = _to_cache_limit(max_cached_regions)
         exists = file_exists(directory)
 
         if exists and not os.path.isdir(directory):
@@ -207,7 +206,8 @@ class RegionFolder:
     def write_chunk(self, chunk_x: int, chunk_z: int, tag: NbtCompound) -> None:
         """チャンクをNBTとして書き込む
 
-        :raises SpringNbtError: 変更の無いリージョンのファイルが書き込み禁止かフォルダの場合（IO）
+        :raises SpringNbtError: 変更の無いリージョンのファイルが書き込み禁止か通常のファイルでない場合と、
+            そのフォルダに一時ファイルを作れない場合（IO）
             メモリの内容は変えない
         """
         self._writable_region_for(chunk_x, chunk_z).write_chunk(chunk_x, chunk_z, tag)
@@ -216,7 +216,8 @@ class RegionFolder:
         """チャンクを削除する
         削除できたらTrue
 
-        :raises SpringNbtError: 消すチャンクがあり、変更の無いリージョンのファイルが書き込み禁止かフォルダの場合（IO）
+        :raises SpringNbtError: 消すチャンクがあり、変更の無いリージョンのファイルを置き換えられない場合（IO）
+            条件は:meth:`write_chunk`と同じ
         """
         file = self._existing_region_for(chunk_x, chunk_z)
 
@@ -336,8 +337,32 @@ class RegionFolder:
             raise SpringNbtError.invalid_argument("既に閉じられたリージョンフォルダ")
 
 
+def _to_cache_limit(value) -> int:
+    """開いておくリージョンの数の引数を、1以上のintへ直す
+    ``__index__``を持つ整数型（numpyの整数など）は受け付ける
+
+    :raises SpringNbtError: 整数でない場合と、1未満の場合（INVALID_ARGUMENT）
+    """
+    message = "max_cached_regions は 1 以上の整数でなければならない: %s" % describe(value)
+
+    # boolはintの一種だが、ほかの引数と同じく整数とはみなさない
+    if isinstance(value, bool):
+        raise SpringNbtError.invalid_argument(message)
+
+    try:
+        number = operator.index(value)
+    except TypeError as error:
+        raise SpringNbtError.invalid_argument(message) from error
+
+    # 1つも開いておけない数は使えない
+    if number < 1:
+        raise SpringNbtError.invalid_argument(message)
+
+    return number
+
+
 def _ensure_first_change_allowed(file: RegionFile) -> None:
-    """変更の無いリージョンを初めて変える前に、ファイルを置き換えられるかを確かめる
+    """変更の無いリージョンを初めて変える前に、ファイルとフォルダの両方を調べ、置き換えられるかを確かめる
 
     書けないリージョンが変更を持ったまま溜まると、ほかのリージョンを開けなくなる
     """

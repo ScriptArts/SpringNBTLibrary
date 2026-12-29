@@ -116,8 +116,9 @@ fn inflate(
         produced += written;
 
         if max_size >= 0 && (start + produced) as u64 > max_size as u64 {
-            // 超えるまでに壊れたブロックがあれば、そちらを先に知らせる
-            check_block_headers(input, zlib_header, &mut output[start..])?;
+            // 超える前に壊れたブロックがあれば、そちらを先に知らせる
+            let remaining = max_size as u64 - start as u64;
+            check_block_headers(input, zlib_header, &mut output[start..], remaining)?;
             return Err(Error::limit_exceeded(format!(
                 "展開後のサイズが上限 {max_size} バイトを超えた"
             )));
@@ -145,7 +146,13 @@ fn inflate(
 /// ほかの言語が使うzlibは、終わりの符号が無い符号表を、展開する前に壊れたデータとする
 /// miniz_oxideはこれを調べず入力が尽きるまで展開を続けるので、上限があると先に超えてしまう
 /// ブロックの切れ目で止めながら同じ出力先へ展開し直し、ブロックの先頭を1つずつ調べる
-fn check_block_headers(input: &[u8], zlib_header: bool, output: &mut [u8]) -> Result<()> {
+/// 手前のブロックまでの出力が`limit`を超えた場合は、上限のほうが先なので調べるのをやめる
+fn check_block_headers(
+    input: &[u8],
+    zlib_header: bool,
+    output: &mut [u8],
+    limit: u64,
+) -> Result<()> {
     let mut flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF
         | inflate_flags::TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY;
     // 次に調べるブロックの先頭の、ビット単位の位置
@@ -163,6 +170,12 @@ fn check_block_headers(input: &[u8], zlib_header: bool, output: &mut [u8]) -> Re
 
     // ブロックを1つ展開するたびに、次のブロックの先頭を調べる
     loop {
+        // このブロックより前で上限を超えていれば、壊れていてもLIMIT_EXCEEDEDにする
+        if produced as u64 > limit {
+            return Ok(());
+        }
+
+        // 終わりの符号の長さが0なら、その符号は無い
         if end_of_block_code_length(input, header_bit) == Some(0) {
             return Err(Error::malformed("圧縮データの符号表に、ブロックの終わりの符号が無い"));
         }
@@ -226,6 +239,7 @@ fn end_of_block_code_length(input: &[u8], position: usize) -> Option<u32> {
 
     // 終わりの符号を含む並びまで、リテラルと長さの符号の長さを読む
     while index <= END_OF_BLOCK {
+        // 終わりの符号に届く前に並びが尽きたら、判定しない
         if index >= literal_count {
             return None;
         }
@@ -257,6 +271,7 @@ fn read_symbol(bits: &mut BitReader<'_>, counts: &[u32; 8], symbols: &[u32]) -> 
 
         // この長さの符号の範囲に入っていれば、番号が決まる
         if let Some(offset) = code.checked_sub(first) {
+            // 符号がこの長さの範囲に入れば、番号が決まる
             if offset < count {
                 return symbols.get((index + offset) as usize).copied();
             }
@@ -422,7 +437,9 @@ mod tests {
 
         // 文字の種類と長さと圧縮の強さを変えて、固定、動的、無圧縮のブロックを通す
         for kinds in [1, 2, 7, 40, 256] {
+            // 短いものから、複数のブロックになる長さまで
             for length in [0, 1, 100, 5000, 300_000] {
+                // 圧縮の強さ0では、無圧縮のブロックだけになる
                 for level in [0, 1, 6, 9] {
                     let data = sample(length, kinds);
                     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(level));
@@ -432,7 +449,7 @@ mod tests {
                     encoder.write_all(&data[length / 3..]).unwrap();
                     let compressed = encoder.finish().unwrap();
                     let mut output = vec![0; length];
-                    check_block_headers(&compressed, false, &mut output).unwrap();
+                    check_block_headers(&compressed, false, &mut output, u64::MAX).unwrap();
                     // 最後のブロックまで同じ内容に展開できている
                     assert_eq!(data, output, "kinds={kinds} length={length} level={level}");
 

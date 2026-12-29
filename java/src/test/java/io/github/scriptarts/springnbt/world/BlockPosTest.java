@@ -2,8 +2,11 @@ package io.github.scriptarts.springnbt.world;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.github.scriptarts.springnbt.ErrorCode;
+import io.github.scriptarts.springnbt.SpringNbtException;
 import io.github.scriptarts.springnbt.anvil.ChunkPos;
 import java.util.ArrayList;
 import java.util.List;
@@ -33,6 +36,31 @@ class BlockPosTest {
 
         assertEquals(new BlockPos(11, -18, 33), moved);
         assertFalse(moved.equals(new BlockPos(11, -18, 34)));
+    }
+
+    @Test
+    @DisplayName("ずらした結果がintに収まらなければINVALID_ARGUMENT")
+    void offsetBeyondTheIntRangeIsRejected() {
+        BlockPos high = new BlockPos(Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE);
+        BlockPos low = new BlockPos(Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE);
+
+        // 軸ごとに、上と下の両方の端を超える
+        for (int axis = 0; axis < 3; axis++) {
+            int[] step = new int[3];
+            step[axis] = 1;
+            assertInvalid(() -> high.offset(step[0], step[1], step[2]));
+            step[axis] = -1;
+            assertInvalid(() -> low.offset(step[0], step[1], step[2]));
+        }
+
+        // 端ちょうどまではずらせる
+        assertEquals(high, new BlockPos(0, 0, 0).offset(Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE));
+        assertEquals(low, new BlockPos(-1, -1, -1).offset(-Integer.MAX_VALUE, -Integer.MAX_VALUE, -Integer.MAX_VALUE));
+    }
+
+    private static void assertInvalid(Runnable action) {
+        SpringNbtException error = assertThrows(SpringNbtException.class, action::run);
+        assertEquals(ErrorCode.INVALID_ARGUMENT, error.code());
     }
 
     @Test

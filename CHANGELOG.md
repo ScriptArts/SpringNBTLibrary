@@ -28,11 +28,13 @@ Java版26.4以降のワールド形式に対応し、5言語で見つかった�
 - C# / Java / Rust: `Cuboid`の`size_x` / `size_y` / `size_z`が64ビット整数を返す（C#とJavaは`long`、Rustは`i64`）
 - Rust: `Cuboid::volume`の戻り値が`i64`から`Result<i64>`になった
 - Rust: `snbt::write`と`snbt::write_pretty`の戻り値が`String`から`Result<String>`になった
+- Rust: `NbtList::remove_at`、`BlockPos::offset`、`BitStorage::long_count`の戻り値が`Result`になった。範囲外の値を渡すと`INVALID_ARGUMENT`になる
 - Rust: `NbtWriteOptions`に公開の項目`max_depth`が増えた。構造体リテラルですべての項目を書いて作っているコードは、`..Default::default()`を足す必要がある
 - `save_chunk`は、書く位置のチャンクに`flush`していない変更があると`INVALID_ARGUMENT`にする。先に`flush`する。Rustでは`chunk_mut`で書き換えたチャンクの複製を渡すとこのエラーになるので、書き換えたチャンクは`flush`で書き出す
 - 別のチャンクを`save_chunk`した位置で、前に`chunk`から受け取ったチャンクを変えても、その変更は`flush`で書き出されない。`chunk`で読み直してから変える
 - C# / Java / TypeScript / Python: `chunk`で受け取ったチャンクを変えてから別の次元やワールドの`save_chunk`へ渡すと、その変更は読んだ側の`flush`でも書き出される。これまでは渡した先にだけ書かれていた。写し先だけを変えるときは、写したあとに写し先を変える
 - TypeScript: 小数の座標と32ビットを超える座標は`INVALID_ARGUMENT`になる。プレイヤーの座標は`Math.floor`で切り捨ててから渡す
+- Python: `int`でない座標（`float`や`bool`）と32ビットを超える座標は`INVALID_ARGUMENT`になる。プレイヤーの座標は`math.floor`で切り捨ててから渡す。NumPyの整数などはそのまま渡せる
 - Python: `NbtList.insert`は範囲外の位置で`IndexError`を出す。末尾に足すときは`append`を使う
 - Python: 配列タグの`value`に`int`以外の値（`bool`も含む）を入れて書き出すと`INVALID_ARGUMENT`になる。`int()`で変換してから入れる
 - 入れ子の深さが512を超えるデータをバイナリへ書き出すときは、`NbtWriteOptions`の`max_depth`を上げる必要がある
@@ -67,10 +69,14 @@ Java版26.4以降のワールド形式に対応し、5言語で見つかった�
 
 #### リージョンファイル
 
-- `flush`は一時ファイルに書いてディスクへ同期してから、元のファイルを置き換える。同期する分だけ書き出しは遅くなる。ファイルを置くフォルダにも書き込みの権限が要る
+- `flush`は一時ファイルに書いてディスクへ同期してから、元のファイルを置き換え、フォルダも同期する。同期する分だけ書き出しは遅くなる（macOSでは1リージョンあたり10ミリ秒ほど）。ファイルを置くフォルダにも書き込みの権限が要る
+- Windowsで、ほかのプログラムが開いているために元のファイルを置き換えられなければ、約0.6秒のあいだ試し直してから`IO`にする
 - 置き換えたファイルは元の権限を引き継ぎ、シンボリックリンクはリンク先を置き換える。LinuxとmacOSでは、変えられる場合に所有者とグループも引き継ぐ。ACLと拡張属性は引き継がない。ハードリンクは古い内容のままになる
 - `RegionFile`の書き込みと削除は、外部ファイル`.mcc`の分も`flush`まで反映しない。これまでは`write_chunk`や`delete_chunk`の時点で`.mcc`を書き換えていた
 - `RegionFolder`の`has_chunk` / `read_chunk` / `delete_chunk`はファイルの無いリージョンを開かない
+- `RegionFolder`の`write_chunk` / `delete_chunk`は、書き込めないリージョンだと分かればその場で`IO`にする。書き込めるかはフォルダに空の一時ファイルを作ってすぐに消すことでも調べる
+- リージョンのチャンク1つを展開した大きさは1GiBまでにする。超えると`LIMIT_EXCEEDED`になる
+- `.mca`や`.mcc`の場所にフォルダやFIFOなど通常のファイルでないものがあれば`IO`にする
 - `RegionFolder`の`flush`と`close`は1つのリージョンで失敗しても残りをすべて試し、最初のエラーを返す。失敗した`close`は呼び直せる
 - `RegionFolder.open`は、ディレクトリでないパスをどのモードでも`IO`にする
 - `RegionPos.from_file_name`は、`file_name`で作り直した名前が入力と同じときだけ座標を返す。`r.+1.0.mca`や`r.007.0.mca`は受け付けない
@@ -80,12 +86,16 @@ Java版26.4以降のワールド形式に対応し、5言語で見つかった�
 - 生成段階のキー（`Status`か`status`）が、選んだ世代のものと違うチャンクは`MALFORMED_DATA`にする。どちらのキーも無いチャンクはこれまでどおり読む
 - `save_chunk`は、`chunk`で読んだチャンクを読んだ位置へ書く。読んだあとで`xPos`か`zPos`を書き換えたチャンクは書き換えた位置へ書く（[仕様40 4.1](docs/spec/40-world-layout.md#41-チャンクの書き戻しとキャッシュ)）
 - `region` / `entities` / `poi` / `data`のどれかのフォルダを直接持つフォルダだけを次元とする。上の階層を指すシンボリックリンクはたどらない
-- `player_ids`は小文字の`.dat`で終わる通常のファイルだけを返す。`player`と`data_file`は通常のファイルでなければ無いものとする。C#はFIFOとソケットを通常のファイルとみなす
+- `dimension`は`dimension_ids`が返すIDだけを開く。大文字と小文字の違うIDや、名前に`:`を含む名前空間のフォルダは無いものとする
+- 次元、データ、プレイヤーのフォルダやファイルを権限が無くて調べられないときは、無いものとせずに`IO`にする
+- `player_ids`は小文字の`.dat`で終わる通常のファイルだけを返す。`player`と`data_file`は通常のファイルでなければ無いものとし、`level.dat`が通常のファイルでなければワールドを開くときに`IO`にする
+- `save_level`は、`level.dat`と`level.dat_old`をリージョンと同じ手順で置き換える。一時ファイルの名前は毎回変え、シンボリックリンクはリンク先を置き換え、権限と所有者を引き継ぐ
 - C#の`PlayerIds`は呼んだ時点でフォルダを読む
 - `Cuboid`の`volume`が64ビット整数に収まらない範囲は`INVALID_ARGUMENT`にする
+- `BlockPos.offset`などの座標の計算は、結果が32ビットに収まらなければ`INVALID_ARGUMENT`にする
 - ビット幅は1〜31だけを受け付ける。32は`INVALID_ARGUMENT`になる
-- 寛容モード（`lenient_bit_storage`）は、長さに合うビット幅が1つに決まるときだけ読み、本来の幅へ詰め直す。決まらなければ`MALFORMED_DATA`にする
-- TypeScriptは`i32`に収まる整数でない座標を`INVALID_ARGUMENT`にする。小数の座標を切り捨てて扱うこともやめた
+- 寛容モード（`lenient_bit_storage`）は、長さに合うビット幅のどれで読んでも中身が同じときだけ読み、本来の幅へ詰め直す。決まらなければ`MALFORMED_DATA`にする
+- `PalettedContainer`は、`from_nbt`に渡したNBT、`to_nbt`が返すNBT、`set`や`fill`に渡したタグと何も共有しない
 - 動作を確かめたバージョン`TARGET_DATA_VERSION`を`5023`（26.3）から`5141`（26.4.1）へ上げた。扱える形式の下限は`1519`（1.13）のまま変わらない
 - 実ワールド走査ツール（`spec/tools/scan_world.py`）が、26.4以降の`status`、1ブロックごとの`biomes`、`noise_biomes`を確かめる
 
@@ -128,6 +138,7 @@ Java版26.4以降のワールド形式に対応し、5言語で見つかった�
 - `set_timestamp`が`i32`に収まらない値を受け付けていた（TypeScript・Python）
 - 壊れた長さの値で、`MALFORMED_DATA`ではなく言語の例外やメモリ不足になることがあった
 - 権限が無いなどの失敗で、統一エラーではない例外が出ていた（C#・TypeScript・Python）
+- `optimize`が、チャンク座標が`i32`に収まらないリージョンで失敗していた（C#・Java・TypeScript・Rust）
 
 #### ワールドとチャンク
 
@@ -155,6 +166,10 @@ Java版26.4以降のワールド形式に対応し、5言語で見つかった�
 - TypeScriptの`PalettedContainer.set`が、違うリストや`-0.0`を同じ値とみなして書き込まなかった
 - TypeScriptの`BitStorage`で、幅31の値を書けなかった
 - C#・Java・Rustの`Cuboid`が端の座標で桁あふれしていた
+- JavaとRustで、座標の大きいチャンクに`set_block`を使うと、別の座標の付随データを消すことがあった
+- Rustの`set_block`と`set_biome`が65535バイトを超える名前を受け付け、そのあとの`flush`が失敗し続けていた
+- `ceil_log2`に大きい値を渡すと、処理が終わらないことがあった
+- Windowsで、Pythonが返す次元のフォルダのパスに`/`と`\`が混ざっていた
 - TypeScriptが小数や32ビットを超える座標を、エラーを出さずに別のブロックやチャンクとして扱っていた
 - API対応表に、その言語には無いメンバーが載っていた
 

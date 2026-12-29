@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, ErrorCode, Result};
 
@@ -20,9 +20,28 @@ const MAX_LINKS: usize = 40;
 /// 一時ファイルの名前が同じプロセスの中で重ならないように数える
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// 名前の変更を試し直す前に待つ時間（ミリ秒）
+/// 合わせて約0.6秒で、最初の1回と合わせて7回まで試す
+const RENAME_RETRY_WAITS: [u64; 6] = [10, 20, 40, 80, 160, 320];
+
+/// Windowsで、ほかのプログラムがファイルを開いている間に名前の変更が返すエラー
+/// アクセス拒否、共有違反、ロック違反
+const WINDOWS_BUSY_ERRORS: [i32; 3] = [5, 32, 33];
+
 /// 置き換えで使うファイル操作
 /// テストでは順番を記録したり失敗させたりするために差し替える
 pub(crate) trait FileOps {
+    /// Windowsで動いているか
+    /// 名前の変更を試し直すかどうかと、新しいファイルの読み取り専用の属性を外すかどうかを、これで決める
+    fn is_windows(&self) -> bool {
+        cfg!(windows)
+    }
+
+    /// 名前の変更を試し直す前に待つ
+    fn wait(&self, duration: Duration) {
+        std::thread::sleep(duration)
+    }
+
     /// 名前を変えて置き換える
     fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
         rename_over(from, to)
@@ -85,6 +104,29 @@ fn clear_read_only(path: &Path) -> std::io::Result<Option<std::fs::Permissions>>
     Ok(Some(original))
 }
 
+/// 名前を変えて置き換える
+/// Windowsではウイルス対策ソフトなどがファイルを一瞬開いているだけで失敗するので、少し待って試し直す
+fn rename_retrying(from: &Path, to: &Path, ops: &dyn FileOps) -> std::io::Result<()> {
+    // 待つ時間を延ばしながら試し直す
+    for wait in RENAME_RETRY_WAITS {
+        let error = match ops.rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        let busy = error.raw_os_error().is_some_and(|code| WINDOWS_BUSY_ERRORS.contains(&code));
+
+        // ほかの環境やほかの種類の失敗は、待っても変わらない
+        if !ops.is_windows() || !busy {
+            return Err(error);
+        }
+
+        ops.wait(Duration::from_millis(wait));
+    }
+
+    // 最後に待ったあとの1回
+    ops.rename(from, to)
+}
+
 /// 置き換え先と書き込む内容
 pub(crate) struct Replacement<'a> {
     /// 置き換え先
@@ -133,6 +175,7 @@ pub(crate) fn is_regular_file(path: &Path) -> Result<bool> {
 /// リンクをたどった先の情報
 /// そのパスに何も無いとみなせる場合は`None`
 fn metadata_of(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    // 調べられた場合はその情報を返し、失敗はエラーの種類で扱いを分ける
     match std::fs::metadata(path) {
         Ok(info) => Ok(Some(info)),
         // 権限が無くて調べられないのは、無いのとは区別する
@@ -143,6 +186,29 @@ fn metadata_of(path: &Path) -> Result<Option<std::fs::Metadata>> {
         )),
         // 途中がファイルの場合や、ファイル名にできない文字列の場合は、何も無いとみなす
         Err(_) => Ok(None),
+    }
+}
+
+/// 通常のファイルがあれば`true`、何も無ければ`false`
+/// リンクはたどった先で調べる
+///
+/// フォルダ、FIFO、ソケット、デバイスがある場合と、調べられない場合はIOにする
+/// FIFOは開くと止まり、デバイスは空に読めることがあるので、開く前にこれで調べる
+pub(super) fn regular_file_exists(path: &Path) -> Result<bool> {
+    // 通常のファイルがある場合、何も無い場合、それ以外の場合を分ける
+    match std::fs::metadata(path) {
+        Ok(info) if info.is_file() => Ok(true),
+        Ok(_) => Err(Error::new(
+            ErrorCode::Io,
+            format!("通常のファイルでない: {}", path.display()),
+        )),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        // 調べられないのと無いのとは区別する
+        Err(error) => Err(Error::with_source(
+            ErrorCode::Io,
+            format!("ファイルを調べられない: {}", path.display()),
+            error,
+        )),
     }
 }
 
@@ -183,15 +249,9 @@ pub(crate) fn resolve_link(path: &Path) -> Result<PathBuf> {
 
 /// 既にあるファイルを置き換えてよいかを確かめる
 pub(super) fn ensure_replaceable(path: &Path) -> Result<()> {
-    if !exists(path)? {
+    // まだ無いファイルは、そのまま作れる
+    if !regular_file_exists(path)? {
         return Ok(());
-    }
-
-    if path.is_dir() {
-        return Err(Error::new(
-            ErrorCode::Io,
-            format!("ディレクトリは置き換えられない: {}", path.display()),
-        ));
     }
 
     // 書き込み禁止のファイルは置き換えないので、書き込み用に開けることを確かめる
@@ -199,21 +259,25 @@ pub(super) fn ensure_replaceable(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 消すファイルの場所にディレクトリが無いことを確かめる
-pub(super) fn ensure_removable(path: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(info) if info.is_dir() => Err(Error::new(
-            ErrorCode::Io,
-            format!("ディレクトリは削除できない: {}", path.display()),
-        )),
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+/// 置き換え先のフォルダに、一時ファイルを作れることを確かめる
+/// 置き換えるときと同じ形の重ならない名前で空のファイルを作り、すぐに消す
+/// フォルダがまだ無ければ、書き出すときに作るので確かめない
+pub(super) fn ensure_temporary_creatable(path: &Path) -> Result<()> {
+    // フォルダがまだ無ければ確かめない
+    if !exists(parent_of(path))? {
+        return Ok(());
     }
+
+    let probe = temporary_path(path);
+    std::fs::OpenOptions::new().write(true).create_new(true).open(&probe)?;
+    // 作れることは確かめたので、消せなくても失敗にしない
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
 }
 
 /// ファイルがあれば消す
 pub(super) fn remove_if_exists(path: &Path, ops: &dyn FileOps) -> Result<()> {
+    // もう無いファイルは、消せたものとする
     match ops.remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
@@ -224,6 +288,7 @@ pub(super) fn remove_if_exists(path: &Path, ops: &dyn FileOps) -> Result<()> {
 /// ファイルやフォルダが置かれているフォルダ
 /// 名前だけの相対パスなら、今のフォルダになる
 fn parent_of(path: &Path) -> &Path {
+    // 親が空の文字列のときも、今のフォルダとする
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -284,7 +349,7 @@ fn write_and_rename<'a>(
 
     // 書き終えた順に名前を本来の名前に変えて置き換える
     while let Some((temporary, path)) = temporaries.front() {
-        ops.rename(temporary, path)?;
+        rename_retrying(temporary, path, ops)?;
         let directory = parent_of(path);
 
         // 同じフォルダは一度だけ同期する
@@ -306,6 +371,7 @@ fn write_and_rename<'a>(
 /// 引き継ぐ元になるファイルの情報
 /// ファイルが無ければ`None`
 fn attributes_of(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    // 無いファイルは`None`にし、調べられないファイルはエラーにする
     match std::fs::metadata(path) {
         Ok(info) => Ok(Some(info)),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
@@ -318,12 +384,15 @@ fn write_temporary(write: &Replacement<'_>, ops: &dyn FileOps) -> Result<PathBuf
     let path = write.path.as_path();
     // 置き換える前のファイルがあれば、その所有者と権限を引き継ぐ
     let mut original = attributes_of(path)?;
+    let mut drop_read_only = false;
 
     // 置き換え先が無ければ、指定されたファイルから引き継ぐ
     if original.is_none() {
         // 指定が無ければ、何も引き継がない
         if let Some(source) = &write.attributes_from {
             original = attributes_of(source)?;
+            // Windowsの読み取り専用の属性は、新しく作るファイルへは引き継がない
+            drop_read_only = ops.is_windows();
         }
     }
 
@@ -331,7 +400,7 @@ fn write_temporary(write: &Replacement<'_>, ops: &dyn FileOps) -> Result<PathBuf
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
 
     // 内容を書いてディスクへ同期する
-    if let Err(error) = fill(&mut file, original, write.data) {
+    if let Err(error) = fill(&mut file, original, drop_read_only, write.data) {
         // 書き終えられなかった一時ファイルは消す
         drop(file);
         discard_temporary(&temporary, ops);
@@ -341,9 +410,12 @@ fn write_temporary(write: &Replacement<'_>, ops: &dyn FileOps) -> Result<PathBuf
     Ok(temporary)
 }
 
+// set_readonly(false)はWindowsの場合にだけ呼ぶので、clippyの指摘を抑える
+#[allow(clippy::permissions_set_readonly_false)]
 fn fill(
     file: &mut std::fs::File,
     original: Option<std::fs::Metadata>,
+    drop_read_only: bool,
     data: &[u8],
 ) -> std::io::Result<()> {
     // 置き換える前のファイルがあれば、所有者と権限を引き継ぐ
@@ -351,7 +423,14 @@ fn fill(
         // 所有者を変えると権限の一部が消えることがあるので、権限はあとで設定する
         inherit_owner(file, &info);
         // 権限はumaskの影響を受けないよう、作ったあとに設定する
-        file.set_permissions(info.permissions())?;
+        let mut permissions = info.permissions();
+
+        // 読み取り専用の属性を引き継がない場合は外す
+        if drop_read_only {
+            permissions.set_readonly(false);
+        }
+
+        file.set_permissions(permissions)?;
     }
 
     file.write_all(data)?;
@@ -438,6 +517,113 @@ pub(crate) mod recording {
         fn sync_directory(&self, directory: &Path) {
             self.record("sync", directory);
             Disk.sync_directory(directory)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use super::*;
+
+    /// 決めた回数だけ名前の変更を失敗させ、待った時間を記録する
+    struct BusyFile {
+        windows: bool,
+        /// 失敗させる回数
+        failures: usize,
+        /// 失敗で返すエラーの番号
+        code: i32,
+        attempts: Cell<usize>,
+        waits: RefCell<Vec<u128>>,
+    }
+
+    impl BusyFile {
+        fn new(windows: bool, failures: usize, code: i32) -> BusyFile {
+            BusyFile { windows, failures, code, attempts: Cell::new(0), waits: RefCell::new(Vec::new()) }
+        }
+    }
+
+    impl FileOps for BusyFile {
+        fn is_windows(&self) -> bool {
+            self.windows
+        }
+
+        fn wait(&self, duration: Duration) {
+            self.waits.borrow_mut().push(duration.as_millis());
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            self.attempts.set(self.attempts.get() + 1);
+
+            // 決めた回数までは失敗させる
+            if self.attempts.get() <= self.failures {
+                return Err(std::io::Error::from_raw_os_error(self.code));
+            }
+
+            Disk.rename(from, to)
+        }
+    }
+
+    /// 1つのファイルを置き換え、結果と置き換えたあとのフォルダの中身を返す
+    fn replace_once(label: &str, ops: &BusyFile) -> (Result<()>, Vec<(String, Vec<u8>)>) {
+        let work =
+            std::env::temp_dir().join(format!("springnbt-rename-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("target"), b"old").unwrap();
+
+        let result = replace(&[Replacement::new(work.join("target"), b"new")], ops);
+
+        let files = std::fs::read_dir(&work)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, std::fs::read(entry.path()).unwrap())
+            })
+            .collect();
+        std::fs::remove_dir_all(&work).unwrap();
+        (result, files)
+    }
+
+    const ALL_WAITS: [u128; 6] = [10, 20, 40, 80, 160, 320];
+
+    #[test]
+    fn windowsではほかが開いているための失敗なら間隔を延ばして7回まで試す() {
+        // アクセス拒否、共有違反、ロック違反
+        for code in [5, 32, 33] {
+            let ops = BusyFile::new(true, 6, code);
+            let (result, files) = replace_once(&format!("retry-{code}"), &ops);
+
+            result.unwrap();
+            assert_eq!(7, ops.attempts.get(), "{code}");
+            assert_eq!(ALL_WAITS.to_vec(), *ops.waits.borrow(), "{code}");
+            assert_eq!(vec![("target".to_string(), b"new".to_vec())], files, "{code}");
+        }
+    }
+
+    #[test]
+    fn windowsで7回とも失敗すればioになり何も残さない() {
+        let ops = BusyFile::new(true, 7, 32);
+        let (result, files) = replace_once("give-up", &ops);
+
+        assert_eq!(ErrorCode::Io, result.unwrap_err().code());
+        assert_eq!(7, ops.attempts.get());
+        assert_eq!(ALL_WAITS.to_vec(), *ops.waits.borrow());
+        assert_eq!(vec![("target".to_string(), b"old".to_vec())], files);
+    }
+
+    #[test]
+    fn ほかの環境やほかの種類の失敗では試し直さない() {
+        // Windowsでのほかのエラーと、Windowsでない環境の同じ番号
+        for (label, windows, code) in [("other-code", true, 2), ("other-os", false, 5)] {
+            let ops = BusyFile::new(windows, 1, code);
+            let (result, _) = replace_once(label, &ops);
+
+            assert_eq!(ErrorCode::Io, result.unwrap_err().code(), "{label}");
+            assert_eq!(1, ops.attempts.get(), "{label}");
+            assert!(ops.waits.borrow().is_empty(), "{label}");
         }
     }
 }

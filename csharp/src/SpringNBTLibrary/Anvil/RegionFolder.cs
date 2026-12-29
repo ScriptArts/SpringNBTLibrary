@@ -12,7 +12,7 @@ namespace SpringNBTLibrary.Anvil;
 /// チャンク座標からリージョンを解決するので、利用側はリージョンの存在を意識しなくてよい
 /// ファイルの無いリージョンは読むだけでは開かず、ファイルもフォルダも作らない
 /// 開いただけで変更の無いリージョンも、ファイルを作らない
-/// 変更の無いリージョンを初めて変えるときは、ファイルを置き換えられなければ何も変えずにIOエラーにする
+/// 変更の無いリージョンを初めて変えるときは、ファイルを置き換えられないか、フォルダに一時ファイルを作れなければ、何も変えずにIOエラーにする
 /// </para>
 /// <para>
 /// <see cref="RegionFile"/>はファイル全体をメモリへ載せるため、キャッシュには<see cref="MaxCachedRegions"/>件の上限がある
@@ -310,7 +310,7 @@ public sealed class RegionFolder : IDisposable
     }
 
     /// <summary>チャンクをNBTとして書き込む</summary>
-    /// <remarks>変更の無いリージョンのファイルが置き換えられない場合は、何も変えずにIOエラーにする</remarks>
+    /// <remarks>変更の無いリージョンのファイルが置き換えられない場合と、フォルダに一時ファイルを作れない場合は、何も変えずにIOエラーにする</remarks>
     public void WriteChunk(int chunkX, int chunkZ, NbtCompound tag)
     {
         ChangeableRegion(chunkX, chunkZ).WriteChunk(chunkX, chunkZ, tag);

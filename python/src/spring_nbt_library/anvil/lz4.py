@@ -77,6 +77,12 @@ def _decompress_block(payload: bytes, position: int, max_size: int, total: int):
     if body + compressed_length > len(payload):
         raise SpringNbtError.malformed("LZ4: ブロック本体が入力からはみ出している")
 
+    # ブロックは宣言どおりの長さになるので、展開する前に上限と比べられる
+    # 圧縮方式と長さの食い違いより先に調べる
+    if max_size >= 0 and total + original_length > max_size:
+        raise SpringNbtError.limit_exceeded("展開後のサイズが上限 %d バイトを超えた" % max_size)
+
+    # 知らない圧縮方式は展開できない
     if method not in (METHOD_STORED, METHOD_COMPRESSED):
         raise SpringNbtError.malformed("LZ4: 未知の圧縮方式 0x%02X" % method)
 
@@ -86,10 +92,7 @@ def _decompress_block(payload: bytes, position: int, max_size: int, total: int):
             "LZ4: 無圧縮ブロックの長さが食い違う（%d と %d）"
             % (compressed_length, original_length))
 
-    # ブロックは宣言どおりの長さになるので、展開する前に上限と比べられる
-    if max_size >= 0 and total + original_length > max_size:
-        raise SpringNbtError.limit_exceeded("展開後のサイズが上限 %d バイトを超えた" % max_size)
-
+    # 無圧縮のブロックは本体をそのまま返す
     if method == METHOD_STORED:
         return payload[body:body + compressed_length], body + compressed_length
 

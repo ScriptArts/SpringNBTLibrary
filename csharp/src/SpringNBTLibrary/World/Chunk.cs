@@ -867,7 +867,8 @@ public sealed class Chunk
 
         // 書き戻すときに読んだときと同じ形式になるよう、世代ごとに決めたDataVersionで読み書きする
         NbtTag entry = PaletteEntryFor(section.BlockStates!, state, chunkFormat.PaletteDataVersion);
-        section.BlockStates!.Set(BlockIndex(x, y, z), entry);
+        // 要素はパレットのものか今作ったものなので、複製せずに渡す
+        section.BlockStates!.SetOwned(BlockIndex(x, y, z), entry);
 
         // 後ろの位置から並んでいるので、削除しても残りの位置はずれない
         foreach ((NbtList list, int position) in removals)
@@ -911,8 +912,9 @@ public sealed class Chunk
     private List<(NbtList List, int Position)> FindBlockData(ChunkFormat chunkFormat, int x, int y, int z)
     {
         List<(NbtList List, int Position)> found = new List<(NbtList List, int Position)>();
-        int absoluteX = (X * 16) + x;
-        int absoluteZ = (Z * 16) + z;
+        // xPosとzPosはデータの値なので、16倍しても桁あふれしないlongで計算する
+        long absoluteX = (X * 16L) + x;
+        long absoluteZ = (Z * 16L) + z;
         NbtCompound body = Body();
 
         // 3つのリストは形が同じなので、まとめて同じ処理をかける
@@ -941,7 +943,7 @@ public sealed class Chunk
     }
 
     /// <summary>付随データの要素が、指定の絶対座標を指しているか</summary>
-    private static bool MatchesPosition(NbtCompound entry, int x, int y, int z)
+    private static bool MatchesPosition(NbtCompound entry, long x, int y, long z)
     {
         // 座標がそろっていないか、Intでない要素は、対象かどうか判断できないので触らない
         return entry.Opt("x") is NbtInt entryX && entry.Opt("y") is NbtInt entryY && entry.Opt("z") is NbtInt entryZ
@@ -1004,7 +1006,8 @@ public sealed class Chunk
                 $"Y={y} を含むセクション（Y={sectionY}）が無いか、バイオームを持たない"));
         }
 
-        section.Biomes!.Set(NamedBiomeIndex(chunkFormat, x, y, z), new NbtString(biome));
+        // 今作ったタグなので、複製せずに渡す
+        section.Biomes!.SetOwned(NamedBiomeIndex(chunkFormat, x, y, z), new NbtString(biome));
         IsModified = true;
     }
 

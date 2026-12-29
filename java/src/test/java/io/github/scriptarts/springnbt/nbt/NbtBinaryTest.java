@@ -21,6 +21,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Map;
 import java.util.zip.CRC32;
 import java.util.zip.Deflater;
 import java.util.zip.DeflaterOutputStream;
@@ -207,6 +208,42 @@ class NbtBinaryTest {
                 assertCode(ErrorCode.MALFORMED_DATA, () -> NbtIo.readBytes(data, limit(size)));
             }
         }
+    }
+
+    @Test
+    @DisplayName("壊れた位置の手前の出力が上限を超えていればLIMIT_EXCEEDEDになる")
+    void outputBeforeTheCorruptionDecidesTheErrorKind() {
+        // 値は、壊れた位置の手前までに出力されるバイト数
+        Map<String, Long> cases = Map.of(
+                "789c04e001040000008020000000000000000000000000680000000000000000000000000000000000000030003e",
+                10L,
+                "789c04e00104000000802000000000000000000000000068000000000000000000000000000000000000003000000000"
+                        + "0000000000000000f8",
+                100L,
+                "789c000300fcff61626305972b09000014c4dcebf1aa5caa0bf06a3dfe81c6e0cf9f1605",
+                3L,
+                "789caaa8a800a8b2b2b2b2b2b21250001e88000000000002dbfb4ba5aaaaaaaaaaaaaa0a",
+                10L);
+
+        // どの入力も、手前の出力より1小さい上限でだけ超える
+        for (Map.Entry<String, Long> entry : cases.entrySet()) {
+            byte[] data = hex(entry.getKey());
+            long produced = entry.getValue();
+
+            assertCode(ErrorCode.LIMIT_EXCEEDED, () -> NbtIo.readBytes(data, limit(produced - 1)));
+            assertCode(ErrorCode.MALFORMED_DATA, () -> NbtIo.readBytes(data, limit(produced)));
+        }
+    }
+
+    @Test
+    @DisplayName("壊れたgzipのメンバーは、前のメンバーの出力も上限に数える")
+    void earlierGzipMembersCountBeforeTheCorruption() {
+        byte[] zlibbed = hex("789c04e001040000008020000000000000000000000000680000000000000000000000000000000000000030003e");
+        // 10バイトを出力するメンバーの後ろに、10バイトを出力してから壊れるメンバーを置く
+        byte[] data = concat(gz(new byte[10]), hex("1f8b08000000000000ff"), slice(zlibbed, 2));
+
+        assertCode(ErrorCode.LIMIT_EXCEEDED, () -> NbtIo.readBytes(data, limit(19)));
+        assertCode(ErrorCode.MALFORMED_DATA, () -> NbtIo.readBytes(data, limit(20)));
     }
 
     /** 文書を出力し切ったところより後ろが壊れている圧縮データを作る */

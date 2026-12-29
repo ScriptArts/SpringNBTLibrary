@@ -12,7 +12,7 @@
 use crate::error::{Error, ErrorCode, Result};
 use crate::nbt::tag::{NbtCompound, NbtList, NbtTag, TagType};
 
-use super::bit_storage::{check_bits, same_content, BitStorage};
+use super::bit_storage::{check_bits, check_entry_count, same_content, BitStorage};
 
 /// `count`個の値を表すのに必要な最小ビット数
 /// 1なら0
@@ -184,6 +184,9 @@ impl PalettedContainer {
     }
 
     /// 単一の値で埋めたコンテナを作る
+    ///
+    /// エラーを返せないので、要素数が2147483647を超えるコンテナは
+    /// [`PalettedContainer::get`]と[`PalettedContainer::set`]で[`ErrorCode::InvalidArgument`]になる
     pub fn filled(value: NbtTag, entry_count: usize, min_bits: usize) -> PalettedContainer {
         PalettedContainer {
             palette: vec![value],
@@ -208,7 +211,7 @@ impl PalettedContainer {
 
     /// NBTから読み込む
     ///
-    /// `min_bits`が1〜31の外なら[`ErrorCode::InvalidArgument`]、
+    /// `min_bits`が1〜31の外か、`entry_count`が2147483647を超えるなら[`ErrorCode::InvalidArgument`]、
     /// パレットが空、dataの長さが合わない、添字がパレット範囲外のいずれかなら[`ErrorCode::MalformedData`]を返す
     pub fn from_nbt(
         nbt: &NbtCompound,
@@ -217,6 +220,7 @@ impl PalettedContainer {
         lenient_bit_storage: bool,
     ) -> Result<PalettedContainer> {
         check_bits(min_bits)?;
+        check_entry_count(entry_count)?;
         let palette_tag = match nbt.opt_list("palette")? {
             Some(list) if !list.is_empty() => list,
             _ => {
@@ -519,6 +523,9 @@ impl PalettedContainer {
     }
 
     fn check_index(&self, index: usize) -> Result<()> {
+        // filledで作ったコンテナは、要素数をここで確かめる
+        check_entry_count(self.entry_count)?;
+
         if index >= self.entry_count {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,

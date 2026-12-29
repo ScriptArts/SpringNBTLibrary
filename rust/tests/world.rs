@@ -517,8 +517,52 @@ fn 必要なlong数は跨ぎなしで求まる() {
     assert_eq!(342, BitStorage::long_count(5, 4096).unwrap());
     assert_eq!(1, BitStorage::long_count(1, 64).unwrap());
     assert_eq!(7, BitStorage::long_count(6, 64).unwrap());
-    // 要素数が大きくても、long数は整数に収まる
-    assert_eq!(usize::MAX / 64 + 1, BitStorage::long_count(1, usize::MAX).unwrap());
+    // 要素数は2147483647まで
+    assert_eq!(33_554_432, BitStorage::long_count(1, i32::MAX as usize).unwrap());
+}
+
+#[test]
+fn 要素数が2147483647を超えるとinvalid_argument() {
+    let largest = i32::MAX as usize;
+    let over = largest + 1;
+    let air = block_entry("minecraft:air");
+    let mut palette = NbtList::with_element_type(TagType::String);
+    palette.push(air.clone()).unwrap();
+    let mut without_data = NbtCompound::new();
+    without_data.set("palette", NbtTag::List(palette));
+    let mut with_data = without_data.clone();
+    with_data.set_long_array("data", vec![0]);
+
+    // 上限を超える要素数は、確保する前に断る
+    for count in [over, usize::MAX] {
+        let codes = [
+            BitStorage::long_count(1, count).err(),
+            BitStorage::create(1, count).err(),
+            BitStorage::from_longs(Vec::new(), 4, count, false).err(),
+            BitStorage::from_longs(vec![0], 4, count, true).err(),
+            PalettedContainer::from_nbt(&without_data, count, 4, false).err(),
+            PalettedContainer::from_nbt(&with_data, count, 4, false).err(),
+            PalettedContainer::from_nbt(&with_data, count, 4, true).err(),
+        ];
+
+        // どの呼び出しで違ったかが分かるよう、番号を添える
+        for (index, error) in codes.into_iter().enumerate() {
+            let code = error.map(|error| error.code());
+            assert_eq!(Some(ErrorCode::InvalidArgument), code, "{count} {index}");
+        }
+
+        // filledはResultを返せないので、使うときに断る
+        let mut filled = PalettedContainer::filled(air.clone(), count, 4);
+        assert_code(ErrorCode::InvalidArgument, filled.get(0).unwrap_err());
+        assert_code(ErrorCode::InvalidArgument, filled.set(0, air.clone()).unwrap_err());
+    }
+
+    // ちょうど上限なら使える
+    let mut filled = PalettedContainer::filled(air.clone(), largest, 4);
+    filled.set(largest - 1, air.clone()).unwrap();
+    assert_eq!(&air, filled.get(largest - 1).unwrap());
+    let read = PalettedContainer::from_nbt(&without_data, largest, 4, false).unwrap();
+    assert_eq!(largest, read.entry_count());
 }
 
 #[test]

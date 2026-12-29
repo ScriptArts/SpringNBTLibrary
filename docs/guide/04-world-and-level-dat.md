@@ -145,6 +145,7 @@ Dimension? overworld = world.Dimension("minecraft:overworld");
 
 名前空間を省くと`minecraft:`を補います。`world.Dimension("overworld")`でも構いません。
 存在しない次元（まだ生成されていない、など）は`null`になります。
+フォルダを読む権限が無くて調べられないときは、`null`ではなく`IO`のエラーになります。
 
 カスタム次元も同じように扱えます。データパックが作った`dimensions/mypack/mydim/`は`"mypack:mydim"`で開けます。
 次元のパスは`/`を含むこともあります。`dimensions/mypack/sub/dim/`は`"mypack:sub/dim"`です。
@@ -197,6 +198,8 @@ world.SaveLevel();     // level.datを書き戻す
 
 `Chunk`で受け取ったチャンクを変えると、読んだ側のワールドの変更になります。別の次元やワールドへ`SaveChunk`しても、読んだ側の`Flush`で同じ変更が書き出されます。
 写し先だけを変えたいときは、変える前のチャンクを`SaveChunk`で写し、写し先の`SetBlock`などで変えてください。
+
+チャンクを写したあとで元の場所から消すときは、写し先を`Flush`してから消してください。写し先に書き出せなかったときに、チャンクが失われるのを防げます。
 
 同じ位置のキャッシュに未保存の変更があるときは`INVALID_ARGUMENT`になるので、先に`Flush`してください。
 

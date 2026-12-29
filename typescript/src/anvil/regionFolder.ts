@@ -89,16 +89,17 @@ export class RegionFolder {
    * リージョンフォルダを開く
    *
    * @throws {SpringNbtError} 読み取り専用でディレクトリが存在しない場合、
-   *   ディレクトリでないパスを渡した場合、または上限が1未満の場合
+   *   ディレクトリでないパスを渡した場合、または上限が1以上の整数でない場合
    */
   static open(
     directory: string,
     mode: RegionFileMode = RegionFileMode.ReadOnly,
     maxCachedRegions: number = DEFAULT_MAX_CACHED_REGIONS,
   ): RegionFolder {
-    if (maxCachedRegions < 1) {
+    // NaNや小数は大小の比較をすり抜け、上限が効かなくなる
+    if (!Number.isInteger(maxCachedRegions) || maxCachedRegions < 1) {
       throw SpringNbtError.invalidArgument(
-        `maxCachedRegions は 1 以上でなければならない: ${maxCachedRegions}`,
+        `maxCachedRegions は 1 以上の整数でなければならない: ${String(maxCachedRegions)}`,
       );
     }
 

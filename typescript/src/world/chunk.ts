@@ -20,6 +20,7 @@ import {
   TagType,
   tagTypeAsString,
 } from "../nbt/index.js";
+import { MAX_BYTE_LENGTH, byteLength } from "../nbt/mutf8.js";
 import { checkCoordinates } from "./blockPos.js";
 import { BlockState } from "./blockState.js";
 import {
@@ -159,6 +160,22 @@ function paletteEntryFor(container: PalettedContainer, state: BlockState, dataVe
   }
 
   return state.toNbtForDataVersion(dataVersion);
+}
+
+/**
+ * プロパティの名前がNBTに書ける長さであることを確かめる
+ * ブロックの名前とプロパティの値は、文字列のタグを作るときに確かめる
+ *
+ * @throws SpringNbtError MUTF-8で65535バイトを超える名前がある場合（INVALID_ARGUMENT）
+ */
+function checkPropertyNames(state: BlockState): void {
+  // 長い名前のまま置くと、そのチャンクを書き出せなくなる
+  for (const key of state.properties.keys()) {
+    // 長さはMUTF-8のバイト数で数える
+    if (byteLength(key) > MAX_BYTE_LENGTH) {
+      throw SpringNbtError.invalidArgument(`プロパティの名前が長すぎる: MUTF-8で${MAX_BYTE_LENGTH}バイトを超える`);
+    }
+  }
 }
 
 /** DataVersionが扱える形式より古いときの動作 */
@@ -1068,6 +1085,7 @@ export class Chunk {
    * パレットには、チャンクを読んだときの世代の形式で入れる
    *
    * @throws SpringNbtError 対象のセクションが無い、またはblock_statesを持たない場合、
+   * ブロックかプロパティの名前、またはプロパティの値が、MUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）、
    * 元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）
    */
   setBlock(x: number, y: number, z: number, state: BlockState | string): void {
@@ -1080,6 +1098,7 @@ export class Chunk {
     checkCoordinates(x, y, z);
     const format = this.#requireFormat();
     checkLocalCoordinates(x, z);
+    checkPropertyNames(state);
 
     const sectionY = y >> 4;
     const section = this.section(sectionY);
@@ -1107,8 +1126,9 @@ export class Chunk {
     }
 
     // 書き戻すときに読んだときと同じ形式になるよう、世代ごとに決めたDataVersionで読み書きする
+    // 要素はパレットにあるものか、ここで作ったものなので、コンテナに複製させない
     const entry = paletteEntryFor(section.blockStates!, state, format.paletteDataVersion);
-    section.blockStates!.set(blockIndex(x, y, z), entry);
+    section.blockStates!.setOwned(blockIndex(x, y, z), entry);
 
     // 後ろの位置から並んでいるので、削除しても残りの位置はずれない
     for (const [list, position] of removals) {
@@ -1185,6 +1205,7 @@ export class Chunk {
    * 26.4以降の形式は指定した1ブロックだけ、26.3までの形式はその座標を含む4×4×4の枠を変える
    *
    * @throws SpringNbtError 対象のセクションが無い、またはバイオームを持たない場合、
+   * バイオームの名前がMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）、
    * 元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）、
    * バイオームを数値のIDで持つ1.17までの形式の場合（UNSUPPORTED_FEATURE）
    */
@@ -1202,7 +1223,8 @@ export class Chunk {
       );
     }
 
-    section.biomes!.set(namedBiomeIndex(format, x, y, z), new NbtString(biome));
+    // ここで作ったタグはコンテナに複製させない
+    section.biomes!.setOwned(namedBiomeIndex(format, x, y, z), new NbtString(biome));
     this.#modified = true;
   }
 

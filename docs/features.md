@@ -36,7 +36,7 @@
 | Network形式（無名ルート1.20.2+） | ✅ | ✅ | ✅ | ✅ | ✅ | [10](spec/10-nbt-binary.md#3-ファイル形式とルートタグ) | |
 | ネスト深さ上限による保護 | ✅ | ✅ | ✅ | ✅ | ✅ | [00](spec/00-conventions.md#5-安全上限既定値) | 既定は512。読み込みと書き出しの両方で調べる |
 | 宣言長の先行検証 | ✅ | ✅ | ✅ | ✅ | ✅ | [10](spec/10-nbt-binary.md#12-長さフィールドの検証) | 巨大な長さの宣言によるメモリ枯渇を防ぐ |
-| 展開後サイズの上限 | ✅ | ✅ | ✅ | ✅ | ✅ | [00](spec/00-conventions.md#5-安全上限既定値) | 既定は無制限。展開しながら調べる |
+| 展開後サイズの上限 | ✅ | ✅ | ✅ | ✅ | ✅ | [00](spec/00-conventions.md#5-安全上限既定値) | 既定は無制限。展開しながら調べる。リージョンのチャンク1つは1GiBまで |
 | 挿入順を保持するCompound | ✅ | ✅ | ✅ | ✅ | ✅ | [10](spec/10-nbt-binary.md#71-nbtcompound) | ラウンドトリップの前提 |
 | 型付き取得子（キー欠落と型不一致の区別） | ✅ | ✅ | ✅ | ✅ | ✅ | [10](spec/10-nbt-binary.md#71-nbtcompound) | `get_*` / `opt_*` |
 | 型付き設定子 | ✅ | ✅ | ✅ | ✅ | ✅ | [10](spec/10-nbt-binary.md#71-nbtcompound) | `set_int(key, 42)`のように値を直に渡せる |
@@ -75,7 +75,7 @@
 | 機能 | C# | Java | TS | Py | Rust | 仕様 | 備考 |
 |---|:--:|:--:|:--:|:--:|:--:|---|---|
 | `level.dat` の読み込み | ✅ | ✅ | ✅ | ✅ | ✅ | [40](spec/40-world-layout.md#2-leveldat) | |
-| `level.dat`の安全な書き込み | ✅ | ✅ | ✅ | ✅ | ✅ | [40](spec/40-world-layout.md#22-書き込み時の安全策) | 一時ファイル経由 + `level.dat_old` |
+| `level.dat`の安全な書き込み | ✅ | ✅ | ✅ | ✅ | ✅ | [40](spec/40-world-layout.md#22-書き込み時の安全策) | 一時ファイルに書いて置き換える。直前の内容は`level.dat_old`に残す |
 | `session.lock`の確認 | ✅ | ✅ | ❌ | 🔶 | ❌ | [40](spec/40-world-layout.md#31-言語による差異) | 起動中のワールドへの書き込みを防ぐ。排他ロックを扱える言語のみ。LinuxではMinecraftと同じレコードロックも確かめる。PyはPOSIXのみ |
 | 標準3次元 + カスタム次元の解決 | ✅ | ✅ | ✅ | ✅ | ✅ | [40](spec/40-world-layout.md#1-ディレクトリ構成) | 1.21.xまでの構成（直下の`region/`、`DIM-1/` / `DIM1/`）も読む。パスに`/`を含む次元も列挙する |
 | 1.21.xまでの`level.dat`とプレイヤーデータ | ✅ | ✅ | ✅ | ✅ | ✅ | [40](spec/40-world-layout.md#5-261より前の構成) | `SpawnX`などの古いキーを読む。`spawn_dimension`は`Data.spawn`を持つ1.21.9以降だけ読め、それより前は`UNSUPPORTED_FEATURE` |
@@ -89,7 +89,7 @@
 | チャンクの変更フラグ | ✅ | ✅ | ✅ | ✅ | ✅ | [30](spec/30-chunk-format.md#12-変更の検出と書き出した値の独立) | `is_modified`。書き戻す対象を決める。コンテナの直接の書き換えと`compact`も検出する |
 | パレット自動拡張とビット幅の再計算 | ✅ | ✅ | ✅ | ✅ | ✅ | [31](spec/31-paletted-container.md#4-書き込み時のビット幅再計算) | |
 | 未使用パレットの掃除`compact()` | ✅ | ✅ | ✅ | ✅ | ✅ | [31](spec/31-paletted-container.md#4-書き込み時のビット幅再計算) | 明示的に呼び出したときのみ |
-| 非正準なBitStorageの救済読み | ✅ | ✅ | ✅ | ✅ | ✅ | [31](spec/31-paletted-container.md#31-寛容モード) | `lenient_bit_storage`。幅が1つに決まるときだけ読み、本来の幅へ詰め直す |
+| 非正準なBitStorageの救済読み | ✅ | ✅ | ✅ | ✅ | ✅ | [31](spec/31-paletted-container.md#31-寛容モード) | `lenient_bit_storage`。中身が1つに決まるときだけ読み、本来の幅へ詰め直す |
 | `Heightmaps`の保持 | ✅ | ✅ | ✅ | ✅ | ✅ | [30](spec/30-chunk-format.md#3-heightmaps) | 値をそのまま残す |
 | `Heightmaps`の再計算 | ❌ | ❌ | ❌ | ❌ | ❌ | [30](spec/30-chunk-format.md#3-heightmaps) | ブロックの定義が要るため行わない。`clear_heightmaps()`で消してMinecraftに再計算させる |
 | 光源の再計算 | ❌ | ❌ | ❌ | ❌ | ❌ | [30](spec/30-chunk-format.md#3-heightmaps) | 計算が重く、誤ると見た目がおかしくなるため行わない。`invalidate_lighting()`で無効化のみ提供 |
@@ -129,6 +129,6 @@
 | Pythonの再帰上限 | 読み書き時に一時的に引き上げ、すべての読み書きが終わると元へ戻す | 既定の上限1000が仕様の深さ上限512に届かないため |
 | ストリーム入出力 | TypeScriptには無い | Nodeのストリームは非同期しか無く、同期APIで揃えられないため。ファイルとバイト列の入出力は同じ |
 | `session.lock`の確認 | C# / Java / Python(POSIX)のみ実施 | 標準ライブラリでファイルの排他ロックを扱えない言語があるため |
-| 座標の検査 | TypeScriptは`i32`に収まる整数でない値を`INVALID_ARGUMENT`にする | C# / Java / Rustは型で保証される。Pythonは範囲を検査しない |
+| 座標の検査 | TypeScriptとPythonは`i32`に収まる整数でない値を`INVALID_ARGUMENT`にする | C# / Java / Rustは型で保証される |
 | `save_chunk`のあとの変更の印 | Rustは渡したチャンクの印を下ろさない | 引数が`&Chunk`で、渡したチャンクを変更できないため |
-| FIFOとソケットの扱い | C#は通常のファイルとみなす | .NETの公開APIではFIFOやソケットを見分けられないため |
+| FIFOとソケットの扱い | 古いLinux（glibc 2.28より前、musl 1.2.5より前）のC#だけは通常のファイルとみなす | .NETの公開APIでは見分けられず、OSの`statx`で調べるため |

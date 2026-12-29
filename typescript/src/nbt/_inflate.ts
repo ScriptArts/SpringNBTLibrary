@@ -137,7 +137,7 @@ function inflate(
     }
 
     // Nodeは区切りごとにまとめて展開するので、上限を超えた位置より後ろの壊れも同じ区切りで見つかることがある
-    if (maxSize >= 0 && exceedsBeforeError(run, input, maxSize - total)) {
+    if (maxSize >= 0 && exceedsBeforeError(run, input, maxSize - total, error)) {
       throw exceeded(maxSize);
     }
 
@@ -156,12 +156,14 @@ function isTooLarge(error: unknown): boolean {
 
 /**
  * 壊れた位置より手前で、出力がremainingバイトを超えるかを返す
- * 展開し直すのは2回までで、どちらの出力もremainingバイト程度に収まる
+ * brokenは展開し直す前の失敗
+ * 展開し直すのは1回で、その出力はremainingバイト程度に収まる
+ * 最初の展開の出力がまだ回収されていなくても、使うメモリは上限の2倍程度に収まる
  *
  * 出力の区切りを上限の大きさにすると、zlibは区切りが埋まったところで止まり、Nodeがそこで上限と比べる
  * 区切りが埋まる前に壊れに当たれば、展開は失敗する
  */
-function exceedsBeforeError(run: InflateFunction, input: Uint8Array, remaining: number): boolean {
+function exceedsBeforeError(run: InflateFunction, input: Uint8Array, remaining: number, broken: unknown): boolean {
   // 出力が届かないほど上限が大きければ、調べ直さない
   if (remaining >= input.length * MAX_EXPANSION) {
     return false;
@@ -172,23 +174,16 @@ function exceedsBeforeError(run: InflateFunction, input: Uint8Array, remaining: 
     return exceedsWithinPrefix(run, input, remaining);
   }
 
-  // 区切りを上限の大きさにして、区切りが埋まるかを見る
-  const filled = failureOf(run, input, { chunkSize: remaining, maxOutputLength: remaining - 1 });
-
-  if (filled === undefined || !isTooLarge(filled)) {
-    return false;
+  // 出力を書く場所が無くても見つかる壊れ方なら、区切りを上限の大きさにする
+  // 上限ちょうどの出力で壊れていれば区切りが埋まる前に失敗するので、埋まれば上限より多く出力する
+  let size = remaining;
+  // 次の出力を書こうとして初めて見つかる壊れ方は、上限ちょうどで区切りが埋まると表に出ないので、区切りを1バイト大きくする
+  if (failsOnNextOutput(broken)) {
+    size = remaining + 1;
   }
 
-  // 区切りが埋まっただけでは、上限ちょうどまで出力して壊れた場合と区別できないので、1バイト大きくして確かめる
-  const failure = failureOf(run, input, { chunkSize: remaining + 1, maxOutputLength: remaining });
-
-  if (failure === undefined || isTooLarge(failure)) {
-    return true;
-  }
-
-  // 次の出力を書こうとして初めて見つかる壊れ方なら、出力は上限ちょうどで終わっている
-  // ほかの壊れ方は上限を超えて出力したあとで見つかったもの
-  return !failsOnNextOutput(failure);
+  const failure = failureOf(run, input, { chunkSize: size, maxOutputLength: size - 1 });
+  return failure !== undefined && isTooLarge(failure);
 }
 
 /**

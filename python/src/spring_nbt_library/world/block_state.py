@@ -14,7 +14,7 @@ from typing import Dict, Mapping, Optional
 from .. import TARGET_DATA_VERSION
 from .._integers import describe
 from ..errors import SpringNbtError
-from ..nbt import NbtCompound, NbtString, NbtTag
+from ..nbt import NbtCompound, NbtString, NbtTag, mutf8
 from ..nbt._whitespace import WHITESPACE
 from ._chunk_format import OLDEST_FORMAT_DATA_VERSION, PALETTE_ID_FORMAT_DATA_VERSION
 from .paletted_container import _unwrap_list_element
@@ -166,7 +166,7 @@ class BlockState:
 
         # 名前の昇順で並ぶ
         for key, value in self._properties.items():
-            properties_tag.set(key, NbtString(value))
+            properties_tag.set(_writable_name(key), NbtString(value))
 
         result.set("properties", properties_tag)
         return result
@@ -184,7 +184,7 @@ class BlockState:
 
         # 名前の昇順で並ぶ
         for key, value in self._properties.items():
-            properties_tag.set(key, NbtString(value))
+            properties_tag.set(_writable_name(key), NbtString(value))
 
         result.set("Properties", properties_tag)
         return result
@@ -225,6 +225,20 @@ def _sorted_keys(properties: Mapping[str, str]) -> list:
 
 def _utf16_order(key: str) -> bytes:
     return key.encode("utf-16-be", "surrogatepass")
+
+
+def _writable_name(key: str) -> str:
+    """プロパティ名がNBTに書き出せる長さかを確かめて返す
+    Compoundは値を置くときにキーの長さを調べないので、ここで調べる
+
+    :raises SpringNbtError: MUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）
+    """
+    # 通してしまうと、書き出すときに失敗して、そのチャンクを保存できなくなる
+    if mutf8.byte_length(key) > mutf8.MAX_BYTE_LENGTH:
+        raise SpringNbtError.invalid_argument(
+            "プロパティ名が長すぎる: MUTF-8で%dバイトを超える" % mutf8.MAX_BYTE_LENGTH)
+
+    return key
 
 
 def _check_name(name: str) -> None:

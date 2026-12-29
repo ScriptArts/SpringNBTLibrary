@@ -35,7 +35,7 @@ import java.util.Set;
  * 大きなワールドを端から走査してもメモリを使い切らない
  *
  * <p>{@link #writeChunk}と{@link #deleteChunk}は、変更の無いリージョンを初めて変えるときに、ファイルを置き換えられるかを先に確かめる
- * 置き換えられなければ、何も変えずにIOエラーになる
+ * ファイルに書けないか、フォルダに一時ファイルを作れなければ、何も変えずにIOエラーになる
  * ファイルが無く、変更もしていないリージョンは書き出さないので、空のファイルはできない
  *
  * <p>このため{@link #region(int, int)}が返した参照は、<b>別のリージョンへアクセスすると閉じられている場合がある</b>
@@ -460,6 +460,7 @@ public final class RegionFolder implements AutoCloseable {
         ensureOpen();
         RegionPos position = new ChunkPos(chunkX, chunkZ).region();
 
+        // ファイルもキャッシュも無いリージョンは、開かない
         if (!cache.containsKey(position) && !SafeFiles.exists(directory.resolve(position.fileName()))) {
             return null;
         }

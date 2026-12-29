@@ -91,7 +91,7 @@ C#は`Is*` / `Has*`のプロパティ、Javaは`is*()` / `has*()`のメソッド
 | `MALFORMED_DATA` | バイト列が仕様に反する | 未知のタグID、途中で入力が尽きた、圧縮データのチェックサムが合わない |
 | `UNEXPECTED_TAG_TYPE` | 期待した型と違うタグを取り出した | `get_int("x")`にStringが入っていた |
 | `UNSUPPORTED_FEATURE` | 仕様上は妥当だが本ビルドで扱えない | 圧縮ID=127のチャンクを`read_chunk`で読んだ、圧縮ID=4（LZ4）を指定してチャンクを書こうとした、SNBTの`\N{...}`をパースした、チャンクやワールドの形式の世代に無い値を扱おうとした（1.17までの形式のチャンクで`get_biome`を呼んだ、など） |
-| `LIMIT_EXCEEDED` | 安全上限を超えた | ネスト深さ512超（読み込みと書き出し）、展開後のサイズが`max_decompressed_size`を超えた |
+| `LIMIT_EXCEEDED` | 安全上限を超えた | ネスト深さ512超（読み込みと書き出し）、展開後のサイズが`max_decompressed_size`を超えた、リージョンのチャンク1つが展開後に1GiBを超えた |
 | `INVALID_ARGUMENT` | 呼び出し側の引数が不正 | 座標がチャンク範囲外、`i8`に300を渡した |
 | `UNSUPPORTED_DATA_VERSION` | 扱える形式より古いデータ | DataVersion 1519未満のチャンクを既定設定で書き戻そうとした、そのチャンクのブロックを読もうとした |
 
@@ -121,6 +121,7 @@ Javaは検査例外を使わず、`IOException`を`ErrorCode.IO`でラップし�
 | ネスト深さ | 512 | `LIMIT_EXCEEDED` |
 | 配列・リストの要素数 | 制限なし（ただし宣言長 > 残り入力長なら即エラー） | `MALFORMED_DATA` |
 | 展開後の総バイト数 | 制限なし（`max_decompressed_size`で設定可） | `LIMIT_EXCEEDED` |
+| リージョンのチャンク1つを展開したバイト数 | 1GiB（変更できない。→ [20 3.3](20-anvil-region.md#33-展開後の大きさの上限)） | `LIMIT_EXCEEDED` |
 
 **宣言長の先行検証**: `TAG_Byte_Array`などの長さフィールドを読んだ時点で、残り入力バイト数が必要バイト数に満たないと分かる場合は、確保する前にエラーとする。
 

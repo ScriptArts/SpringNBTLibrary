@@ -348,6 +348,7 @@ test("出力のちょうど上限で壊れていればMALFORMED_DATA、超えて
 
   // zlibとgzipのどちらの包みでも同じ
   for (const body of bodies) {
+    // 壊れ方ごとに、2つの包みで確かめる
     for (const data of [concat(hex("7801"), body), concat(hex("1f8b08000000000000ff"), body)]) {
       expectCode(() => readBytes(data, { maxDecompressedSize: output.length }), ErrorCode.MalformedData);
       expectCode(() => readBytes(data, { maxDecompressedSize: output.length - 1 }), ErrorCode.LimitExceeded);
@@ -355,7 +356,7 @@ test("出力のちょうど上限で壊れていればMALFORMED_DATA、超えて
   }
 });
 
-test("上限を指定して壊れた入力を読むとき、展開し直すのは2回まで", () => {
+test("上限を指定して壊れた入力を読むとき、展開し直すのは1回だけ", () => {
   // 圧縮率が中くらいの入力は、壊れた位置を少しずつ探すと何度も展開することになる
   const plain = new Uint8Array(100000);
 
@@ -365,7 +366,11 @@ test("上限を指定して壊れた入力を読むとき、展開し直すの�
   }
 
   const body = deflateRawSync(plain, { finishFlush: zlib.constants.Z_FULL_FLUSH });
-  const data = concat(hex("7801"), body, Uint8Array.of(0x07));
+  const inputs = [
+    // 出力の場所が無くても見つかる壊れと、次の出力を書こうとして見つかる途中の切れ
+    concat(hex("7801"), body, Uint8Array.of(0x07)),
+    concat(hex("7801"), body),
+  ];
   const original = zlib.inflateSync;
   let calls = 0;
 
@@ -377,11 +382,15 @@ test("上限を指定して壊れた入力を読むとき、展開し直すの�
   syncBuiltinESMExports();
 
   try {
-    expectCode(() => readBytes(data, { maxDecompressedSize: plain.length }), ErrorCode.MalformedData);
-    assert.ok(calls <= 3, `展開した回数: ${calls}`);
-    calls = 0;
-    expectCode(() => readBytes(data, { maxDecompressedSize: plain.length - 1 }), ErrorCode.LimitExceeded);
-    assert.ok(calls <= 3, `展開した回数: ${calls}`);
+    // 出力をため込む展開は、最初の1回と調べ直しの1回だけにする
+    for (const data of inputs) {
+      calls = 0;
+      expectCode(() => readBytes(data, { maxDecompressedSize: plain.length }), ErrorCode.MalformedData);
+      assert.equal(calls, 2);
+      calls = 0;
+      expectCode(() => readBytes(data, { maxDecompressedSize: plain.length - 1 }), ErrorCode.LimitExceeded);
+      assert.equal(calls, 2);
+    }
   } finally {
     zlib.inflateSync = original;
     syncBuiltinESMExports();

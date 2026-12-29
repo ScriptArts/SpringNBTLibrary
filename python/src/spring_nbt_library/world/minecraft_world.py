@@ -546,7 +546,7 @@ class MinecraftWorld:
              options: Optional[WorldOpenOptions] = None) -> "MinecraftWorld":
         """ワールドを開く
 
-        :raises SpringNbtError: ディレクトリや``level.dat``が無い場合、
+        :raises SpringNbtError: ディレクトリや``level.dat``が無い場合、``level.dat``が通常のファイルでない場合、
             または書き込みモードで``session.lock``を取得できない場合（``fcntl``が使える環境のみ確かめる）、
             または``format_data_version``が1519未満の場合
         """
@@ -560,8 +560,9 @@ class MinecraftWorld:
 
         level_path = os.path.join(directory, "level.dat")
 
-        if not os.path.exists(level_path):
-            raise SpringNbtError(ErrorCode.IO, "level.dat が無い: %s" % level_path)
+        # FIFOなどは開くと止まるので、リンクをたどった先が通常のファイルのときだけ読む
+        if not is_regular_file(level_path):
+            raise SpringNbtError(ErrorCode.IO, "level.dat が無いか、通常のファイルでない: %s" % level_path)
 
         # 書き込むなら、Minecraftが起動中でないことを先に確かめる
         if effective.writable and not effective.ignore_session_lock:
@@ -624,6 +625,7 @@ class MinecraftWorld:
         self._ensure_open()
         path = self._layout.player_directory(self.directory)
 
+        # フォルダが無ければ、プレイヤーもいない
         if not is_directory(path):
             return []
 
@@ -683,7 +685,8 @@ class MinecraftWorld:
             writes = [(target, encoded)]
 
             # 今のlevel.datがあれば、その内容を先にlevel.dat_oldへ置く
-            if file_exists(target):
+            # FIFOなどは開くと止まるので読まず、そのまま置き換える
+            if is_regular_file(target):
                 with open(target, "rb") as handle:
                     writes.insert(0, (backup, handle.read()))
 
@@ -733,6 +736,7 @@ def _level_file_target(path: str) -> str:
     """
     target = resolve_link(path)
 
+    # フォルダは中身が空でも置き換えない
     if is_directory(target):
         raise SpringNbtError(ErrorCode.IO, "ディレクトリは置き換えられない: %s" % target)
 

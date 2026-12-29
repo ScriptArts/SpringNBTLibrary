@@ -8,6 +8,7 @@ namespace SpringNBTLibrary.Anvil;
 /// 新しい内容は同じフォルダの一時ファイルに書いてディスクへ同期し、名前を本来の名前に変えて元のファイルを置き換える
 /// 名前を変えたあとは、置いたフォルダもディスクへ同期する
 /// 元のファイルを直接は書き換えないので、途中で失敗しても元の内容が残る
+/// Windowsで名前の変更が、ほかのプログラムがファイルを開いているために失敗した場合は、少し待って試し直す
 /// </para>
 /// </remarks>
 internal static class RegionFiles
@@ -15,9 +16,23 @@ internal static class RegionFiles
     /// <summary>シンボリックリンクをたどる回数の上限</summary>
     private const int MaxLinks = 40;
 
+    // Windowsのアクセス拒否、共有違反、ロック違反を表すHResult
+    private const int WindowsAccessDenied = unchecked((int)0x80070005);
+    private const int WindowsSharingViolation = unchecked((int)0x80070020);
+    private const int WindowsLockViolation = unchecked((int)0x80070021);
+
+    /// <summary>名前の変更を試し直すまで待つ時間（ミリ秒）
+    /// この数だけ試し直すので、合わせて7回まで試す</summary>
+    private static readonly int[] RetryDelays = { 10, 20, 40, 80, 160, 320 };
+
     /// <summary>一時ファイルの名前を本来の名前に変える直前に、一時ファイルと置き換え先を知らせる
     /// テストで順番を確かめたり、置き換えを失敗させたりするために使う</summary>
     internal static event Action<string, string>? Replacing;
+
+    /// <summary>テストで置き換えの操作を差し替える
+    /// 呼んだスレッドの置き換えにだけ効く</summary>
+    [ThreadStatic]
+    internal static ReplaceOperations? OperationsForTests;
 
     /// <summary>
     /// ファイルやディレクトリがあるかを調べる
@@ -65,7 +80,14 @@ internal static class RegionFiles
                 return;
             }
 
-            if (File.Exists(parent))
+            // File.Existsはリンク先の無いリンクも真にするので、そうでないものを先に除く
+            if (!File.Exists(parent))
+            {
+                continue;
+            }
+
+            // リンクはたどった先で判断し、リンク先が無ければファイルと数えない
+            if (File.Exists(ResolveLink(parent)))
             {
                 throw new SpringNbtException(ErrorCode.Io, $"途中がディレクトリではない: {path}");
             }
@@ -88,17 +110,50 @@ internal static class RegionFiles
             }
 
             // 相対パスのリンクは、リンクのある実際のディレクトリからたどる
-            // .NETはパスの".."を文字列の上で縮めるので、先にディレクトリのリンクをたどっておく
             string parent = RealDirectory(Path.GetDirectoryName(Path.GetFullPath(current))!);
-            current = Path.GetFullPath(Path.Combine(parent, link));
+            current = LinkedPath(parent, link);
         }
 
         throw new SpringNbtException(ErrorCode.Io, $"シンボリックリンクをたどれない: {path}");
     }
 
-    /// <summary>ディレクトリの絶対パスに含まれるシンボリックリンクを、先頭から順にたどる</summary>
+    /// <summary>実際のディレクトリ<paramref name="parent"/>にあるリンクの、次に調べるパスを返す</summary>
+    /// <remarks>.NETはパスの".."を文字列の上で縮めるので、途中にリンクがあると違う場所になる
+    /// そのため、縮める前にOSに実際の場所を問い合わせる</remarks>
+    private static string LinkedPath(string parent, string link)
+    {
+        string combined = Path.Combine(parent, link);
+        string? real = RealPaths.TryResolve(combined);
+
+        // リンク先があれば、途中のリンクをすべてたどった場所が分かる
+        if (real is not null)
+        {
+            return real;
+        }
+
+        string? directory = RealPaths.TryResolve(Path.GetDirectoryName(combined)!);
+
+        // リンク先がまだ無ければ、置くフォルダだけを実際の場所にする
+        if (directory is not null)
+        {
+            return Path.GetFullPath(Path.Combine(directory, Path.GetFileName(combined)));
+        }
+
+        return Path.GetFullPath(combined);
+    }
+
+    /// <summary>ディレクトリの絶対パスに含まれるシンボリックリンクを、すべてたどった場所を返す</summary>
     private static string RealDirectory(string directory)
     {
+        string? real = RealPaths.TryResolve(directory);
+
+        // OSが答えられれば、その場所を使う
+        if (real is not null)
+        {
+            return real;
+        }
+
+        // OSに問い合わせられない場合は、先頭から順にたどる
         string current = Path.GetPathRoot(directory)!;
         string[] names = directory[current.Length..].Split(
             Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
@@ -119,6 +174,32 @@ internal static class RegionFiles
         return current;
     }
 
+    /// <summary>通常のファイルでないもの（フォルダ、FIFO、ソケット、デバイス）があるかを調べる
+    /// リンクはたどり、何も無ければ偽</summary>
+    private static bool IsSpecial(string path)
+    {
+        bool? regular = FileOwner.IsRegularFile(path);
+
+        // 種類を調べられない環境や何も無いパスでは、フォルダかだけを確かめる
+        if (regular is null)
+        {
+            return Directory.Exists(path);
+        }
+
+        return !regular.Value;
+    }
+
+    /// <summary>通常のファイルでないものがあればIOにする</summary>
+    /// <remarks>FIFOは開くと相手が現れるまで止まるので、開く前に調べる</remarks>
+    internal static void EnsureRegular(string path)
+    {
+        // 開いて読み書きする前に、種類で断る
+        if (IsSpecial(path))
+        {
+            throw new SpringNbtException(ErrorCode.Io, $"通常のファイルではない: {path}");
+        }
+    }
+
     /// <summary>既にあるファイルを置き換えてよいかを確かめる</summary>
     internal static void EnsureReplaceable(string path)
     {
@@ -127,24 +208,35 @@ internal static class RegionFiles
             return;
         }
 
-        if (Directory.Exists(path))
-        {
-            throw new SpringNbtException(ErrorCode.Io, $"ディレクトリは置き換えられない: {path}");
-        }
+        EnsureRegular(path);
 
         // 書き込み禁止のファイルは置き換えないので、書き込み用に開けることを確かめる
         using FileStream probe = new FileStream(
             path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
     }
 
-    /// <summary>消すファイルの場所にディレクトリが無いことを確かめる</summary>
-    internal static void EnsureRemovable(string path)
+    /// <summary>消すファイルの場所に、通常のファイルでないものが無いことを確かめる</summary>
+    internal static void EnsureRemovable(string path) => EnsureRegular(path);
+
+    /// <summary>置き換え先のフォルダに一時ファイルを作れることを、空のファイルを作ってすぐに消して確かめる
+    /// フォルダがまだ無ければ、書き出すときに作るので確かめない</summary>
+    /// <param name="path">置き換え先
+    /// シンボリックリンクはたどってあること</param>
+    internal static void EnsureTemporaryCreatable(string path)
     {
-        if (Directory.Exists(path) && new FileInfo(path).LinkTarget is null)
+        // 無いフォルダには、試しに作るものも無い
+        if (!Directory.Exists(Path.GetDirectoryName(Path.GetFullPath(path))))
         {
-            throw new SpringNbtException(ErrorCode.Io, $"ディレクトリは削除できない: {path}");
+            return;
         }
+
+        string probe = TemporaryPath(path);
+        new FileStream(probe, FileMode.CreateNew, FileAccess.Write, FileShare.None).Dispose();
+        Discard(probe);
     }
+
+    /// <summary>置き換え先と同じフォルダの、重ならない一時ファイルのパスを返す</summary>
+    private static string TemporaryPath(string path) => $"{path}.{Guid.NewGuid().ToString("N")[..8]}.tmp";
 
     /// <summary>フォルダを作り、新しく作ったフォルダがあれば、その親をディスクへ同期する</summary>
     internal static void CreateDirectory(string directory)
@@ -224,9 +316,16 @@ internal static class RegionFiles
     private static void Rename(string temporary, string path)
     {
         FileAttributes? readOnly = null;
+        ReplaceOperations operations = ReplaceOperations.Default;
+
+        // テストで差し替えている場合はそちらを使う
+        if (OperationsForTests is not null)
+        {
+            operations = OperationsForTests;
+        }
 
         // 読み取り専用の置き換え先は、属性を覚えてから外す
-        if (OperatingSystem.IsWindows() && File.Exists(path))
+        if (operations.IsWindows && File.Exists(path))
         {
             FileAttributes attributes = File.GetAttributes(path);
 
@@ -234,21 +333,62 @@ internal static class RegionFiles
             if ((attributes & FileAttributes.ReadOnly) != 0)
             {
                 readOnly = attributes;
-                File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+                operations.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
             }
         }
 
         try
         {
-            File.Move(temporary, path, overwrite: true);
+            MoveWithRetry(temporary, path, operations);
         }
         finally
         {
             // 置き換えに失敗した場合も、元の属性へ戻す
             if (readOnly is not null)
             {
-                File.SetAttributes(path, readOnly.Value);
+                RestoreAttributes(path, readOnly.Value, operations);
             }
+        }
+    }
+
+    /// <summary>名前を変える
+    /// Windowsで、ほかのプログラムが開いているために失敗した場合は、間隔を延ばしながら試し直す</summary>
+    /// <remarks>ウイルス対策ソフトなどがファイルを一瞬開いているだけで、保存に失敗しないようにする</remarks>
+    private static void MoveWithRetry(string temporary, string path, ReplaceOperations operations)
+    {
+        // 失敗するたびに次の時間だけ待って、試し直す
+        foreach (int delay in RetryDelays)
+        {
+            try
+            {
+                operations.Move(temporary, path);
+                return;
+            }
+            catch (Exception error) when (operations.IsWindows && IsHeldByAnother(error))
+            {
+                operations.Wait(delay);
+            }
+        }
+
+        // 最後の1回の失敗は、そのまま呼び出し元へ返す
+        operations.Move(temporary, path);
+    }
+
+    /// <summary>ほかのプログラムが開いているときに起きる失敗か</summary>
+    private static bool IsHeldByAnother(Exception error) =>
+        (error is IOException || error is UnauthorizedAccessException)
+        && error.HResult is WindowsAccessDenied or WindowsSharingViolation or WindowsLockViolation;
+
+    /// <summary>置き換える前に外した属性を付け直す</summary>
+    private static void RestoreAttributes(string path, FileAttributes attributes, ReplaceOperations operations)
+    {
+        try
+        {
+            operations.SetAttributes(path, attributes);
+        }
+        catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
+        {
+            // 属性を戻せなくても置き換えの成否は変えず、置き換えの失敗のエラーも隠さない
         }
     }
 
@@ -272,7 +412,7 @@ internal static class RegionFiles
             owner = FileOwner.Read(model);
         }
 
-        string temporary = $"{path}.{Guid.NewGuid().ToString("N")[..8]}.tmp";
+        string temporary = TemporaryPath(path);
         FileStream stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None);
         bool completed = false;
 
@@ -322,4 +462,24 @@ internal static class RegionFiles
             // 後始末の失敗で、元のエラーを隠さない
         }
     }
+}
+
+/// <summary>ファイルの置き換えで使う、OSの判定と操作
+/// テストでは差し替えて、Windowsでの動きをほかの環境でも確かめる</summary>
+/// <param name="IsWindows">読み取り専用の属性を外し、名前の変更を試し直すか</param>
+/// <param name="Wait">指定のミリ秒だけ待つ</param>
+/// <param name="Move">一時ファイルの名前を変えて、置き換え先を置き換える</param>
+/// <param name="SetAttributes">ファイルの属性を変える</param>
+internal sealed record ReplaceOperations(
+    bool IsWindows,
+    Action<int> Wait,
+    Action<string, string> Move,
+    Action<string, FileAttributes> SetAttributes)
+{
+    /// <summary>実際のOSで行う操作</summary>
+    internal static ReplaceOperations Default { get; } = new ReplaceOperations(
+        OperatingSystem.IsWindows(),
+        Thread.Sleep,
+        (temporary, path) => File.Move(temporary, path, overwrite: true),
+        File.SetAttributes);
 }

@@ -7,12 +7,10 @@
 import assert from "node:assert/strict";
 import {
   chmodSync,
-  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
-  openSync,
   readFileSync,
   readdirSync,
   rmSync,
@@ -58,6 +56,7 @@ import {
 } from "../src/nbt/index.js";
 import { RegionFile, RegionFileMode } from "../src/anvil/index.js";
 import { canSyncDirectory, recordReplacements, withPatchedFs } from "./fsCalls.js";
+import { makeFifo, withFifoRelease } from "./fifo.js";
 
 const INT_MAX = 2147483647;
 const INT_MIN = -2147483648;
@@ -238,6 +237,46 @@ function blockNames(chunk: Chunk, key: string): string[] {
 // ------------------------------------------------------------------
 // ブロックを置き換えたときの付随データ
 // ------------------------------------------------------------------
+
+test("65535バイトを超える名前は、置くときにINVALID_ARGUMENTになりチャンクを変えない", () => {
+  withTempWorld((work) => {
+    const nbt = chunkNbt(0, 0);
+    nbt.set("block_entities", compoundList(positionEntry("minecraft:chest", 0, 0, 0)));
+    writeLevel(work);
+    writeChunk(work, 0, 0, nbt);
+    // MUTF-8では1文字が2バイトになる
+    const long = "\u00e9".repeat(32768);
+
+    using(openWritable(work), (world) => {
+      const dimension = world.dimension("overworld")!;
+      const chunk = dimension.chunk(0, 0)!;
+      const before = chunk.toNbt();
+      const actions: (() => unknown)[] = [
+        () => dimension.setBlock(0, 0, 0, new BlockState(`minecraft:${long}`)),
+        () => dimension.setBlock(0, 0, 0, new BlockState("minecraft:chest", [[long, "north"]])),
+        () => dimension.setBlock(0, 0, 0, new BlockState("minecraft:chest", [["facing", long]])),
+        () => chunk.setBlock(0, 0, 0, new BlockState("minecraft:dirt", [["a", "b"], [long, "c"]])),
+        () => dimension.setBiome(0, 0, 0, `minecraft:${long}`),
+      ];
+
+      // どの名前も、置く時点でエラーになる
+      for (const [index, action] of actions.entries()) {
+        assert.equal(codeOf(action), ErrorCode.InvalidArgument, `${index}`);
+      }
+
+      assert.equal(chunk.isModified, false);
+      assert.ok(chunk.toNbt().equals(before));
+
+      // ちょうど65535バイトのプロパティの名前は置ける
+      const longest = "a".repeat(65535);
+      dimension.setBlock(1, 0, 0, new BlockState("minecraft:dirt", [[longest, "x"]]));
+      dimension.flush();
+    });
+
+    const saved = readSlot(work, 0, 0).getList("sections").get(0) as NbtCompound;
+    assert.equal(saved.getCompound("block_states").getList("palette").size, 2);
+  });
+});
 
 test("同じ種類のブロックの状態を変えても付随データは残る", () => {
   const chunk = Chunk.fromNbt(chunkNbt(0, 0));
@@ -556,6 +595,7 @@ test("save_chunkの書き込みに失敗したら、キャッシュも渡した�
     rmSync(blocked);
     mkdirSync(blocked);
 
+    // どちらのチャンクを書いても失敗する
     for (const chunk of [own, copy]) {
       assert.equal(codeOf(() => dimension.saveChunk(chunk)), ErrorCode.Io);
       assert.equal(chunk.isModified, true);
@@ -1297,6 +1337,7 @@ test("save_levelはlevel.datかlevel.dat_oldがフォルダなら、何も変え
         const created: string[] = [];
         const open = fs.openSync;
         const recordingOpen: typeof fs.openSync = (path, flags, mode) => {
+          // 一時ファイルを開いた順に記録する
           if (String(path).endsWith(".tmp")) {
             created.push(String(path));
           }
@@ -1384,6 +1425,7 @@ test("save_levelは最後の置き換えに失敗しても一時ファイルを�
     const failure = new Error("置き換えられない");
     // level.datへの名前の変更だけを失敗させる
     const failingRename: typeof fs.renameSync = (from, to) => {
+      // level.datへの置き換えだけを失敗させ、level.dat_oldの置き換えは通す
       if (String(to).endsWith("level.dat")) {
         throw failure;
       }
@@ -1502,6 +1544,35 @@ test("上の階層を指すリンクはたどらない", (context) => {
   });
 });
 
+test("大文字小文字だけを変えて上の階層を指すリンクもたどらない", (context) => {
+  withTempWorld((work) => {
+    const body = join(work, "world");
+    const space = join(body, "dimensions", "ns");
+    mkdirSync(join(space, "real", "region"), { recursive: true });
+    mkdirSync(join(space, "a", "b", "region"), { recursive: true });
+    writeLevel(body);
+
+    // 大文字小文字を区別するファイルシステムでは、綴りを変えたリンクは別の場所を指す
+    if (!existsSync(join(body, "dimensions", "NS")) || !canLink(work)) {
+      context.skip();
+      return;
+    }
+
+    symlinkSync(join("..", "NS"), join(space, "loop"), "dir");
+    symlinkSync(join("..", "..", "DIMENSIONS"), join(space, "up"), "dir");
+    symlinkSync(join("..", "..", "..", "WORLD"), join(space, "world-link"), "dir");
+
+    using(MinecraftWorld.open(body), (world) => {
+      assert.deepEqual(world.dimensionIds(), ["ns:a/b", "ns:real"]);
+
+      // 一覧に出ないリンクを通るIDは開けない
+      for (const id of ["ns:loop/real", "ns:up/ns/real", "ns:world-link/dimensions/ns/real"]) {
+        assert.equal(world.dimension(id), undefined, id);
+      }
+    });
+  });
+});
+
 test("次元は、一覧と同じ書き方のIDだけで開ける", () => {
   withTempWorld((work) => {
     writeLevel(work);
@@ -1514,6 +1585,45 @@ test("次元は、一覧と同じ書き方のIDだけで開ける", () => {
       }
 
       assert.ok(world.dimension("mypack:a") !== undefined);
+    });
+  });
+});
+
+test("空の部分や.や..を含むIDは、フォルダを調べる前に無いものとする", () => {
+  withTempWorld((work) => {
+    writeLevel(work);
+    mkdirSync(join(work, "dimensions", "mypack", "a", "region"), { recursive: true });
+
+    using(MinecraftWorld.open(work), (world) => {
+      const calls: string[] = [];
+      const stat = fs.statSync;
+      const readdir = fs.readdirSync;
+      const found: unknown[] = [];
+
+      withPatchedFs(
+        {
+          statSync: ((...args: Parameters<typeof fs.statSync>) => {
+            calls.push(`stat ${String(args[0])}`);
+            return stat(...args);
+          }) as typeof fs.statSync,
+          readdirSync: ((...args: Parameters<typeof fs.readdirSync>) => {
+            calls.push(`readdir ${String(args[0])}`);
+            return readdir(...args);
+          }) as typeof fs.readdirSync,
+        },
+        () => {
+          // どの形も一覧に出ないので、調べるまでもない
+          for (const id of [
+            "mypack:..", "mypack:.", "mypack:a/..", "mypack:./a", "mypack:a//a", "mypack:a/", "mypack:/a",
+            "mypack:", "..:a", ".:a", ":a", "my/pack:a", "",
+          ]) {
+            found.push(world.dimension(id));
+          }
+        },
+      );
+
+      assert.deepEqual(found, new Array(13).fill(undefined));
+      assert.deepEqual(calls, []);
     });
   });
 });
@@ -1567,6 +1677,7 @@ test("権限が無くて調べられないフォルダは、無いとみなさ�
       try {
         // 権限による制限が効かない環境では確かめられない
         for (const directory of locked) {
+          // 制限が効かなければ、このテストは飛ばす
           if (!restrict(directory, 0o000, () => !canList(directory))) {
             context.skip();
             return;
@@ -1585,10 +1696,12 @@ test("権限が無くて調べられないフォルダは、無いとみなさ�
           () => world.dataFile("weather"),
         ];
 
+        // どの呼び出しもIOになる
         for (const [index, action] of actions.entries()) {
           assert.equal(codeOf(action), ErrorCode.Io, `${index}`);
         }
       } finally {
+        // 片付けられるように権限を戻す
         for (const directory of locked) {
           chmodSync(directory, 0o755);
         }
@@ -1615,6 +1728,40 @@ test("player_idsは小文字のdatで終わる通常のファイルだけを返�
   });
 });
 
+test("regionやプレイヤーのフォルダが通常のファイルなら、無いものとする", () => {
+  withTempWorld((work) => {
+    writeLevel(work);
+    const overworld = join(work, "dimensions", "minecraft", "overworld");
+    mkdirSync(join(overworld, "data"), { recursive: true });
+
+    // フォルダの場所に通常のファイルを置く
+    for (const name of ["region", "entities", "poi"]) {
+      writeFileSync(join(overworld, name), "x");
+    }
+
+    mkdirSync(join(work, "players"));
+    writeFileSync(join(work, "players", "data"), "x");
+
+    using(MinecraftWorld.open(work), (world) => {
+      const dimension = world.dimension("overworld")!;
+      assert.equal(dimension.regionFolder, undefined);
+      assert.equal(dimension.entityFolder, undefined);
+      assert.equal(dimension.poiFolder, undefined);
+      assert.equal(dimension.chunk(0, 0), undefined);
+      assert.deepEqual(dimension.chunkPositions(), []);
+      assert.deepEqual(world.playerIds(), []);
+      assert.equal(world.player("a"), undefined);
+    });
+
+    // 書き込みで開いたときは、フォルダを作れないのでIOのまま
+    using(openWritable(work), (world) => {
+      const dimension = world.dimension("overworld")!;
+      assert.equal(codeOf(() => dimension.regionFolder), ErrorCode.Io);
+      assert.deepEqual(world.playerIds(), []);
+    });
+  });
+});
+
 test("リンク先の無いリンクは通常のファイルとみなさない", () => {
   withTempWorld((work) => {
     writeLevel(work);
@@ -1637,6 +1784,68 @@ test("リンク先の無いリンクは通常のファイルとみなさない",
       assert.equal(world.player("folder"), undefined);
       assert.equal(world.dataFile("gone"), undefined);
     });
+  });
+});
+
+test("level.datが通常のファイルでなければ、開くときにIOになる", (context) => {
+  withTempWorld((work) => {
+    writeLevel(work);
+    const level = join(work, "level.dat");
+
+    /** 読み取り専用と読み書きの両方で開けないことを確かめる */
+    const assertRejected = (label: string) => {
+      // 開き方によらず同じ結果になる
+      for (const writable of [false, true]) {
+        assert.equal(codeOf(() => MinecraftWorld.open(work, { writable })), ErrorCode.Io, `${label} ${writable}`);
+      }
+    };
+
+    rmSync(level);
+    mkdirSync(level);
+    assertRejected("フォルダ");
+    rmdirSync(level);
+
+    const fifo = join(work, "pipe");
+
+    // FIFOとリンクを作れない環境では、フォルダの場合だけを確かめる
+    if (!makeFifo(fifo) || !canLink(work)) {
+      context.skip();
+      return;
+    }
+
+    symlinkSync(fifo, level, "file");
+    withFifoRelease(fifo, () => assertRejected("FIFOへのリンク"));
+    unlinkSync(level);
+    symlinkSync("/dev/null", level, "file");
+    assertRejected("デバイスへのリンク");
+    unlinkSync(level);
+    assert.ok(makeFifo(level));
+    withFifoRelease(level, () => assertRejected("FIFO"));
+  });
+});
+
+test("開いたあとでlevel.datがFIFOになっても、save_levelは止まらずに保存する", (context) => {
+  withTempWorld((work) => {
+    writeLevel(work);
+    const level = join(work, "level.dat");
+
+    using(openWritable(work), (world) => {
+      unlinkSync(level);
+
+      // FIFOを作れない環境では確かめられない
+      if (!makeFifo(level)) {
+        context.skip();
+        return;
+      }
+
+      withFifoRelease(level, () => world.saveLevel());
+    });
+
+    // FIFOの中身は退避しないので、level.dat_oldは作らない
+    if (existsSync(level)) {
+      assert.ok(statSync(level).isFile());
+      assert.ok(!existsSync(`${level}_old`));
+    }
   });
 });
 
@@ -1699,11 +1908,14 @@ test("longCountはビット幅と要素数を確かめる", () => {
     () => BitStorage.longCount(4, Number.NaN),
     () => BitStorage.longCount(4, Number.POSITIVE_INFINITY),
     () => BitStorage.longCount(4, Number.MAX_SAFE_INTEGER + 1),
+    () => BitStorage.longCount(4, 2 ** 31),
+    () => BitStorage.longCount(4, Number.MAX_SAFE_INTEGER),
     () => BitStorage.create(4, -1),
     () => BitStorage.fromLongs(new BigInt64Array(0), 4, -1),
     () => BitStorage.fromLongs(new BigInt64Array(1), 4, 1.5, true),
   ];
 
+  // どの呼び出しもINVALID_ARGUMENTになる
   for (const action of actions) {
     assert.equal(codeOf(action), ErrorCode.InvalidArgument);
   }
@@ -1711,7 +1923,79 @@ test("longCountはビット幅と要素数を確かめる", () => {
   assert.equal(BitStorage.longCount(4, 4096), 256);
   assert.equal(BitStorage.longCount(5, 4096), 342);
   assert.equal(BitStorage.longCount(31, 0), 0);
-  assert.equal(BitStorage.longCount(1, Number.MAX_SAFE_INTEGER), 140737488355328);
+  assert.equal(BitStorage.longCount(1, INT_MAX), 33554432);
+  assert.equal(BitStorage.longCount(31, INT_MAX), 1073741824);
+});
+
+test("要素数が0から2147483647の外ならINVALID_ARGUMENT", () => {
+  const air = new NbtString("minecraft:air");
+  const single = new NbtCompound();
+  single.set("palette", stringList("minecraft:air"));
+  const empty = new NbtCompound();
+  const actions: (() => unknown)[] = [];
+
+  // 負の数、整数でない数、上限を超える数を、要素数を受け取る入口に渡す
+  for (const count of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 31, 2 ** 50]) {
+    actions.push(
+      () => BitStorage.create(4, count),
+      () => BitStorage.fromLongs(new BigInt64Array(0), 4, count),
+      () => BitStorage.fromLongs(new BigInt64Array(0), 4, count, true),
+      () => BitStorage.longCount(4, count),
+      () => PalettedContainer.filled(air, count, 4),
+      () => PalettedContainer.fromNbt(single, count, 4),
+      () => PalettedContainer.fromNbt(empty, count, 4),
+    );
+  }
+
+  // 失敗した呼び出しが分かるように番号を付ける
+  for (const [index, action] of actions.entries()) {
+    assert.equal(codeOf(action), ErrorCode.InvalidArgument, `${index}`);
+  }
+
+  // 範囲の中なら、記憶域を持たないコンテナは大きさを問わず作れる
+  assert.equal(PalettedContainer.filled(air, INT_MAX, 4).entryCount, INT_MAX);
+  assert.equal(PalettedContainer.fromNbt(single, 0, 4).entryCount, 0);
+});
+
+test("記憶域のメモリを確保できなければINVALID_ARGUMENT", () => {
+  const original = globalThis.BigInt64Array;
+  const single = PalettedContainer.filled(new NbtString("minecraft:air"), 16, 4);
+  const nbt = new NbtCompound();
+  nbt.set("palette", stringList("minecraft:air", "minecraft:stone"));
+  nbt.setLongArray("data", new BigInt64Array(1));
+  const storage = BitStorage.fromLongs(new BigInt64Array(1), 4, 16);
+
+  // 確保に失敗する環境を作り、大きなメモリは実際には確保しない
+  globalThis.BigInt64Array = class extends original {
+    constructor(length: number) {
+      super(0);
+      throw new RangeError(`Array buffer allocation failed: ${length}`);
+    }
+  } as unknown as BigInt64ArrayConstructor;
+  // sliceは親の型から受け継いでいるので、この型にだけ上書きして、あとで消す
+  Object.defineProperty(original.prototype, "slice", {
+    configurable: true,
+    value: () => {
+      throw new RangeError("Array buffer allocation failed");
+    },
+  });
+
+  try {
+    const actions: (() => unknown)[] = [
+      () => BitStorage.create(4, 16),
+      () => storage.resize(5),
+      () => single.set(0, new NbtString("minecraft:stone")),
+      () => PalettedContainer.fromNbt(nbt, 16, 4),
+    ];
+
+    // 失敗した呼び出しが分かるように番号を付ける
+    for (const [index, action] of actions.entries()) {
+      assert.equal(codeOf(action), ErrorCode.InvalidArgument, `${index}`);
+    }
+  } finally {
+    globalThis.BigInt64Array = original;
+    delete (original.prototype as { slice?: unknown }).slice;
+  }
 });
 
 test("整数でない添字と値、確保できない要素数はINVALID_ARGUMENT", () => {
@@ -1730,8 +2014,6 @@ test("整数でない添字と値、確保できない要素数はINVALID_ARGUME
     () => single.get(Number.NaN),
     () => mixed.get(Number.NaN),
     () => mixed.set(0.5, new NbtString("minecraft:stone")),
-    () => BitStorage.create(4, 2 ** 50),
-    () => BitStorage.create(31, Number.MAX_SAFE_INTEGER),
     () => mutf8.decode(Uint8Array.of(65), 5, 1),
     () => mutf8.decode(Uint8Array.of(65), -1, 1),
     () => mutf8.decode(Uint8Array.of(65), 0.5, 1),
@@ -1740,6 +2022,7 @@ test("整数でない添字と値、確保できない要素数はINVALID_ARGUME
     () => mutf8.decode(Uint8Array.of(65), 2),
   ];
 
+  // 失敗した呼び出しが分かるように番号を付ける
   for (const [index, action] of actions.entries()) {
     assert.equal(codeOf(action), ErrorCode.InvalidArgument, `${index}`);
   }
@@ -1839,6 +2122,78 @@ test("寛容モードで幅によって中身が変わればMALFORMED_DATA", () 
   // 長さに合う幅が無い場合も読めない
   assert.equal(codeOf(() => BitStorage.fromLongs(new BigInt64Array(3), 2, 64, true)),
     ErrorCode.MalformedData);
+});
+
+/** パレットの要素に使う、idだけを持つCompoundを作る */
+function idEntry(id: string): NbtCompound {
+  const entry = new NbtCompound();
+  entry.setString("id", id);
+  return entry;
+}
+
+test("filled、set、fillに渡したタグをあとで書き換えても、コンテナは変わらない", () => {
+  const first = idEntry("minecraft:stone");
+  const container = PalettedContainer.filled(first, 16, 4);
+  first.setString("id", "minecraft:a");
+  assert.equal((container.get(0) as NbtCompound).getString("id"), "minecraft:stone");
+
+  const second = idEntry("minecraft:dirt");
+  container.set(1, second);
+  second.setString("id", "minecraft:b");
+  assert.equal((container.get(1) as NbtCompound).getString("id"), "minecraft:dirt");
+
+  const third = idEntry("minecraft:sand");
+  container.fill(third);
+  third.setString("id", "minecraft:c");
+  assert.equal((container.get(0) as NbtCompound).getString("id"), "minecraft:sand");
+  assert.equal(container.palette.length, 1);
+});
+
+test("パレットにある値のsetとfillは、持っている要素をそのまま使う", () => {
+  const container = PalettedContainer.filled(idEntry("minecraft:stone"), 16, 4);
+  container.set(1, idEntry("minecraft:dirt"));
+  const [stone, dirt] = container.palette;
+
+  // getとpaletteが返すのは、コンテナが持つタグそのもの
+  assert.equal(container.get(0), stone);
+  assert.equal(container.get(1), dirt);
+
+  container.set(2, idEntry("minecraft:dirt"));
+  assert.equal(container.get(2), dirt);
+  assert.equal(container.palette.length, 2);
+
+  container.fill(idEntry("minecraft:dirt"));
+  assert.equal(container.palette[0], dirt);
+  assert.equal(container.palette.length, 1);
+});
+
+test("set_blockとset_biomeは、作ったタグを複製しないで持つ", () => {
+  const chunk = Chunk.fromNbt(chunkNbt(0, 0), { onVersionMismatch: VersionMismatchAction.Ignore });
+  const copies: string[] = [];
+  const stringCopy = NbtString.prototype.copy;
+  const compoundCopy = NbtCompound.prototype.copy;
+  NbtString.prototype.copy = function (this: NbtString) {
+    copies.push(this.value);
+    return stringCopy.call(this);
+  };
+  NbtCompound.prototype.copy = function (this: NbtCompound) {
+    copies.push("compound");
+    return compoundCopy.call(this);
+  };
+
+  try {
+    chunk.setBlock(0, 0, 0, "minecraft:dirt");
+    chunk.setBlock(1, 0, 0, "minecraft:oak_stairs[facing=north]");
+    chunk.setBlock(2, 0, 0, "minecraft:dirt");
+    chunk.setBiome(0, 0, 0, "minecraft:desert");
+  } finally {
+    NbtString.prototype.copy = stringCopy;
+    NbtCompound.prototype.copy = compoundCopy;
+  }
+
+  assert.deepEqual(copies, []);
+  assert.equal(chunk.getBlock(1, 0, 0)!.toString(), "minecraft:oak_stairs[facing=north]");
+  assert.equal(chunk.getBiome(0, 0, 0), "minecraft:desert");
 });
 
 test("パレットの要素はタグの等値で比べる", () => {

@@ -36,7 +36,23 @@ public sealed class BlockPos : IEquatable<BlockPos>
     public int LocalZ => Z & 15;
 
     /// <summary>各軸へずらした座標を返す</summary>
-    public BlockPos Offset(int dx, int dy, int dz) => new BlockPos(X + dx, Y + dy, Z + dz);
+    /// <exception cref="SpringNbtException">
+    /// ずらした座標がintに収まらない場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// </exception>
+    public BlockPos Offset(int dx, int dy, int dz)
+    {
+        try
+        {
+            return new BlockPos(checked(X + dx), checked(Y + dy), checked(Z + dz));
+        }
+        catch (OverflowException error)
+        {
+            throw new SpringNbtException(
+                ErrorCode.InvalidArgument,
+                string.Create(CultureInfo.InvariantCulture, $"座標が32bit整数に収まらない: {this} + ({dx}, {dy}, {dz})"),
+                error);
+        }
+    }
 
     /// <inheritdoc/>
     public bool Equals(BlockPos? other)

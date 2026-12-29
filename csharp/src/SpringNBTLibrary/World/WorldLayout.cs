@@ -161,7 +161,14 @@ internal sealed class WorldLayout
         }
 
         int colon = dimensionId.IndexOf(':', StringComparison.Ordinal);
+        string namespaceName = dimensionId.Substring(0, colon);
         string[] parts = dimensionId.Substring(colon + 1).Split('/');
+
+        // 空の部分、.、..を含むIDは一覧に出ないので、フォルダを調べる前に無いものとする
+        if (namespaceName.Contains('/', StringComparison.Ordinal) || !parts.Prepend(namespaceName).All(IsFolderName))
+        {
+            return false;
+        }
 
         // 次元の中身のフォルダは、次元のパスにならない
         if (parts.Any(part => DimensionContents.Contains(part)))
@@ -169,9 +176,12 @@ internal sealed class WorldLayout
             return false;
         }
 
-        string? directory = WalkDimension(worldDirectory, parts.Prepend(dimensionId.Substring(0, colon)));
+        string? directory = WalkDimension(worldDirectory, parts.Prepend(namespaceName));
         return directory is not null && HoldsDimension(directory);
     }
+
+    /// <summary>次元IDの部分が、フォルダの名前になりうるか</summary>
+    private static bool IsFolderName(string part) => part.Length > 0 && part != "." && part != "..";
 
     /// <summary>
     /// <c>dimensions/</c>の下を<paramref name="names"/>の順にたどり、着いたフォルダのパスを返す
@@ -195,7 +205,7 @@ internal sealed class WorldLayout
         foreach (string name in names)
         {
             // 大文字小文字を区別しないファイルシステムでも、一覧にある書き方だけを認める
-            // 一覧には空の名前や.や..、区切り文字を含む名前は無い
+            // 一覧には区切り文字を含む名前は無い
             if (!EntryNames(current).Contains(name, StringComparer.Ordinal))
             {
                 return null;
@@ -248,6 +258,8 @@ internal sealed class WorldLayout
             // 親を調べる権限が無いと、属性の取得で例外になる
             // 無いファイルや、途中がファイルの場合は例外にならない
             _ = info.Attributes;
+            // 下の.NETの解決はリンク先の".."を文字列の上で縮めるので、先にOSにたどらせて権限を確かめる
+            _ = RealPaths.TryResolve(path);
             FileSystemInfo? target = info.ResolveLinkTarget(true);
 
             // リンクは、たどった先を調べられるかも確かめる
@@ -349,11 +361,13 @@ internal sealed class WorldLayout
     }
 
     /// <summary>直下のフォルダのパスを返す</summary>
+    /// <exception cref="SpringNbtException">権限が無くて調べられないものがある場合（<see cref="ErrorCode.Io"/>）</exception>
     private static string[] ChildDirectories(string directory)
     {
         try
         {
-            return Directory.GetDirectories(directory);
+            // Directory.GetDirectoriesは調べられないリンク先をフォルダに数えないので、すべての項目を調べる
+            return Directory.GetFileSystemEntries(directory).Where(IsDirectory).ToArray();
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
@@ -362,46 +376,68 @@ internal sealed class WorldLayout
     }
 
     /// <summary>フォルダの実体のパス
-    /// <paramref name="parent"/>は親フォルダの実体のパス</summary>
+    /// <paramref name="parent"/>は親フォルダの実体のパス
+    /// <paramref name="name"/>は一覧にある書き方の名前</summary>
     private static string RealPath(string parent, string name)
     {
         string path = Path.Combine(parent, name);
-        FileSystemInfo? target;
 
         try
         {
-            target = new DirectoryInfo(path).ResolveLinkTarget(true);
+            // リンクでなければ、親の実体の下がそのまま実体
+            if (new DirectoryInfo(path).LinkTarget is null)
+            {
+                return path;
+            }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             throw new SpringNbtException(ErrorCode.Io, $"dimensionsを走査できない: {path}", error);
         }
 
-        // リンクでなければ、親の実体の下がそのまま実体
-        if (target is null)
-        {
-            return path;
-        }
-
-        // リンク先の途中にもリンクがありうるので、先頭からたどり直す
-        return RealPath(target.FullName);
+        return RealPath(path);
     }
 
     /// <summary>途中のリンクもすべてたどった、フォルダの実体のパス</summary>
+    /// <remarks>大文字小文字を区別しないファイルシステムでは実際の綴りに直すので、実体どうしは文字列で比べられる</remarks>
     private static string RealPath(string directory)
     {
         string full = Path.GetFullPath(directory);
-        string real = Path.GetPathRoot(full)!;
-        string[] parts = full.Substring(real.Length)
-            .Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
 
-        // 先頭から1段ずつ、リンクを解きながら組み立てる
-        foreach (string part in parts)
+        try
         {
-            real = RealPath(real, part);
-        }
+            string? resolved = RealPaths.TryResolve(full);
 
-        return real;
+            // OSが答えられれば、その場所を使う
+            if (resolved is not null)
+            {
+                return resolved;
+            }
+
+            // OSに問い合わせられない場合は、先頭から1段ずつリンクを解きながら組み立てる
+            string real = Path.GetPathRoot(full)!;
+            string[] parts = full.Substring(real.Length)
+                .Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
+
+            // 要素を1つずつ足し、リンクならリンク先をたどり直す
+            foreach (string part in parts)
+            {
+                real = Path.Combine(real, part);
+                FileSystemInfo? target = new DirectoryInfo(real).ResolveLinkTarget(true);
+
+                // リンク先の途中にもリンクがありうるので、先頭からたどり直す
+                if (target is not null)
+                {
+                    real = RealPath(target.FullName);
+                }
+            }
+
+            return real;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            throw new SpringNbtException(ErrorCode.Io, $"dimensionsを走査できない: {directory}", error);
+        }
     }
 
     /// <summary>

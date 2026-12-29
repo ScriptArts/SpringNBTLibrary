@@ -32,6 +32,28 @@ import { ErrorCode, SpringNbtError } from "../errors.js";
 const MAX_LINKS = 40;
 
 /**
+ * 名前の変更をやり直すときの決まり
+ * テストでOSの判定と待ち方を差し替えられるように、1つにまとめる
+ *
+ * @internal
+ */
+export const renameRetry = {
+  /** やり直す環境か */
+  isWindows(): boolean {
+    return process.platform === "win32";
+  },
+
+  /** やり直す前に待つ時間（ミリ秒）で、失敗するたびに順に使う */
+  delays: [10, 20, 40, 80, 160, 320] as readonly number[],
+
+  /** 指定の時間だけ処理を止めて待つ */
+  wait(milliseconds: number): void {
+    // 同期の処理なので、通知の来ない配列を時間切れまで待つ
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+  },
+};
+
+/**
  * 置き換え先のパスと、書き込む内容
  *
  * @internal
@@ -108,6 +130,25 @@ export function statIfExists(path: string): Stats | undefined {
 }
 
 /**
+ * リンクをたどった先が通常のファイルならその情報を返し、何も無ければundefinedを返す
+ *
+ * FIFOは開くと相手を待って止まり、デバイスは読み書きしても内容が残らないので、開く前に弾く
+ *
+ * @internal
+ * @throws {SpringNbtError} フォルダなど通常のファイルでないものがある場合と、調べられない場合（IO）
+ */
+export function statRegularFile(path: string): Stats | undefined {
+  const info = statIfExists(path);
+
+  // 何かがあるのに通常のファイルでなければ、読み書きの対象にしない
+  if (info !== undefined && !info.isFile()) {
+    throw new SpringNbtError(ErrorCode.Io, `通常のファイルでない: ${path}`);
+  }
+
+  return info;
+}
+
+/**
  * 情報を読む
  * 「無い」という例外は作るのに時間がかかるので、無ければundefinedを受け取る
  */
@@ -168,14 +209,9 @@ export function resolveLink(path: string): string {
  * @internal
  */
 export function ensureReplaceable(path: string): void {
-  const info = statIfExists(path);
-
-  if (info === undefined) {
+  // まだ無いファイルは新しく作るので、確かめることが無い
+  if (statRegularFile(path) === undefined) {
     return;
-  }
-
-  if (info.isDirectory()) {
-    throw new SpringNbtError(ErrorCode.Io, `ディレクトリは置き換えられない: ${path}`);
   }
 
   // 書き込み禁止のファイルは置き換えないので、書き込み用に開けることを確かめる
@@ -183,26 +219,31 @@ export function ensureReplaceable(path: string): void {
 }
 
 /**
- * 消すファイルの場所にディレクトリが無いことを確かめる
+ * 置き換え先のフォルダに一時ファイルを作れることを、空のファイルを作ってすぐに消して確かめる
+ * フォルダがまだ無ければ確かめない
+ *
+ * @internal
+ */
+export function ensureTemporaryCreatable(path: string): void {
+  // 無いフォルダは書き出すときに作るので、確かめない
+  if (statIfExists(dirname(path)) === undefined) {
+    return;
+  }
+
+  const temporary = temporaryPath(path);
+  closeSync(openSync(temporary, "wx", 0o666));
+  // 作れることは確かめたので、消せなくても失敗にしない
+  discard(temporary);
+}
+
+/**
+ * 消すファイルの場所に、通常のファイルでないものが無いことを確かめる
+ * リンクはたどった先で判断し、リンク先が無ければ消せる
  *
  * @internal
  */
 export function ensureRemovable(path: string): void {
-  let info: Stats;
-
-  try {
-    info = lstatSync(path);
-  } catch (error) {
-    if (isNotFound(error)) {
-      return;
-    }
-
-    throw error;
-  }
-
-  if (info.isDirectory()) {
-    throw new SpringNbtError(ErrorCode.Io, `ディレクトリは削除できない: ${path}`);
-  }
+  statRegularFile(path);
 }
 
 /**
@@ -264,6 +305,7 @@ export function makeDirectories(directory: string): void {
   while (dirname(current) !== current) {
     syncDirectory(dirname(current));
 
+    // 作った中でいちばん上のディレクトリの親まで同期したら終わる
     if (toNamespacedPath(current) === top) {
       return;
     }
@@ -289,7 +331,7 @@ export function replaceFiles(writes: FileWrite[]): void {
 
     // 書き終えた順に名前を本来の名前に変えて置き換える
     while (temporaries.length > 0) {
-      renameSync(temporaries[0].temporary, temporaries[0].path);
+      renameWithRetry(temporaries[0].temporary, temporaries[0].path);
       temporaries.shift();
     }
 
@@ -305,6 +347,43 @@ export function replaceFiles(writes: FileWrite[]): void {
   }
 }
 
+/**
+ * 名前を変えて置き換える
+ * Windowsでは、ウイルス対策ソフトなどがファイルを一瞬開いているだけで失敗するので、時間をおいてやり直す
+ *
+ * やり直しても失敗すれば、最後の例外を投げる
+ */
+function renameWithRetry(from: string, to: string): void {
+  // 失敗するたびに待ち時間を延ばし、使い切ったら次の1回を最後にする
+  for (const delay of renameRetry.delays) {
+    try {
+      renameSync(from, to);
+      return;
+    } catch (error) {
+      // Windows以外での失敗と、時間をおいても直らない種類の失敗はやり直さない
+      if (!renameRetry.isWindows() || !isTemporaryFailure(error)) {
+        throw error;
+      }
+    }
+
+    renameRetry.wait(delay);
+  }
+
+  renameSync(from, to);
+}
+
+/** ほかのプロセスがファイルを開いているときに起こりうる種類の失敗か */
+function isTemporaryFailure(error: unknown): boolean {
+  // Nodeは、Windowsのアクセス拒否（5）をEPERMに、共有違反（32）とロック違反（33）をEBUSYにする
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === "EPERM" || code === "EBUSY";
+}
+
+/** 置き換え先と同じフォルダにある、ほかと重ならない一時ファイルの名前 */
+function temporaryPath(path: string): string {
+  return `${path}.${randomBytes(4).toString("hex")}.tmp`;
+}
+
 /** 置き換え先と同じフォルダの一時ファイルへ書き、ディスクへ同期する */
 function writeTemporary(write: FileWrite): string {
   let source = write.path;
@@ -314,7 +393,7 @@ function writeTemporary(write: FileWrite): string {
   }
 
   const original = statIfExists(source);
-  const temporary = `${write.path}.${randomBytes(4).toString("hex")}.tmp`;
+  const temporary = temporaryPath(write.path);
   const descriptor = openSync(temporary, "wx", 0o666);
   let completed = false;
 
@@ -361,12 +440,8 @@ function inheritOwner(descriptor: number, original: Stats): void {
   }
 }
 
-/**
- * 失敗の後始末として一時ファイルを消す
- *
- * @internal
- */
-export function discard(path: string): void {
+/** 失敗の後始末として一時ファイルを消す */
+function discard(path: string): void {
   try {
     unlinkSync(path);
   } catch {

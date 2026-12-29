@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 import os
-from typing import List, Optional, Sequence
+from typing import FrozenSet, Hashable, List, Optional, Sequence
 
 from .._integers import describe
 from ..anvil._files import is_directory
@@ -46,17 +46,42 @@ def _is_l1_standard(dimension_id: str) -> bool:
     return False
 
 
-def _leads_up(target: str, chain: Sequence[str]) -> bool:
-    """targetがchainのどれかと同じか、その上の階層か"""
-    # 区切りで終わらせて、名前の前半が同じだけのフォルダと区別する
-    prefix = os.path.join(target, "")
+def _identity(path: str) -> Hashable:
+    """フォルダを綴りによらず見分けるための値
 
-    for passed in chain:
-        # 通ってきたフォルダか、その上の階層なら真
-        if passed == target or passed.startswith(prefix):
-            return True
+    大文字と小文字を区別しないファイルシステムでは同じフォルダを違う綴りで指せるので、
+    パスの文字列ではなく、デバイスとinodeで見分ける
+    """
+    try:
+        info = os.stat(path)
+    except OSError:
+        return os.path.normcase(path)
 
-    return False
+    # inodeを返さないファイルシステムでは、パスで見分ける
+    if info.st_ino == 0:
+        return os.path.normcase(path)
+
+    return (info.st_dev, info.st_ino)
+
+
+def _lineage(path: str) -> FrozenSet[Hashable]:
+    """実体のパスpathのフォルダと、その上の階層すべてを見分ける値
+
+    リンクの先がこの中にあれば、そのリンクは上の階層を指している
+    """
+    found = []
+    current = path
+
+    # ルートまで、親を順にたどる
+    while True:
+        found.append(_identity(current))
+        parent = os.path.dirname(current)
+
+        # ルートの親はルート自身
+        if parent == current:
+            return frozenset(found)
+
+        current = parent
 
 
 def _holds_dimension(directory: str) -> bool:
@@ -89,10 +114,11 @@ def _walk_dimension(world_directory: str, names: Sequence[str]) -> Optional[str]
     """
     current = os.path.join(world_directory, "dimensions")
 
+    # dimensionsが無ければ、たどる次元も無い
     if not is_directory(current):
         return None
 
-    chain = [os.path.realpath(world_directory), os.path.realpath(current)]
+    passed = _lineage(os.path.realpath(world_directory)) | _lineage(os.path.realpath(current))
 
     # 名前を1つずつ下る
     for name in names:
@@ -102,25 +128,26 @@ def _walk_dimension(world_directory: str, names: Sequence[str]) -> Optional[str]
 
         current = os.path.join(current, name)
 
+        # ファイルは次元の途中にならない
         if not is_directory(current):
             return None
 
         real = os.path.realpath(current)
 
         # 列挙と同じく、上の階層を指すリンクは通らない
-        if _leads_up(real, chain):
+        if _identity(real) in passed:
             return None
 
-        chain.append(real)
+        passed |= _lineage(real)
 
     return current
 
 
-def _collect_dimensions(directory: str, prefix: str, chain: Sequence[str],
+def _collect_dimensions(directory: str, prefix: str, passed: FrozenSet[Hashable],
                         found: List[str]) -> None:
     """directoryの下をたどり、次元のパスをfoundへ足す
 
-    ``chain``は、ワールドのフォルダと、ここまでに通ってきたフォルダの実体のパス
+    ``passed``は、ワールドのフォルダと、ここまでに通ってきたフォルダと、それらの上の階層を見分ける値
     """
     for name in _child_directories(directory):
         # 次元の中身のフォルダへは降りない
@@ -131,7 +158,7 @@ def _collect_dimensions(directory: str, prefix: str, chain: Sequence[str],
         real = os.path.realpath(child)
 
         # 上の階層を指すリンクをたどると、終わらなくなるか、ワールドの外まで調べることになる
-        if _leads_up(real, chain):
+        if _identity(real) in passed:
             continue
 
         relative = prefix + name
@@ -140,7 +167,7 @@ def _collect_dimensions(directory: str, prefix: str, chain: Sequence[str],
         if _holds_dimension(child):
             found.append(relative)
 
-        _collect_dimensions(child, relative + "/", [*chain, real], found)
+        _collect_dimensions(child, relative + "/", passed | _lineage(real), found)
 
 
 class WorldLayout:
@@ -231,13 +258,18 @@ class WorldLayout:
             return is_directory(directory)
 
         colon = dimension_id.index(":")
+        namespace = dimension_id[:colon]
         parts = dimension_id[colon + 1:].split("/")
+
+        # 名前空間に区切りがあるIDと、空の部分や"." ".."を含むIDは列挙で返らないので、フォルダを調べない
+        if "/" in namespace or any(part in ("", ".", "..") for part in [namespace, *parts]):
+            return False
 
         # 次元の中身のフォルダは、次元のパスにならない
         if any(part in _DIMENSION_CONTENTS for part in parts):
             return False
 
-        directory = _walk_dimension(world_directory, [dimension_id[:colon], *parts])
+        directory = _walk_dimension(world_directory, [namespace, *parts])
         return directory is not None and _holds_dimension(directory)
 
     def dimension_ids(self, world_directory: str) -> List[str]:
@@ -256,9 +288,10 @@ class WorldLayout:
         extra = []
         root = os.path.join(world_directory, "dimensions")
 
+        # dimensionsが無いワールドには、追加の次元が無い
         if is_directory(root):
             # ワールドのフォルダやその上を指すリンクもたどらないよう、ワールドの実体から比べる
-            above = [os.path.realpath(world_directory), os.path.realpath(root)]
+            above = _lineage(os.path.realpath(world_directory)) | _lineage(os.path.realpath(root))
 
             # dimensions/<名前空間>/の下を、次元のパスの深さまでたどる
             for namespace_name in _child_directories(root):
@@ -270,11 +303,11 @@ class WorldLayout:
                 real = os.path.realpath(namespace_dir)
 
                 # 名前空間のフォルダが上の階層を指すリンクなら、たどらない
-                if _leads_up(real, above):
+                if _identity(real) in above:
                     continue
 
                 paths: List[str] = []
-                _collect_dimensions(namespace_dir, "", [*above, real], paths)
+                _collect_dimensions(namespace_dir, "", above | _lineage(real), paths)
 
                 # 見つけたパスに名前空間を付ける
                 for path_name in paths:

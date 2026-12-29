@@ -301,7 +301,8 @@ public sealed class BlockState : IEquatable<BlockState>
     /// </remarks>
     /// <param name="dataVersion">書き込み先のチャンクのDataVersion（1519以上）</param>
     /// <exception cref="SpringNbtException">
-    /// <paramref name="dataVersion"/>が1519未満の場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// <paramref name="dataVersion"/>が1519未満の場合と、
+    /// ブロック名かプロパティの名前か値がMUTF-8で65535バイトを超える場合（<see cref="ErrorCode.InvalidArgument"/>）
     /// </exception>
     public NbtTag ToNbtForDataVersion(int dataVersion)
     {
@@ -327,15 +328,7 @@ public sealed class BlockState : IEquatable<BlockState>
 
         NbtCompound result = new NbtCompound();
         result.Set("id", new NbtString(Name));
-        NbtCompound propertiesTag = new NbtCompound();
-
-        // 名前の昇順で並ぶ
-        foreach (KeyValuePair<string, string> entry in properties)
-        {
-            propertiesTag.Set(entry.Key, new NbtString(entry.Value));
-        }
-
-        result.Set("properties", propertiesTag);
+        result.Set("properties", PropertiesTag());
         return result;
     }
 
@@ -351,15 +344,30 @@ public sealed class BlockState : IEquatable<BlockState>
             return result;
         }
 
-        NbtCompound propertiesTag = new NbtCompound();
+        result.Set("Properties", PropertiesTag());
+        return result;
+    }
+
+    /// <summary>プロパティを、名前の昇順で並ぶCompoundにする</summary>
+    /// <exception cref="SpringNbtException">
+    /// 名前か値がMUTF-8で65535バイトを超える場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// </exception>
+    private NbtCompound PropertiesTag()
+    {
+        NbtCompound result = new NbtCompound();
 
         // 名前の昇順で並ぶ
         foreach (KeyValuePair<string, string> entry in properties)
         {
-            propertiesTag.Set(entry.Key, new NbtString(entry.Value));
+            // Compoundはキーの長さを調べないので、書き出すときに失敗しないようここで調べる
+            if (Mutf8.ByteLength(entry.Key) > Mutf8.MaxByteLength)
+            {
+                throw SpringNbtException.InvalidArgument($"プロパティの名前が長すぎる: MUTF-8で{Mutf8.MaxByteLength}バイトを超える");
+            }
+
+            result.Set(entry.Key, new NbtString(entry.Value));
         }
 
-        result.Set("Properties", propertiesTag);
         return result;
     }
 

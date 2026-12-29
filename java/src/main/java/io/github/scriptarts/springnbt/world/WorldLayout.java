@@ -193,6 +193,7 @@ final class WorldLayout {
 
         Path current = worldDirectory.resolve("dimensions");
 
+        // dimensions/が無ければ、追加の次元は無い
         if (!isDirectory(current)) {
             return false;
         }
@@ -203,6 +204,7 @@ final class WorldLayout {
         for (String name : names) {
             current = childDirectory(current, name);
 
+            // 綴りまで一致するフォルダが無ければ、次元は無い
             if (current == null) {
                 return false;
             }
@@ -383,6 +385,7 @@ final class WorldLayout {
         List<String> extra = new ArrayList<>();
         Path root = worldDirectory.resolve("dimensions");
 
+        // dimensions/が無いワールドには、追加の次元が無い
         if (isDirectory(root)) {
             // ワールドのフォルダやその上を指すリンクもたどらないよう、ワールドの実体から比べる
             List<Path> above = List.of(realPath(worldDirectory), realPath(root));

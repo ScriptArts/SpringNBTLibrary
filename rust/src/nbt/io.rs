@@ -216,6 +216,25 @@ impl<'a> Reader<'a> {
             ));
         }
 
+        // 再帰するのはListとCompoundだけ
+        // debugビルドは関数の中のすべての局所変数の分だけスタックを使うので、型ごとの処理は別の関数に分ける
+        match tag_type {
+            TagType::List => self.read_list_tag(depth),
+            TagType::Compound => self.read_compound_tag(depth),
+            other => self.read_flat_payload(other),
+        }
+    }
+
+    fn read_compound_tag(&mut self, depth: i32) -> Result<NbtTag> {
+        Ok(NbtTag::Compound(self.read_compound_payload(depth)?))
+    }
+
+    fn read_list_tag(&mut self, depth: i32) -> Result<NbtTag> {
+        Ok(NbtTag::List(self.read_list_payload(depth)?))
+    }
+
+    /// 入れ子を持たない型のペイロードを読む
+    fn read_flat_payload(&mut self, tag_type: TagType) -> Result<NbtTag> {
         match tag_type {
             TagType::Byte => Ok(NbtTag::Byte(self.read_byte()? as i8)),
             TagType::Short => Ok(NbtTag::Short(self.read_unsigned(2)? as i16)),
@@ -237,8 +256,6 @@ impl<'a> Reader<'a> {
                 Ok(NbtTag::ByteArray(values))
             }
             TagType::String => Ok(NbtTag::String(self.read_string()?)),
-            TagType::List => Ok(NbtTag::List(self.read_list_payload(depth)?)),
-            TagType::Compound => Ok(NbtTag::Compound(self.read_compound_payload(depth)?)),
             TagType::IntArray => {
                 let count = self.read_length()?;
                 self.ensure_available(count as u64 * 4)?;
@@ -263,7 +280,8 @@ impl<'a> Reader<'a> {
 
                 Ok(NbtTag::LongArray(values))
             }
-            TagType::End => Err(Error::new(
+            // ListとCompoundは呼び出し元で読むので、ここへ来るのはTAG_Endだけ
+            TagType::End | TagType::List | TagType::Compound => Err(Error::new(
                 ErrorCode::MalformedData,
                 "TAG_End のペイロードを読もうとした",
             )),
@@ -274,29 +292,36 @@ impl<'a> Reader<'a> {
         let mut compound = NbtCompound::new();
 
         // TAG_Endが現れるまで名前付きタグを読み続ける
-        loop {
-            let tag_type = TagType::from_id(self.read_byte()?)?;
-
-            if tag_type == TagType::End {
-                return Ok(compound);
-            }
-
-            let name = match self.read_string()?.as_str() {
-                Some(text) => text.to_string(),
-                None => {
-                    return Err(Error::new(
-                        ErrorCode::MalformedData,
-                        "Compound のキーが UTF-8 に写せない（孤立サロゲートを含む）",
-                    ))
-                }
-            };
-
+        while let Some((tag_type, name)) = self.read_entry_header()? {
             let value = self.read_payload(tag_type, depth + 1)?;
             compound.set(name, value);
         }
+
+        Ok(compound)
     }
 
-    fn read_list_payload(&mut self, depth: i32) -> Result<NbtList> {
+    /// Compoundの次の要素の型と名前を読む
+    /// TAG_Endなら`None`
+    fn read_entry_header(&mut self) -> Result<Option<(TagType, String)>> {
+        let tag_type = TagType::from_id(self.read_byte()?)?;
+
+        // TAG_EndはCompoundの終わり
+        if tag_type == TagType::End {
+            return Ok(None);
+        }
+
+        // キーはRustの文字列として持つので、UTF-8に写せない名前は壊れたデータとする
+        match self.read_string()?.as_str() {
+            Some(name) => Ok(Some((tag_type, name.to_string()))),
+            None => Err(Error::new(
+                ErrorCode::MalformedData,
+                "Compound のキーが UTF-8 に写せない（孤立サロゲートを含む）",
+            )),
+        }
+    }
+
+    /// Listの要素型と個数を読み、個数が入力に収まるかを確かめる
+    fn read_list_header(&mut self) -> Result<(TagType, usize)> {
         let element_type = TagType::from_id(self.read_byte()?)?;
         let count = self.read_length()?;
 
@@ -309,12 +334,16 @@ impl<'a> Reader<'a> {
                 ));
             }
 
-            return Ok(NbtList::with_element_type(TagType::End));
+            return Ok((element_type, 0));
         }
 
         // 1要素の最小バイト数から、宣言された個数が入力に収まるかを先に検査する
         self.ensure_available(count as u64 * minimum_payload_size(element_type))?;
+        Ok((element_type, count))
+    }
 
+    fn read_list_payload(&mut self, depth: i32) -> Result<NbtList> {
+        let (element_type, count) = self.read_list_header()?;
         let mut list = NbtList::with_element_type(element_type);
 
         // 宣言された個数だけペイロードを読む

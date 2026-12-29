@@ -32,6 +32,7 @@ public sealed class PalettedContainer
     private PalettedContainer(int entryCount, int minBits, bool spanning, bool alwaysHasData)
     {
         BitStorage.CheckBits(minBits);
+        BitStorage.CheckEntryCount(entryCount);
         EntryCount = entryCount;
         MinBits = minBits;
         this.spanning = spanning;
@@ -53,7 +54,8 @@ public sealed class PalettedContainer
     internal void ClearModified() => IsModified = false;
 
     /// <summary>パレット
-    /// 読み取り専用</summary>
+    /// 読み取り専用
+    /// 要素はコンテナが持つタグそのものなので、書き換えないこと</summary>
     public IReadOnlyList<NbtTag> Palette => palette;
 
     /// <summary>現在のビット幅
@@ -73,12 +75,16 @@ public sealed class PalettedContainer
 
     /// <summary>
     /// 単一の値で埋めたコンテナを作る
+    /// 値は複製して持つ
     /// </summary>
+    /// <exception cref="SpringNbtException">
+    /// <paramref name="minBits"/>が1〜31の外の場合と、<paramref name="entryCount"/>が負の場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// </exception>
     public static PalettedContainer Filled(NbtTag value, int entryCount, int minBits)
     {
         ArgumentNullException.ThrowIfNull(value);
         PalettedContainer result = new PalettedContainer(entryCount, minBits, false, false);
-        result.palette.Add(value);
+        result.palette.Add(value.Copy());
         return result;
     }
 
@@ -87,7 +93,8 @@ public sealed class PalettedContainer
     /// パレットの要素とdataの配列は複製して持つので、渡したNBTとは何も共有しない
     /// </summary>
     /// <exception cref="SpringNbtException">
-    /// <paramref name="minBits"/>が1〜31の外の場合（<see cref="ErrorCode.InvalidArgument"/>）、
+    /// <paramref name="minBits"/>が1〜31の外の場合、<paramref name="entryCount"/>が負の場合、
+    /// メモリを確保できない場合（<see cref="ErrorCode.InvalidArgument"/>）、
     /// パレットが空、dataの長さが合わない、添字がパレット範囲外のいずれか（<see cref="ErrorCode.MalformedData"/>）
     /// </exception>
     public static PalettedContainer FromNbt(
@@ -115,7 +122,9 @@ public sealed class PalettedContainer
         NbtCompound nbt, int entryCount, int minBits, bool lenientBitStorage)
     {
         ArgumentNullException.ThrowIfNull(nbt);
+        // 引数の誤りは、NBTの中身より先に知らせる
         BitStorage.CheckBits(minBits);
+        BitStorage.CheckEntryCount(entryCount);
         NbtList? paletteTag = nbt.OptList("palette");
 
         if (paletteTag is null || paletteTag.Count == 0)
@@ -392,6 +401,7 @@ public sealed class PalettedContainer
     }
 
     /// <summary>添字の値を取り出す</summary>
+    /// <remarks>返すタグはコンテナが持つものそのものなので、書き換えないこと</remarks>
     public NbtTag Get(int index)
     {
         if (index < 0 || index >= EntryCount)
@@ -409,17 +419,44 @@ public sealed class PalettedContainer
     }
 
     /// <summary>添字の値を書き換える
-    /// パレットに無ければ追加する</summary>
+    /// パレットに無ければ、複製して追加する</summary>
+    /// <exception cref="SpringNbtException">
+    /// 添字が範囲外の場合と、記憶域のメモリを確保できない場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// </exception>
     public void Set(int index, NbtTag value)
     {
         ArgumentNullException.ThrowIfNull(value);
+        Put(index, value, copy: true);
+    }
 
+    /// <summary>ほかで使わないタグか、パレットの要素を渡す<see cref="Set"/>
+    /// 追加するときも複製しない</summary>
+    internal void SetOwned(int index, NbtTag value) => Put(index, value, copy: false);
+
+    private void Put(int index, NbtTag value, bool copy)
+    {
         if (index < 0 || index >= EntryCount)
         {
             throw SpringNbtException.InvalidArgument($"添字が範囲外: {index} (0..{EntryCount - 1})");
         }
 
-        int paletteIndex = IndexOfOrAdd(value);
+        int paletteLength = palette.Count;
+        int paletteIndex = IndexOf(value);
+
+        // パレットに無い値は末尾へ追加する
+        if (paletteIndex < 0)
+        {
+            NbtTag added = value;
+
+            // 呼び出し側が持つタグは、あとで書き換えられても変わらないよう複製する
+            if (copy)
+            {
+                added = value.Copy();
+            }
+
+            palette.Add(added);
+            paletteIndex = paletteLength;
+        }
 
         // 記憶域が無く、書き込む値も0番目なら何もしなくてよい
         if (storage is null && paletteIndex == 0)
@@ -427,21 +464,32 @@ public sealed class PalettedContainer
             return;
         }
 
-        EnsureStorage();
-
-        // 指す添字が変わらなければ、中身は変わらない
-        if (storage!.Get(index) == paletteIndex)
+        try
         {
-            return;
+            EnsureStorage();
+
+            // 指す添字が変わらなければ、中身は変わらない
+            if (storage!.Get(index) == paletteIndex)
+            {
+                return;
+            }
+
+            OwnData();
+        }
+        catch (SpringNbtException)
+        {
+            // 記憶域を用意できなければ、足した要素を取り除いて元のまま残す
+            palette.RemoveRange(paletteLength, palette.Count - paletteLength);
+            throw;
         }
 
-        OwnData();
         storage!.Set(index, paletteIndex);
         IsModified = true;
     }
 
     /// <summary>全エントリを1つの値で埋める
-    /// パレットもその1要素だけにする</summary>
+    /// パレットもその1要素だけにする
+    /// パレットに無い値は複製して持つ</summary>
     public void Fill(NbtTag value)
     {
         ArgumentNullException.ThrowIfNull(value);
@@ -452,8 +500,21 @@ public sealed class PalettedContainer
             IsModified = true;
         }
 
+        int found = IndexOf(value);
+        NbtTag kept;
+
+        // パレットにある値はその要素を使い、無ければ複製する
+        if (found >= 0)
+        {
+            kept = palette[found];
+        }
+        else
+        {
+            kept = value.Copy();
+        }
+
         palette.Clear();
-        palette.Add(value);
+        palette.Add(kept);
         storage = null;
     }
 
@@ -526,8 +587,8 @@ public sealed class PalettedContainer
     }
 
     /// <summary>パレット内の位置を返す
-    /// 無ければ末尾へ追加する</summary>
-    private int IndexOfOrAdd(NbtTag value)
+    /// 無ければ-1</summary>
+    private int IndexOf(NbtTag value)
     {
         // パレットは高々4096要素なので線形探索で足りる
         for (int index = 0; index < palette.Count; index++)
@@ -538,8 +599,7 @@ public sealed class PalettedContainer
             }
         }
 
-        palette.Add(value);
-        return palette.Count - 1;
+        return -1;
     }
 
     /// <summary>記憶域の配列をほかと共有していれば複製する</summary>

@@ -1,5 +1,7 @@
 package io.github.scriptarts.springnbt.world;
 
+import io.github.scriptarts.springnbt.ErrorCode;
+import io.github.scriptarts.springnbt.SpringNbtException;
 import io.github.scriptarts.springnbt.anvil.ChunkPos;
 
 /**
@@ -47,9 +49,16 @@ public record BlockPos(int x, int y, int z) {
      * @param dy Y方向のずれ
      * @param dz Z方向のずれ
      * @return ずらした座標
+     * @throws SpringNbtException ずらした座標がintに収まらない場合（INVALID_ARGUMENT）
      */
     public BlockPos offset(int dx, int dy, int dz) {
-        return new BlockPos(x + dx, y + dy, z + dz);
+        try {
+            return new BlockPos(Math.addExact(x, dx), Math.addExact(y, dy), Math.addExact(z, dz));
+        } catch (ArithmeticException error) {
+            // 桁あふれした座標は、離れた別のブロックを指す
+            throw new SpringNbtException(ErrorCode.INVALID_ARGUMENT,
+                    "ずらした座標がintに収まらない: " + this + "を(" + dx + ", " + dy + ", " + dz + ")ずらす", error);
+        }
     }
 
     @Override

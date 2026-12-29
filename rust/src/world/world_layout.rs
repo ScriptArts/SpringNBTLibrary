@@ -36,6 +36,12 @@ fn is_l1_standard(dimension_id: &str) -> bool {
     L1_STANDARD_DIMENSIONS.iter().any(|(standard_id, _)| *standard_id == dimension_id)
 }
 
+/// 1つのフォルダの名前になる文字列か
+/// 空は名前にならず、`.`と`..`は今のフォルダと上の階層を指す
+fn is_folder_name(part: &str) -> bool {
+    !matches!(part, "" | "." | "..")
+}
+
 /// `target`が`chain`のどれかと同じか、その上の階層か
 fn leads_up(target: &Path, chain: &[PathBuf]) -> bool {
     chain.iter().any(|passed| passed.starts_with(target))
@@ -269,6 +275,15 @@ impl WorldLayout {
 
         let (namespace, path) = dimension_id.split_once(':').unwrap_or(("", dimension_id));
         let parts: Vec<&str> = path.split('/').collect();
+
+        // フォルダの名前にならない部分があれば、フォルダを調べずに無いものとする
+        // 名前空間はフォルダ1つ分なので、/を含むものも同じ
+        if namespace.contains('/')
+            || !is_folder_name(namespace)
+            || !parts.iter().all(|part| is_folder_name(part))
+        {
+            return Ok(false);
+        }
 
         // 次元の中身のフォルダは次元のパスにならない
         if parts.iter().any(|part| DIMENSION_CONTENTS.contains(part)) {

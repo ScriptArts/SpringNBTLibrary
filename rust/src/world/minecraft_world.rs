@@ -679,10 +679,11 @@ impl MinecraftWorld {
 
         let level_path = directory.join("level.dat");
 
-        if !level_path.exists() {
+        // FIFOは開くと止まり、デバイスは空に読めることがあるので、通常のファイルだけを読む
+        if !is_regular_file(&level_path)? {
             return Err(Error::new(
                 ErrorCode::Io,
-                format!("level.dat が無い: {}", level_path.display()),
+                format!("level.dat が無いか、通常のファイルでない: {}", level_path.display()),
             ));
         }
 
@@ -898,7 +899,8 @@ fn replace_level_files(
     let mut previous = None;
 
     // 今のlevel.datがあれば、その内容を読んでおく
-    if files::exists(&target)? {
+    // FIFOを開くと止まるので、通常のファイルだけを読む
+    if is_regular_file(&target)? {
         previous = Some(std::fs::read(&target)?);
     }
 
@@ -1148,6 +1150,37 @@ mod tests {
         assert!(!chunks[1].is_modified());
         let code = first_error.map(|error| error.code());
         assert_eq!(Some(ErrorCode::UnsupportedDataVersion), code);
+    }
+
+    /// Windowsで動いているものとして扱うファイル操作
+    struct AsWindows;
+
+    impl FileOps for AsWindows {
+        fn is_windows(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn windowsでは新しく作るlevel_dat_oldに読み取り専用の属性を付けない() {
+        let work = make_world("read-only-backup");
+        let mut world = open_writable(&work);
+        let level = work.join("level.dat");
+        let writable = std::fs::metadata(&level).unwrap().permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&level, read_only).unwrap();
+
+        world.save_level_with(&AsWindows).unwrap();
+
+        let backup = work.join("level.dat_old");
+        assert!(!std::fs::metadata(&backup).unwrap().permissions().readonly());
+        // level.datの属性はそのまま
+        assert!(std::fs::metadata(&level).unwrap().permissions().readonly());
+
+        // Windowsは読み取り専用のファイルを消せないので、戻してから片付ける
+        std::fs::set_permissions(&level, writable).unwrap();
+        std::fs::remove_dir_all(&work).unwrap();
     }
 
     #[test]

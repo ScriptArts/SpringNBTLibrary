@@ -18,6 +18,12 @@ import { ErrorCode, SpringNbtError } from "../errors.js";
 const MAX_BITS = 31;
 
 /**
+ * 扱える要素数の上限
+ * C#やJavaのintに収まる値にそろえる
+ */
+const MAX_ENTRY_COUNT = 2147483647;
+
+/**
  * 添字を64bit整数の配列へ詰めた表現
  * 公開の入口は1.16以降の**跨ぎなし**パッキング
  *
@@ -66,7 +72,8 @@ export class BitStorage {
   /**
    * すべてゼロで初期化した記憶域を作る
    *
-   * @throws {SpringNbtError} ビット幅が1〜31の外の場合と、要素数が不正か確保できない大きさの場合（INVALID_ARGUMENT）
+   * @throws {SpringNbtError} ビット幅が1〜31の外の場合と、要素数が0〜2147483647の外か確保できない大きさの場合
+   * （INVALID_ARGUMENT）
    */
   static create(bitsPerEntry: number, entryCount: number): BitStorage {
     return BitStorage.createWith(bitsPerEntry, entryCount, false);
@@ -80,15 +87,7 @@ export class BitStorage {
   static createWith(bitsPerEntry: number, entryCount: number, spanning: boolean): BitStorage {
     BitStorage.checkBits(bitsPerEntry);
     const length = BitStorage.longCountWith(bitsPerEntry, entryCount, spanning);
-    let data: BigInt64Array;
-
-    try {
-      data = new BigInt64Array(length);
-    } catch (error) {
-      // 確保できない大きさは引数の誤りにする
-      throw new SpringNbtError(ErrorCode.InvalidArgument, `要素数が大きすぎる: ${entryCount}`, { cause: error });
-    }
-
+    const data = allocate(entryCount, () => new BigInt64Array(length));
     return new BitStorage(data, bitsPerEntry, entryCount, spanning);
   }
 
@@ -98,7 +97,7 @@ export class BitStorage {
    * @param lenient trueなら、配列長が期待値と違う場合に配列長からビット幅を逆算して読む
    * 第三者ツールが書いたデータの救済用
    * 長さに合う幅が2つ以上あっても、どれで読んでも中身が同じなら、小さいほうの幅で読む
-   * @throws SpringNbtError ビット幅が1〜31の外の場合と、要素数が不正な場合（INVALID_ARGUMENT）、
+   * @throws SpringNbtError ビット幅が1〜31の外の場合と、要素数が0〜2147483647の外の場合（INVALID_ARGUMENT）、
    * 配列長が期待値と一致しない場合と、`lenient`でも長さに合う幅が無いか幅によって中身が変わる場合（MALFORMED_DATA）
    */
   static fromLongs(
@@ -184,7 +183,7 @@ export class BitStorage {
   /**
    * 必要な64bit値の個数を求める
    *
-   * @throws {SpringNbtError} ビット幅が1〜31の外の場合と、要素数が0以上の安全な整数でない場合（INVALID_ARGUMENT）
+   * @throws {SpringNbtError} ビット幅が1〜31の外の場合と、要素数が0〜2147483647の整数でない場合（INVALID_ARGUMENT）
    */
   static longCount(bitsPerEntry: number, entryCount: number): number {
     return BitStorage.longCountWith(bitsPerEntry, entryCount, false);
@@ -197,12 +196,7 @@ export class BitStorage {
    */
   static longCountWith(bitsPerEntry: number, entryCount: number, spanning: boolean): number {
     BitStorage.checkBits(bitsPerEntry);
-
-    // 負の数や整数でない数は、要素数にできない
-    // 安全な整数なら、求める個数も安全な整数に収まる
-    if (!Number.isSafeInteger(entryCount) || entryCount < 0) {
-      throw SpringNbtError.invalidArgument(`要素数が不正: ${entryCount}`);
-    }
+    checkEntryCount(entryCount);
 
     // またぐ詰め方なら、全ビットを隙間なく並べた長さになる
     if (spanning) {
@@ -304,7 +298,8 @@ export class BitStorage {
    * @internal
    */
   copy(): BitStorage {
-    return new BitStorage(this.#data.slice(), this.#bitsPerEntry, this.#entryCount, this.#spanning);
+    const data = allocate(this.#entryCount, () => this.#data.slice());
+    return new BitStorage(data, this.#bitsPerEntry, this.#entryCount, this.#spanning);
   }
 
   /** 別のビット幅へ詰め直した新しい記憶域を返す */
@@ -330,6 +325,33 @@ export class BitStorage {
 }
 
 /**
+ * 要素数が0以上2147483647以下の整数であることを確かめる
+ *
+ * @internal
+ * @throws {SpringNbtError} 範囲の外の場合（INVALID_ARGUMENT）
+ */
+export function checkEntryCount(entryCount: number): void {
+  // 負の数、整数でない数、上限を超える数は要素数にできない
+  if (!Number.isInteger(entryCount) || entryCount < 0 || entryCount > MAX_ENTRY_COUNT) {
+    throw SpringNbtError.invalidArgument(`要素数が不正: ${entryCount}`);
+  }
+}
+
+/**
+ * 記憶域の配列を確保する
+ *
+ * @throws {SpringNbtError} 確保できない大きさの場合（INVALID_ARGUMENT）
+ */
+function allocate(entryCount: number, create: () => BigInt64Array): BigInt64Array {
+  try {
+    return create();
+  } catch (error) {
+    // 確保できない大きさは引数の誤りにする
+    throw new SpringNbtError(ErrorCode.InvalidArgument, `要素数が大きすぎる: ${entryCount}`, { cause: error });
+  }
+}
+
+/**
  * どの記憶域を読んでも、すべての添字が同じ値になるか
  * エントリ数は同じであること
  *
@@ -340,6 +362,7 @@ export function hasSameContent(storages: readonly BitStorage[]): boolean {
 
   // 2つ目からを、1つ目と添字ごとに比べる
   for (const other of others) {
+    // すべての添字を比べる
     for (let index = 0; index < first.entryCount; index++) {
       // 違う値が1つでもあれば、中身が違う
       if (other.get(index) !== first.get(index)) {

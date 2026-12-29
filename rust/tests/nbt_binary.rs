@@ -75,7 +75,7 @@ fn name_of(data: &[u8]) -> String {
 }
 
 /// 十分な大きさのスタックを持つスレッドで実行する
-/// debugビルドは再帰のフレームが大きく、テストスレッド既定の2 MiBでは512段に届かない
+/// 既定の上限より深い入れ子も扱うので、テストスレッド既定の大きさに頼らない
 fn with_large_stack(body: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(32 * 1024 * 1024)
@@ -340,6 +340,7 @@ fn missing_end_of_block_code_is_malformed_with_or_without_a_limit() {
 
         // 符号表を読んだ時点で壊れていると分かるので、上限を超える前にMALFORMED_DATAになる
         for data in [zlibbed, gzipped] {
+            // 上限なしと、小さい上限から大きい上限まで
             for size in [-1, 0, 1, 1000, 1 << 20] {
                 assert_code(read_bytes(&data, &limit(size)), ErrorCode::MalformedData);
             }
@@ -354,7 +355,8 @@ fn missing_end_of_block_code_after_other_blocks_is_found() {
     let fixed = hex("789caaa8a800a8b2b2b2b2b2b21250001e88000000000002dbfb4ba5aaaaaaaaaaaaaa0a");
 
     // 壊れたブロックに届く前に上限を超える
-    for size in [0, 2, 3, 5, 8] {
+    // 9は、壊れたブロックの直前までの出力（10文字）を1文字だけ下回る
+    for size in [0, 2, 3, 5, 8, 9] {
         assert_code(read_bytes(&fixed, &limit(size)), ErrorCode::LimitExceeded);
     }
 
@@ -381,11 +383,33 @@ fn missing_end_of_block_code_after_other_blocks_is_found() {
 
     assert_code(read_bytes(&dynamic, &limit(100)), ErrorCode::LimitExceeded);
     assert_code(read_bytes(&dynamic, &limit(3998)), ErrorCode::LimitExceeded);
+    assert_code(read_bytes(&dynamic, &limit(3999)), ErrorCode::LimitExceeded);
 
     // 上限が無い場合と、壊れたブロックまで出力できる上限の場合
     for size in [-1, 4000, 4100] {
         assert_code(read_bytes(&dynamic, &limit(size)), ErrorCode::MalformedData);
     }
+}
+
+#[test]
+fn missing_end_of_block_code_right_after_the_limit_is_limit_exceeded() {
+    // 3バイトの無圧縮ブロックのあとに、終わりの符号が無い動的ブロックが続く
+    let body = hex("000300fcff61626305972b09000014c4dcebf1aa5caa0bf06a3dfe81c6e0cf9f1605");
+    let zlibbed = concat(&[&[0x78, 0x9C], &body]);
+    let gzipped = concat(&[&hex("1f8b08000000000000ff"), &body, &[0; 8]]);
+
+    for data in [zlibbed, gzipped] {
+        // 壊れたブロックの手前の3バイトが上限を超える
+        for size in [0, 1, 2] {
+            assert_code(read_bytes(&data, &limit(size)), ErrorCode::LimitExceeded);
+        }
+
+        assert_code(read_bytes(&data, &limit(3)), ErrorCode::MalformedData);
+    }
+
+    // 壊れた箇所の手前の出力（10バイト）が、上限を1バイトだけ超える
+    let other = hex("789c04e001040000008020000000000000000000000000680000000000000000000000000000000000000030003e");
+    assert_code(read_bytes(&other, &limit(9)), ErrorCode::LimitExceeded);
 }
 
 #[test]
@@ -585,6 +609,54 @@ fn concurrent_deep_reads_succeed() {
             thread.join().unwrap();
         }
     });
+}
+
+/// 値の深さが既定の上限の512ちょうどになるルート
+/// `is_list`が真の段はList、ほかの段はCompoundにする
+fn deepest(is_list: fn(usize) -> bool) -> NbtCompound {
+    let mut value = NbtTag::Int(1);
+
+    // 値が512段目、ルートが1段目なので、内側から順に残りの段を重ねる
+    for depth in (2..512).rev() {
+        // この段をListにするかCompoundにする
+        if is_list(depth) {
+            let mut list = NbtList::new();
+            list.push(value).unwrap();
+            value = NbtTag::List(list);
+        } else {
+            let mut compound = NbtCompound::new();
+            compound.set("a", value);
+            value = NbtTag::Compound(compound);
+        }
+    }
+
+    let mut root = NbtCompound::new();
+    root.set("a", value);
+    root
+}
+
+#[test]
+fn 既定の深さの上限までの入れ子を2mibのスタックで扱える() {
+    // テストのスレッドの大きさは環境変数で変わるので、大きさを指定して確かめる
+    let worker = std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(|| {
+        let shapes: [fn(usize) -> bool; 3] = [|_| false, |_| true, |depth| depth % 2 == 0];
+
+        // Compoundだけ、Listだけ、交互の3通り
+        for is_list in shapes {
+            let named = NamedTag::new("", deepest(is_list));
+            let bytes = write_bytes(&named, &NbtWriteOptions::uncompressed()).unwrap();
+            let read = read_bytes(&bytes, &uncompressed_read()).unwrap();
+            let copy = read.clone();
+            // assert_eq!は失敗の表示で深い再帰をするので使わない
+            assert!(copy == named);
+
+            let tag = NbtTag::Compound(copy.tag);
+            let text = snbt::write(&tag).unwrap();
+            snbt::write_pretty(&tag).unwrap();
+            assert!(snbt::parse(&text).unwrap() == tag);
+        }
+    });
+    worker.unwrap().join().unwrap();
 }
 
 // ---------------------------------------------------------------------------

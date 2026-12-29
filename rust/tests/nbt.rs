@@ -400,9 +400,7 @@ fn malformed_inputs_are_rejected() {
 #[test]
 fn excessive_nesting_is_rejected() {
     // 読み込みは再帰で行うため、深いネストはスタックを使う
-    // debugビルドはフレームが大きく、テストスレッド既定の2 MiBでは512段に届かない
-    // 実運用のreleaseビルドでは2 MiBでも2000段を超えて扱えるが、
-    // ここでは測定対象を「深さ上限の判定」に絞るため、十分なスタックを与える
+    // 既定の上限より深い600段を読むので、十分なスタックを与える
     let handle = std::thread::Builder::new()
         .stack_size(32 * 1024 * 1024)
         .spawn(|| {

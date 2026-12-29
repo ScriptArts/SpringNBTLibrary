@@ -13,10 +13,9 @@ Pythonの整数は無限精度なので、i64として扱う箇所では
 
 from __future__ import annotations
 
-import sys
 from typing import List
 
-from .._integers import describe
+from .._integers import describe, to_i32
 from ..errors import SpringNbtError
 
 __all__ = ["BitStorage"]
@@ -56,21 +55,22 @@ class BitStorage:
     def create(bits_per_entry: int, entry_count: int) -> "BitStorage":
         """すべてゼロで初期化した記憶域を作る
 
-        :raises SpringNbtError: ビット幅が1〜31の外の場合、要素数が負か大きすぎて確保できない場合
-            （INVALID_ARGUMENT）
+        :raises SpringNbtError: ビット幅が1〜31の外の場合、要素数が0〜2147483647の整数でない場合、
+            確保できない場合（INVALID_ARGUMENT）
         """
         return BitStorage._create_with(bits_per_entry, entry_count, False)
 
     @staticmethod
     def _create_with(bits_per_entry: int, entry_count: int, spanning: bool) -> "BitStorage":
         """詰め方を指定して、すべてゼロで初期化した記憶域を作る（内部用）"""
+        _check_bits(bits_per_entry)
+        entry_count = _check_entry_count(entry_count)
         length = BitStorage._long_count_with(bits_per_entry, entry_count, spanning)
 
         try:
             data = [0] * length
         except MemoryError as error:
-            raise SpringNbtError.invalid_argument(
-                "要素数が大きすぎて確保できない: %s" % describe(entry_count)) from error
+            raise _cannot_allocate(entry_count) from error
 
         return BitStorage._build(data, bits_per_entry, entry_count, spanning)
 
@@ -82,7 +82,8 @@ class BitStorage:
         :param lenient: Trueなら、配列長が期待値と違う場合に配列長からビット幅を逆算して読む
             第三者ツールが書いたデータの救済用
             長さに合う幅が2つ以上あっても、どれで読んでも中身が同じなら、小さいほうの幅で読む
-        :raises SpringNbtError: ビット幅が1〜31の外の場合と、要素数が扱えない場合（INVALID_ARGUMENT）、
+        :raises SpringNbtError: ビット幅が1〜31の外の場合、要素数が0〜2147483647の整数でない場合、
+            確保できない場合（INVALID_ARGUMENT）、
             配列長が期待値と一致しない場合と、``lenient``でも長さに合う幅が無いか幅によって中身が変わる場合
             （MALFORMED_DATA）
         """
@@ -93,10 +94,11 @@ class BitStorage:
                          lenient: bool, spanning: bool) -> "BitStorage":
         """詰め方を指定して、既存の64bit配列から作る（内部用）"""
         _check_bits(bits_per_entry)
+        entry_count = _check_entry_count(entry_count)
         expected = BitStorage._long_count_with(bits_per_entry, entry_count, spanning)
 
         if len(data) == expected:
-            return BitStorage._build(list(data), bits_per_entry, entry_count, spanning)
+            return BitStorage._build(_copy_longs(data, entry_count), bits_per_entry, entry_count, spanning)
 
         if not lenient:
             raise SpringNbtError.malformed(
@@ -104,7 +106,7 @@ class BitStorage:
                 % (bits_per_entry, expected, len(data)))
 
         # 配列長からビット幅を逆算する
-        found = [BitStorage._build(list(data), width, entry_count, spanning)
+        found = [BitStorage._build(_copy_longs(data, entry_count), width, entry_count, spanning)
                  for width in BitStorage._widths_for_length(len(data), entry_count, spanning)]
 
         # 幅によって中身が変わると値を取り違えうるので、読まない
@@ -132,8 +134,8 @@ class BitStorage:
     def long_count(bits_per_entry: int, entry_count: int) -> int:
         """必要な64bit値の個数を求める
 
-        :raises SpringNbtError: ビット幅が1〜31の外の場合、要素数が負の場合、
-            個数が配列の長さにできる最大値（``sys.maxsize``）を超える場合（INVALID_ARGUMENT）
+        :raises SpringNbtError: ビット幅が1〜31の外の場合、要素数が0〜2147483647の整数でない場合
+            （INVALID_ARGUMENT）
         """
         return BitStorage._long_count_with(bits_per_entry, entry_count, False)
 
@@ -141,17 +143,7 @@ class BitStorage:
     def _long_count_with(bits_per_entry: int, entry_count: int, spanning: bool) -> int:
         """詰め方を指定して、引数を確かめたうえで必要な64bit値の個数を求める（内部用）"""
         _check_bits(bits_per_entry)
-
-        if entry_count < 0:
-            raise SpringNbtError.invalid_argument("要素数が負: %s" % describe(entry_count))
-
-        length = BitStorage._packed_length(bits_per_entry, entry_count, spanning)
-
-        # これより長い配列は作れない
-        if length > sys.maxsize:
-            raise SpringNbtError.invalid_argument("要素数が大きすぎる: %s" % describe(entry_count))
-
-        return length
+        return BitStorage._packed_length(bits_per_entry, _check_entry_count(entry_count), spanning)
 
     @staticmethod
     def _packed_length(bits_per_entry: int, entry_count: int, spanning: bool) -> int:
@@ -260,6 +252,34 @@ def _same_content(storages: List[BitStorage]) -> bool:
             return False
 
     return True
+
+
+def _check_entry_count(entry_count) -> int:
+    """要素数が0〜2147483647の整数か確かめて、intにして返す
+    ほかの言語の32bit整数に合わせる
+
+    :raises SpringNbtError: 整数でない場合と、範囲の外の場合（INVALID_ARGUMENT）
+    """
+    number = to_i32(entry_count, "entry_count")
+
+    # 範囲の上限はto_i32が調べたので、下限だけを確かめる
+    if number < 0:
+        raise SpringNbtError.invalid_argument("要素数が負: %d" % number)
+
+    return number
+
+
+def _cannot_allocate(entry_count: int) -> SpringNbtError:
+    """記憶域を確保できない場合のエラーを作る"""
+    return SpringNbtError.invalid_argument("要素数が大きすぎて確保できない: %d" % entry_count)
+
+
+def _copy_longs(data: List[int], entry_count: int) -> List[int]:
+    """64bit値の並びを写す"""
+    try:
+        return list(data)
+    except MemoryError as error:
+        raise _cannot_allocate(entry_count) from error
 
 
 def _check_bits(bits_per_entry: int) -> None:

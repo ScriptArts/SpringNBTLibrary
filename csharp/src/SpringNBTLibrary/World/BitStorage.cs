@@ -20,6 +20,11 @@ public sealed class BitStorage
     /// 32ビット幅の値はintに収まらない</summary>
     private const int MaxBits = 31;
 
+    /// <summary>テストで配列の確保を差し替えて、確保できない場合を確かめる
+    /// 呼んだスレッドにだけ効く</summary>
+    [ThreadStatic]
+    internal static Func<int, long[]>? AllocatorForTests;
+
     private readonly long[] data;
 
     private BitStorage(long[] data, int bitsPerEntry, int entryCount, bool spanning)
@@ -45,6 +50,9 @@ public sealed class BitStorage
     public int ValuesPerLong => 64 / BitsPerEntry;
 
     /// <summary>すべてゼロで初期化した記憶域を作る</summary>
+    /// <exception cref="SpringNbtException">
+    /// ビット幅が1〜31の外の場合と、要素数が負の場合と、メモリを確保できない場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// </exception>
     public static BitStorage Create(int bitsPerEntry, int entryCount)
     {
         return Create(bitsPerEntry, entryCount, false);
@@ -54,7 +62,28 @@ public sealed class BitStorage
     internal static BitStorage Create(int bitsPerEntry, int entryCount, bool spanning)
     {
         CheckBits(bitsPerEntry);
-        return new BitStorage(new long[LongCount(bitsPerEntry, entryCount, spanning)], bitsPerEntry, entryCount, spanning);
+        return new BitStorage(Allocate(LongCount(bitsPerEntry, entryCount, spanning)), bitsPerEntry, entryCount, spanning);
+    }
+
+    /// <summary>64bit値の配列を確保する</summary>
+    /// <exception cref="SpringNbtException">メモリを確保できない場合（<see cref="ErrorCode.InvalidArgument"/>）</exception>
+    private static long[] Allocate(int length)
+    {
+        try
+        {
+            // テストで差し替えている場合はそちらで確保する
+            if (AllocatorForTests is not null)
+            {
+                return AllocatorForTests(length);
+            }
+
+            return new long[length];
+        }
+        catch (OutOfMemoryException error)
+        {
+            throw new SpringNbtException(
+                ErrorCode.InvalidArgument, $"要素数が多すぎて、{length}個のlongを確保できない", error);
+        }
     }
 
     /// <summary>
@@ -150,6 +179,17 @@ public sealed class BitStorage
         }
     }
 
+    /// <summary>要素数が負でないか確かめる
+    /// 上限はintの最大値なので、型で決まる</summary>
+    internal static void CheckEntryCount(int entryCount)
+    {
+        // 負の要素数は、配列の長さにできない
+        if (entryCount < 0)
+        {
+            throw SpringNbtException.InvalidArgument($"要素数が負: {entryCount}");
+        }
+    }
+
     /// <summary>必要な<c>i64</c>の個数を求める</summary>
     /// <exception cref="SpringNbtException">
     /// ビット幅が1〜31の外の場合と、要素数が負の場合（<see cref="ErrorCode.InvalidArgument"/>）
@@ -163,12 +203,7 @@ public sealed class BitStorage
     internal static int LongCount(int bitsPerEntry, int entryCount, bool spanning)
     {
         CheckBits(bitsPerEntry);
-
-        // 負の要素数は、配列の長さにできない
-        if (entryCount < 0)
-        {
-            throw SpringNbtException.InvalidArgument($"要素数が負: {entryCount}");
-        }
+        CheckEntryCount(entryCount);
 
         // 要素数がintの上限に近くてもあふれないように、longで計算する
         // 個数は要素数を超えないので、結果はintに収まる
@@ -269,7 +304,12 @@ public sealed class BitStorage
     public long[] ToLongs() => data;
 
     /// <summary>配列を複製した、同じ中身の記憶域を返す</summary>
-    internal BitStorage Copy() => new BitStorage((long[])data.Clone(), BitsPerEntry, EntryCount, Spanning);
+    internal BitStorage Copy()
+    {
+        long[] copied = Allocate(data.Length);
+        data.CopyTo(copied, 0);
+        return new BitStorage(copied, BitsPerEntry, EntryCount, Spanning);
+    }
 
     /// <summary>
     /// 別のビット幅へ詰め直した新しい記憶域を返す

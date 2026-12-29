@@ -9,14 +9,17 @@ from __future__ import annotations
 
 import gzip
 import os
+import re
 import shutil
 import stat
 import struct
 import sys
+import threading
 import zlib
 
 import pytest
 
+from special_files import SPECIAL_KINDS, finishes_within, make_special_file
 from spring_nbt_library import TARGET_DATA_VERSION, ErrorCode, SpringNbtError
 from spring_nbt_library.anvil import (
     SECTOR_SIZE,
@@ -28,7 +31,9 @@ from spring_nbt_library.anvil import (
     RawChunk,
     RegionPos,
 )
+from spring_nbt_library.anvil import _files
 from spring_nbt_library.anvil import region as region_module
+from spring_nbt_library.anvil.lz4 import decompress_lz4
 from spring_nbt_library.nbt import (NamedTag, NbtByteArray, NbtCompound, NbtInt, NbtString,
                                     NbtWriteOptions, write_bytes)
 
@@ -553,6 +558,26 @@ def test_キャッシュ上限が0以下ならINVALID_ARGUMENT(work):
         RegionFolder.open(work, RegionFileMode.READ_ONLY, max_cached_regions=0)
 
     assert error.value.code == ErrorCode.INVALID_ARGUMENT
+
+
+@pytest.mark.parametrize("value", [-1, 1.5, 2.0, float("nan"), float("inf"), "2", None, True],
+                         ids=["negative", "fraction", "float", "nan", "inf", "str", "none", "bool"])
+def test_キャッシュ上限が1以上の整数でなければINVALID_ARGUMENT(work, value):
+    with pytest.raises(SpringNbtError) as error:
+        RegionFolder.open(work, RegionFileMode.READ_ONLY, max_cached_regions=value)
+
+    assert error.value.code == ErrorCode.INVALID_ARGUMENT
+
+
+def test_キャッシュ上限は__index__を持つ整数型も受け付ける(work):
+    class Index:
+        def __index__(self) -> int:
+            return 2
+
+    folder = RegionFolder.open(work, RegionFileMode.READ_ONLY, max_cached_regions=Index())
+
+    assert type(folder.max_cached_regions) is int
+    assert folder.max_cached_regions == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1517,6 +1542,7 @@ def test_read_only_folder_rejects_changes_as_invalid_argument(work):
 
     # 読み取り専用で開いた場合は、ファイルの権限より先に引数の誤りにする
     with RegionFolder.open(work) as folder:
+        # 書き込みと削除のどちらも確かめる
         for action in (lambda: folder.write_chunk(0, 0, sample_chunk(0, 0)),
                        lambda: folder.delete_chunk(0, 0)):
             with pytest.raises(SpringNbtError) as info:
@@ -1543,6 +1569,7 @@ def blocked_folder(work: str):
     blocked = os.path.join(work, "r.0.0.mca")
     folder = RegionFolder.open(work, RegionFileMode.READ_WRITE, max_cached_regions=3)
 
+    # 3つのリージョンに1チャンクずつ書く
     for chunk_x in (0, 32, 64):
         folder.write_chunk(chunk_x, 0, sample_chunk(chunk_x, 0))
 
@@ -1580,6 +1607,7 @@ def test_folder_eviction_retries_failed_regions_when_nothing_else_can_be_closed(
     folder = RegionFolder.open(work, RegionFileMode.READ_WRITE, max_cached_regions=2)
     paths = [os.path.join(work, "r.%d.0.mca" % region_x) for region_x in (0, 1)]
 
+    # 2つのリージョンのファイルを作る
     for region_x in (0, 1):
         folder.write_chunk(region_x * 32, 0, sample_chunk(region_x * 32, 0))
         os.mkdir(paths[region_x])
@@ -1663,7 +1691,7 @@ def record_file_operations(monkeypatch, root: str) -> list:
 
     events = []
     directories = {}
-    real_open, real_fsync, real_replace, real_remove = os.open, os.fsync, os.replace, os.remove
+    real_open, real_sync, real_replace, real_remove = os.open, _files._sync, os.replace, os.remove
 
     def relative(path: str) -> str:
         return os.path.relpath(path, root).replace(os.sep, "/")
@@ -1679,11 +1707,12 @@ def record_file_operations(monkeypatch, root: str) -> list:
 
         return descriptor
 
-    def recording_fsync(descriptor):
+    def recording_sync(descriptor):
+        # フォルダの同期だけを記録する
         if stat.S_ISDIR(os.fstat(descriptor).st_mode):
             events.append("sync " + directories[descriptor])
 
-        real_fsync(descriptor)
+        real_sync(descriptor)
 
     def recording_replace(source, destination):
         events.append("replace " + relative(destination))
@@ -1694,7 +1723,7 @@ def record_file_operations(monkeypatch, root: str) -> list:
         real_remove(path)
 
     monkeypatch.setattr(os, "open", recording_open)
-    monkeypatch.setattr(os, "fsync", recording_fsync)
+    monkeypatch.setattr(_files, "_sync", recording_sync)
     monkeypatch.setattr(os, "replace", recording_replace)
     monkeypatch.setattr(os, "remove", recording_remove)
     return events
@@ -1757,22 +1786,24 @@ def test_flush_syncs_the_folder_of_a_link_target(work, monkeypatch):
     assert events == ["replace real/r.0.0.mca", "sync real", "remove c.0.0.mcc"]
 
 
-@pytest.mark.parametrize("failing", ["open", "fsync"])
+@pytest.mark.parametrize("failing", ["open", "sync"])
 def test_flush_ignores_a_folder_that_cannot_be_synced(work, monkeypatch, failing):
     path = os.path.join(work, "region", "r.0.0.mca")
-    real_open, real_fsync = os.open, os.fsync
+    real_open, real_sync = os.open, _files._sync
 
     def failing_open(target, flags, *args, **kwargs):
+        # フォルダを開くときだけ失敗させる
         if os.path.isdir(target):
             raise OSError("フォルダを開けない")
 
         return real_open(target, flags, *args, **kwargs)
 
-    def failing_fsync(descriptor):
+    def failing_sync(descriptor):
+        # フォルダの同期だけを失敗させる
         if stat.S_ISDIR(os.fstat(descriptor).st_mode):
             raise OSError("フォルダを同期できない")
 
-        real_fsync(descriptor)
+        real_sync(descriptor)
 
     with RegionFile.open(path, RegionFileMode.READ_WRITE) as region:
         region.write_chunk(0, 0, sample_chunk(0, 0))
@@ -1781,7 +1812,7 @@ def test_flush_ignores_a_folder_that_cannot_be_synced(work, monkeypatch, failing
         if failing == "open":
             monkeypatch.setattr(os, "open", failing_open)
         else:
-            monkeypatch.setattr(os, "fsync", failing_fsync)
+            monkeypatch.setattr(_files, "_sync", failing_sync)
 
         region.flush()
         monkeypatch.undo()
@@ -1903,3 +1934,397 @@ def test_reading_a_chunk_applies_the_limit(work, monkeypatch, compression):
             region.read_chunk(0, 0)
 
         assert info.value.code == ErrorCode.LIMIT_EXCEEDED
+
+
+# ---------------------------------------------------------------------------
+# .mcaと.mccの場所にある、通常のファイルでないもの
+# ---------------------------------------------------------------------------
+
+
+def assert_quick_io_error(action) -> None:
+    """操作が止まらずにIOエラーになることを確かめる"""
+    finishes_within(lambda: assert_io_error(action))
+
+
+@pytest.mark.parametrize("mode", [RegionFileMode.READ_ONLY, RegionFileMode.READ_WRITE],
+                         ids=["read-only", "read-write"])
+@pytest.mark.parametrize("kind", SPECIAL_KINDS)
+def test_region_file_that_is_not_a_regular_file_is_an_io_error(work, kind, mode):
+    path = os.path.join(work, "r.0.0.mca")
+    make_special_file(path, kind)
+
+    assert_quick_io_error(lambda: RegionFile.open(path, mode))
+
+
+@pytest.mark.parametrize("mode", [RegionFileMode.READ_ONLY, RegionFileMode.READ_WRITE],
+                         ids=["read-only", "read-write"])
+@pytest.mark.parametrize("kind", SPECIAL_KINDS)
+def test_folder_with_a_region_that_is_not_a_regular_file(work, kind, mode):
+    make_special_file(os.path.join(work, "r.0.0.mca"), kind)
+
+    with RegionFolder.open(work, mode) as folder:
+        # フォルダと同じく、一覧には名前が出る
+        assert folder.region_positions() == [RegionPos(0, 0)]
+        assert_quick_io_error(folder.chunk_positions)
+        assert_quick_io_error(lambda: folder.has_chunk(0, 0))
+        assert_quick_io_error(lambda: folder.read_chunk(0, 0))
+        assert_quick_io_error(lambda: folder.delete_chunk(0, 0))
+
+        # 読み書きモードでは、書き込みも確かめる
+        if mode == RegionFileMode.READ_WRITE:
+            assert_quick_io_error(lambda: folder.write_chunk(0, 0, sample_chunk(0, 0)))
+
+
+@pytest.mark.parametrize("kind", SPECIAL_KINDS)
+def test_region_file_replaced_by_a_special_file_is_not_written(work, kind):
+    path = os.path.join(work, "r.0.0.mca")
+    region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+    region.write_chunk(0, 0, sample_chunk(0, 0))
+    make_special_file(path, kind)
+    before = sorted(os.listdir(work))
+
+    assert_quick_io_error(region.flush)
+    assert sorted(os.listdir(work)) == before
+
+
+@pytest.mark.parametrize("kind", SPECIAL_KINDS)
+def test_external_file_that_is_not_a_regular_file_cannot_be_read(work, kind):
+    path = make_region(work)
+    external = os.path.join(work, "c.0.0.mcc")
+    os.remove(external)
+    make_special_file(external, kind)
+
+    with RegionFile.open(path) as region:
+        assert_quick_io_error(lambda: region.read_chunk_raw(0, 0))
+        assert_quick_io_error(lambda: region.read_chunk(0, 0))
+
+
+@pytest.mark.parametrize("action", ["write", "shrink", "delete"])
+@pytest.mark.parametrize("kind", SPECIAL_KINDS)
+def test_external_file_that_is_not_a_regular_file_is_not_replaced_or_removed(work, kind, action):
+    path = make_region(work)
+    external = os.path.join(work, "c.0.0.mcc")
+    os.remove(external)
+    make_special_file(external, kind)
+    before_names = sorted(os.listdir(work))
+    before_region = read_file_bytes(path)
+    region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+
+    # 書き換える、リージョンの中に収める、消す、のどれでも.mccの場所を調べる
+    if action == "write":
+        region.write_chunk_raw(0, 0, raw_chunk(external_bytes(2)))
+    # リージョンに収まる大きさへ書き直す
+    elif action == "shrink":
+        region.write_chunk(0, 0, sample_chunk(0, 0))
+    else:
+        assert region.delete_chunk(0, 0)
+
+    assert_quick_io_error(region.flush)
+    assert sorted(os.listdir(work)) == before_names
+    assert read_file_bytes(path) == before_region
+
+
+def test_link_to_a_regular_file_is_followed(work):
+    path = make_region(work)
+    target = os.path.join(work, "data.bin")
+    os.rename(path, target)
+
+    try:
+        os.symlink("data.bin", path)
+    except (OSError, NotImplementedError):
+        pytest.skip("シンボリックリンクを作れない環境")
+
+    with RegionFile.open(path) as region:
+        assert region.has_chunk(0, 0)
+        assert region.read_chunk_raw(0, 0).data == external_bytes(1)
+
+
+# ---------------------------------------------------------------------------
+# 変更の無いリージョンを初めて変えるときの、置き換え先のフォルダの確認
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("linked", [False, True], ids=["direct", "linked"])
+def test_folder_refuses_to_change_a_region_in_a_directory_without_write_access(work, linked):
+    directory = os.path.join(work, "region")
+    store = directory
+    os.mkdir(directory)
+
+    with RegionFile.open(os.path.join(directory, "r.0.0.mca"), RegionFileMode.READ_WRITE) as region:
+        region.write_chunk(0, 0, sample_chunk(0, 0))
+
+    # リンクの場合は、置き換えるファイルのあるフォルダを調べる
+    if linked:
+        store = os.path.join(work, "store")
+        os.mkdir(store)
+        os.rename(os.path.join(directory, "r.0.0.mca"), os.path.join(store, "data.mca"))
+
+        try:
+            os.symlink(os.path.join("..", "store", "data.mca"), os.path.join(directory, "r.0.0.mca"))
+        except (OSError, NotImplementedError):
+            pytest.skip("シンボリックリンクを作れない環境")
+
+    before = snapshot(store)
+    folder = RegionFolder.open(directory, RegionFileMode.READ_WRITE)
+    chmod_or_skip(store, 0o555, lambda: not can_create_in(store))
+
+    try:
+        assert_io_error(lambda: folder.write_chunk(0, 0, sample_chunk(9, 9)))
+        assert_io_error(lambda: folder.write_chunk(1, 0, sample_chunk(1, 0)))
+        assert_io_error(lambda: folder.delete_chunk(0, 0))
+        # メモリの内容は変えない
+        assert folder.read_chunk(0, 0) == sample_chunk(0, 0)
+        assert not folder.has_chunk(1, 0)
+        # 消すチャンクが無ければ、フォルダを調べない
+        assert not folder.delete_chunk(2, 0)
+        folder.flush()
+        assert snapshot(store) == before
+    finally:
+        os.chmod(store, 0o755)
+
+    # 原因を取り除けば書ける
+    folder.write_chunk(1, 0, sample_chunk(1, 0))
+    folder.close()
+    assert sorted(os.listdir(store)) == sorted(before)
+
+    with RegionFile.open(os.path.join(directory, "r.0.0.mca")) as reopened:
+        assert reopened.has_chunk(1, 0)
+
+
+def test_folder_probes_the_directory_with_a_temporary_file_only_before_the_first_change(work, monkeypatch):
+    with RegionFile.open(os.path.join(work, "r.0.0.mca"), RegionFileMode.READ_WRITE) as region:
+        region.write_chunk(0, 0, sample_chunk(0, 0))
+
+    created = []
+    real_open = os.open
+
+    def recording_open(path, flags, *args, **kwargs):
+        # 新しく作るファイルだけを覚える
+        if flags & os.O_CREAT:
+            created.append(os.path.basename(path))
+
+        return real_open(path, flags, *args, **kwargs)
+
+    with RegionFolder.open(work, RegionFileMode.READ_WRITE) as folder:
+        monkeypatch.setattr(os, "open", recording_open)
+        folder.write_chunk(1, 0, sample_chunk(1, 0))
+        folder.write_chunk(2, 0, sample_chunk(2, 0))
+        monkeypatch.undo()
+
+        # 置き換えに使うものと同じ形の名前で1回だけ作り、すぐに消す
+        assert len(created) == 1
+        assert re.fullmatch(r"r\.0\.0\.mca\.[0-9a-f]{8}\.tmp", created[0])
+        assert os.listdir(work) == ["r.0.0.mca"]
+
+
+def test_folder_writes_to_a_directory_that_does_not_exist_yet(work):
+    directory = os.path.join(work, "region")
+
+    with RegionFolder.open(directory, RegionFileMode.READ_WRITE) as folder:
+        folder.write_chunk(0, 0, sample_chunk(0, 0))
+        # 書き出すまでは、確かめるためにフォルダを作らない
+        assert not os.path.exists(directory)
+
+    assert os.listdir(directory) == ["r.0.0.mca"]
+
+
+# ---------------------------------------------------------------------------
+# Windowsでの名前の変更のやり直し
+# ---------------------------------------------------------------------------
+
+
+def fail_renames(monkeypatch, winerror, failures: int, windows: bool = True) -> tuple:
+    """名前の変更を、最初のfailures回だけwinerrorの番号で失敗させる
+    試した回数と、待った秒数のリストを返す
+    """
+    attempts = []
+    delays = []
+    real_replace = os.replace
+
+    def failing_replace(source, destination):
+        attempts.append(os.path.basename(destination))
+
+        # 指定した回数を超えたら、本当に名前を変える
+        if len(attempts) > failures:
+            real_replace(source, destination)
+            return
+
+        error = PermissionError(13, "アクセスが拒否されました")
+
+        # winerrorの無い失敗は、番号を付けない
+        if winerror is not None:
+            error.winerror = winerror
+
+        raise error
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    monkeypatch.setattr(_files, "_is_windows", lambda: windows)
+    monkeypatch.setattr(_files, "_sleep", delays.append)
+    return attempts, delays
+
+
+def changed_region(work: str) -> RegionFile:
+    """書き出していない変更を持つリージョンを作る"""
+    region = RegionFile.open(os.path.join(work, "r.0.0.mca"), RegionFileMode.READ_WRITE)
+    region.write_chunk(0, 0, sample_chunk(0, 0))
+    return region
+
+
+@pytest.mark.parametrize("winerror", [5, 32, 33])
+@pytest.mark.parametrize("failures", [1, 6])
+def test_windows_retries_a_rename_that_hits_a_file_in_use(work, monkeypatch, winerror, failures):
+    region = changed_region(work)
+    attempts, delays = fail_renames(monkeypatch, winerror, failures)
+
+    region.flush()
+    monkeypatch.undo()
+
+    assert len(attempts) == failures + 1
+    assert delays == [0.01, 0.02, 0.04, 0.08, 0.16, 0.32][:failures]
+    assert os.listdir(work) == ["r.0.0.mca"]
+
+
+def test_windows_gives_up_after_seven_attempts(work, monkeypatch):
+    region = changed_region(work)
+    attempts, delays = fail_renames(monkeypatch, 32, 100)
+
+    assert_io_error(region.flush)
+    monkeypatch.undo()
+
+    assert len(attempts) == 7
+    assert delays == [0.01, 0.02, 0.04, 0.08, 0.16, 0.32]
+    assert os.listdir(work) == []
+
+    # 変更はメモリに残る
+    region.flush()
+    assert os.listdir(work) == ["r.0.0.mca"]
+
+
+@pytest.mark.parametrize("winerror, windows", [(2, True), (None, True), (32, False)],
+                         ids=["other-error", "no-winerror", "not-windows"])
+def test_other_rename_failures_are_not_retried(work, monkeypatch, winerror, windows):
+    region = changed_region(work)
+    attempts, delays = fail_renames(monkeypatch, winerror, 100, windows)
+
+    assert_io_error(region.flush)
+
+    assert len(attempts) == 1
+    assert delays == []
+
+
+def test_windows_detection_follows_the_running_system():
+    assert _files._is_windows() == (sys.platform == "win32")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="開いたままのファイルを置き換えられないのはWindowsだけ")
+def test_flush_succeeds_when_the_target_is_closed_shortly_after(work):
+    path = make_region(work)
+    region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+    region.write_chunk(2, 0, sample_chunk(2, 0))
+    # 名前の変更を妨げる形で開き、少しあとで閉じる
+    holder = open(path, "rb")
+    timer = threading.Timer(0.1, holder.close)
+    timer.start()
+
+    try:
+        region.flush()
+    finally:
+        timer.join()
+        holder.close()
+
+    with RegionFile.open(path) as reopened:
+        assert reopened.has_chunk(2, 0)
+
+
+# ---------------------------------------------------------------------------
+# ディスクへの同期
+# ---------------------------------------------------------------------------
+
+
+class FakeFcntl:
+    """fcntlの代わりに、呼ばれた操作を記録する"""
+
+    def __init__(self, supported: bool) -> None:
+        self.supported = supported
+        self.calls = []
+
+    def fcntl(self, descriptor, operation) -> int:
+        self.calls.append((stat.S_ISDIR(os.fstat(descriptor).st_mode), operation))
+
+        # 対応しないファイルシステムは失敗を返す
+        if not self.supported:
+            raise OSError(45, "対応していない")
+
+        return 0
+
+
+def flush_with_sync(work: str, monkeypatch, full_sync, supported: bool = True) -> tuple:
+    """同期の呼び出しを記録しながらflushする
+    fcntlの呼び出しと、os.fsyncの対象がフォルダだったかの記録を返す
+    """
+    fake = FakeFcntl(supported)
+    synced = []
+    real_fsync = os.fsync
+
+    def recording_fsync(descriptor):
+        synced.append(stat.S_ISDIR(os.fstat(descriptor).st_mode))
+        real_fsync(descriptor)
+
+    region = changed_region(work)
+    monkeypatch.setattr(_files, "fcntl", fake)
+    monkeypatch.setattr(_files, "_FULL_SYNC", full_sync)
+    monkeypatch.setattr(os, "fsync", recording_fsync)
+    region.flush()
+    monkeypatch.undo()
+    return fake.calls, synced
+
+
+def expected_syncs() -> list:
+    """flushで同期するもの
+    一時ファイルと、フォルダを開ける環境ではそのフォルダ
+    """
+    # Windowsはフォルダを開けないので、ファイルだけになる
+    if os.name == "nt":
+        return [False]
+
+    return [False, True]
+
+
+def test_sync_uses_the_full_sync_when_the_system_has_it(work, monkeypatch):
+    calls, synced = flush_with_sync(work, monkeypatch, 51)
+
+    assert calls == [(folder, 51) for folder in expected_syncs()]
+    assert synced == []
+
+
+def test_sync_falls_back_to_fsync_on_a_file_system_without_full_sync(work, monkeypatch):
+    calls, synced = flush_with_sync(work, monkeypatch, 51, supported=False)
+
+    assert len(calls) == len(expected_syncs())
+    assert synced == expected_syncs()
+
+
+def test_sync_uses_fsync_where_there_is_no_full_sync(work, monkeypatch):
+    calls, synced = flush_with_sync(work, monkeypatch, None)
+
+    assert calls == []
+    assert synced == expected_syncs()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="F_FULLFSYNCはmacOSだけにある")
+def test_full_sync_is_selected_on_macos():
+    import fcntl
+
+    assert _files._FULL_SYNC == fcntl.F_FULLFSYNC
+
+
+@pytest.mark.parametrize("payload", [
+    lz4_block(0x30, 4, 100, b"abcd"),
+    lz4_block(0x10, 4, 100, b"abcd"),
+    lz4_block(0x20, 4, 100, b"abcd"),
+], ids=["unknown-method", "stored-length-mismatch", "compressed"])
+def test_lz4_checks_the_limit_before_the_method(payload):
+    with pytest.raises(SpringNbtError) as info:
+        decompress_lz4(payload, 10)
+
+    assert info.value.code == ErrorCode.LIMIT_EXCEEDED

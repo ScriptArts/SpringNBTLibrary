@@ -1948,6 +1948,69 @@ mod unix {
     }
 
     #[test]
+    fn フォルダに書き込めないリージョンは内容を変える前にioになる() {
+        let work = WorkDir::new("folder-read-only");
+        let directory = work.join("region");
+        let mut folder = folder_with_read_region(&directory, 1);
+        folder.write_chunk_nbt(32, 0, &sample_chunk(32, 0)).unwrap();
+        folder.flush().unwrap();
+        assert!(folder.has_chunk(0, 0).unwrap());
+        let before = snapshot(&directory);
+
+        // 権限による制限が効かない環境では確かめられない
+        if !restrict(&directory, 0o555, || !can_create_in(&directory)) {
+            return;
+        }
+
+        assert_code(folder.write_chunk_nbt(1, 0, &sample_chunk(1, 0)), ErrorCode::Io);
+        assert_code(folder.delete_chunk(0, 0), ErrorCode::Io);
+        // ファイルの無いリージョンも同じ
+        assert_code(folder.write_chunk_nbt(64, 0, &sample_chunk(64, 0)), ErrorCode::Io);
+        // 消すチャンクが無ければ調べない
+        assert!(!folder.delete_chunk(2, 0).unwrap());
+
+        // メモリの内容は変わらないので、ほかのリージョンを開ける
+        assert!(folder.has_chunk(32, 0).unwrap());
+        assert!(folder.has_chunk(0, 0).unwrap());
+        assert!(!folder.has_chunk(1, 0).unwrap());
+        folder.flush().unwrap();
+        assert_eq!(before, snapshot(&directory));
+
+        // 書けるようにすれば、同じフォルダで書ける
+        set_mode(&directory, 0o755);
+        folder.write_chunk_nbt(1, 0, &sample_chunk(1, 0)).unwrap();
+        // 調べるために作ったファイルは残らない
+        assert_eq!(vec!["r.0.0.mca", "r.1.0.mca"], names(&directory));
+        folder.close().unwrap();
+        assert!(open_read(&directory.join("r.0.0.mca")).has_chunk(1, 0).unwrap());
+    }
+
+    #[test]
+    fn リンク先のフォルダに書き込めないリージョンは内容を変える前にioになる() {
+        let work = WorkDir::new("linked-folder-read-only");
+        let directory = work.join("region");
+        let store = work.join("store");
+        std::fs::create_dir(&store).unwrap();
+        folder_with_read_region(&directory, 8).close().unwrap();
+        std::fs::rename(directory.join("r.0.0.mca"), store.join("data.mca")).unwrap();
+        std::os::unix::fs::symlink("../store/data.mca", directory.join("r.0.0.mca")).unwrap();
+        let mut folder = RegionFolder::open(&directory, RegionFileMode::ReadWrite).unwrap();
+
+        // 権限による制限が効かない環境では確かめられない
+        if !restrict(&store, 0o555, || !can_create_in(&store)) {
+            return;
+        }
+
+        assert_code(folder.write_chunk_nbt(1, 0, &sample_chunk(1, 0)), ErrorCode::Io);
+        assert!(!folder.has_chunk(1, 0).unwrap());
+
+        set_mode(&store, 0o755);
+        folder.write_chunk_nbt(1, 0, &sample_chunk(1, 0)).unwrap();
+        assert_eq!(vec!["data.mca"], names(&store));
+        folder.close().unwrap();
+    }
+
+    #[test]
     fn folder_without_permission_is_an_io_error() {
         let work = WorkDir::new("no-permission");
         let directory = work.join("region");
@@ -1969,6 +2032,219 @@ mod unix {
         assert_code(file, ErrorCode::Io);
         set_mode(&directory, 0o755);
     }
+}
+
+// ---------------------------------------------------------------------------
+// 通常のファイルでないもの
+// ---------------------------------------------------------------------------
+
+/// 別のスレッドで操作し、結果を受け取る
+/// FIFOを開いて止まった場合は、待ちきれずに失敗する
+#[cfg(unix)]
+fn without_blocking<T: Send + 'static>(action: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // 待つのをやめた後なら、送れなくてもよい
+        let _ = sender.send(action());
+    });
+    receiver.recv_timeout(std::time::Duration::from_secs(10)).expect("操作が戻らない")
+}
+
+/// 通常のファイルでないものを`path`に置く
+/// この環境で作れなければfalse
+#[cfg(unix)]
+fn place_special(kind: &str, path: &Path) -> bool {
+    // FIFOはmkfifoで作る
+    let fifo = |target: &Path| {
+        std::process::Command::new("mkfifo").arg(target).status().is_ok_and(|status| status.success())
+    };
+
+    // 種類ごとに作り方が違う
+    match kind {
+        "fifo" => fifo(path),
+        "fifoへのリンク" => {
+            let target = path.with_extension("fifo");
+            fifo(&target) && std::os::unix::fs::symlink(&target, path).is_ok()
+        }
+        "デバイスへのリンク" => std::os::unix::fs::symlink("/dev/null", path).is_ok(),
+        // ソケットのパスは長さに限りがあるので、作れない環境がある
+        "ソケット" => std::os::unix::net::UnixListener::bind(path).is_ok(),
+        _ => std::fs::create_dir(path).is_ok(),
+    }
+}
+
+/// [`place_special`]で置いたものを消す
+#[cfg(unix)]
+fn remove_special(path: &Path) {
+    // フォルダだけは消し方が違う
+    if std::fs::symlink_metadata(path).unwrap().is_dir() {
+        std::fs::remove_dir(path).unwrap();
+        return;
+    }
+
+    std::fs::remove_file(path).unwrap();
+}
+
+#[cfg(unix)]
+const SPECIAL_KINDS: [&str; 5] = ["fifo", "fifoへのリンク", "デバイスへのリンク", "ソケット", "フォルダ"];
+
+/// エラーの分類を返す
+/// 成功した場合は`None`
+#[cfg(unix)]
+fn code_of<T>(result: spring_nbt_library::error::Result<T>) -> Option<ErrorCode> {
+    result.err().map(|error| error.code())
+}
+
+#[cfg(unix)]
+#[test]
+fn mcaが通常のファイルでなければ止まらずにioになる() {
+    // 通常のファイルでない種類を、1つずつ置いて確かめる
+    for kind in SPECIAL_KINDS {
+        let work = WorkDir::new("special-mca");
+        let path = work.join("r.0.0.mca");
+
+        // 作れないものは確かめない
+        if !place_special(kind, &path) {
+            continue;
+        }
+
+        // 直接開く場合
+        for mode in [RegionFileMode::ReadOnly, RegionFileMode::ReadWrite] {
+            let target = path.clone();
+            let code = without_blocking(move || code_of(RegionFile::open(&target, mode)));
+            assert_eq!(Some(ErrorCode::Io), code, "{kind}");
+        }
+
+        // フォルダを通して読み書きする場合
+        let directory = work.path.clone();
+        let codes = without_blocking(move || {
+            let mut folder = RegionFolder::open(&directory, RegionFileMode::ReadWrite).unwrap();
+            [
+                code_of(folder.has_chunk(0, 0)),
+                code_of(folder.read_chunk(0, 0)),
+                code_of(folder.write_chunk_nbt(0, 0, &sample_chunk(0, 0))),
+                code_of(folder.delete_chunk(0, 0)),
+                code_of(folder.region(0, 0)),
+                code_of(folder.chunk_positions()),
+            ]
+        });
+        assert_eq!([Some(ErrorCode::Io); 6], codes, "{kind}");
+
+        // region_positionsは、フォルダと同じように一覧に含める
+        let folder = RegionFolder::open(&work.path, RegionFileMode::ReadOnly).unwrap();
+        assert_eq!(vec![RegionPos::new(0, 0)], folder.region_positions().unwrap(), "{kind}");
+        remove_special(&path);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn 開いたあとでmcaが通常のファイルでなくなればflushは止まらずにioになる() {
+    // 通常のファイルでない種類を、1つずつ置いて確かめる
+    for kind in SPECIAL_KINDS {
+        let work = WorkDir::new("special-mca-late");
+        let path = work.join("r.0.0.mca");
+        let mut region = open_write(&path);
+        region.write_chunk_raw(0, 0, &raw_chunk(vec![1])).unwrap();
+
+        // 作れないものは確かめない
+        if !place_special(kind, &path) {
+            continue;
+        }
+
+        let (code, mut region) =
+            without_blocking(move || (code_of(region.flush()), region));
+        assert_eq!(Some(ErrorCode::Io), code, "{kind}");
+
+        // 取り除けば書き出せる
+        remove_special(&path);
+        region.close().unwrap();
+        assert_eq!(vec![1], read_data(&open_read(&path), 0, 0), "{kind}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn mccが通常のファイルでなければ読むときも書くときもioになる() {
+    // 通常のファイルでない種類を、1つずつ置いて確かめる
+    for kind in SPECIAL_KINDS {
+        let work = WorkDir::new("special-mcc");
+        let path = make_region(&work.path);
+        let external = work.join("c.0.0.mcc");
+        std::fs::remove_file(&external).unwrap();
+
+        // 作れないものは確かめない
+        if !place_special(kind, &external) {
+            continue;
+        }
+
+        // 読み込みは、圧縮されたままでも同じ
+        let target = path.clone();
+        let code = without_blocking(move || code_of(open_read(&target).read_chunk_raw(0, 0)));
+        assert_eq!(Some(ErrorCode::Io), code, "読む {kind}");
+
+        // 外部へ書く、内部へ書く、消す、のどれでも何も変えない
+        let before = std::fs::read(&path).unwrap();
+
+        // .mccを置き換える操作と、消す操作のすべてを確かめる
+        for operation in ["外部へ書く", "内部へ書く", "消す"] {
+            let target = path.clone();
+            let code = without_blocking(move || {
+                let mut region = open_write(&target);
+
+                // 操作ごとに.mccの扱いが違う
+                if operation == "消す" {
+                    assert!(region.delete_chunk(0, 0).unwrap());
+                } else if operation == "内部へ書く" {
+                    region.write_chunk_raw(0, 0, &raw_chunk(vec![1])).unwrap();
+                } else {
+                    region.write_chunk_raw(0, 0, &raw_chunk(external_bytes(2))).unwrap();
+                }
+
+                let code = code_of(region.flush());
+                // 破棄のときに、もう一度書き出さないようにする
+                std::mem::forget(region);
+                code
+            });
+            assert_eq!(Some(ErrorCode::Io), code, "{operation} {kind}");
+            assert_eq!(before, std::fs::read(&path).unwrap(), "{operation} {kind}");
+            assert!(std::fs::symlink_metadata(&external).is_ok(), "{operation} {kind}");
+        }
+
+        remove_special(&external);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Windowsでほかが開いているファイルの置き換え
+// ---------------------------------------------------------------------------
+
+#[cfg(windows)]
+#[test]
+fn 置き換え先が少しの間開かれていてもflushできる() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let work = WorkDir::new("windows-busy");
+    let path = make_region(&work.path);
+    let mut region = open_write(&path);
+    region.write_chunk(2, 0, &sample_chunk(2, 0), ChunkCompression::Zlib).unwrap();
+
+    // 削除を共有せずに開くと、閉じるまで名前の変更で置き換えられない
+    // 共有の指定の1は読み込み、2は書き込み
+    let held = std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&path).unwrap();
+    let probe = work.join("probe");
+    std::fs::write(&probe, []).unwrap();
+    assert!(std::fs::rename(&probe, &path).is_err(), "開いている間は置き換えられないはず");
+    std::fs::remove_file(&probe).unwrap();
+
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(held);
+    });
+    region.flush().unwrap();
+    release.join().unwrap();
+
+    assert_eq!(2, read_x_pos(&open_read(&path), 2, 0));
 }
 
 // ---------------------------------------------------------------------------

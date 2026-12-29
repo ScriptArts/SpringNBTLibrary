@@ -17,7 +17,7 @@ from typing import List, Optional, Sequence, Tuple
 from .._integers import describe
 from ..errors import SpringNbtError
 from ..nbt import NbtCompound, NbtList, NbtLongArray, NbtTag, TagType
-from .bit_storage import BitStorage, _check_bits, _same_content
+from .bit_storage import BitStorage, _check_bits, _check_entry_count, _same_content
 
 __all__ = ["PalettedContainer", "ceil_log2"]
 
@@ -125,11 +125,15 @@ class PalettedContainer:
                  "_modified")
 
     def __init__(self, entry_count: int, min_bits: int) -> None:
+        """
+        :raises SpringNbtError: ``min_bits``が1〜31の外の場合と、
+            ``entry_count``が0〜2147483647の整数でない場合（INVALID_ARGUMENT）
+        """
         _check_bits(min_bits)
         # set / fill / compactで中身が変わったか
         self._modified = False
         self._palette: List[NbtTag] = []
-        self.entry_count = entry_count
+        self.entry_count = _check_entry_count(entry_count)
         self.min_bits = min_bits
         self._storage: Optional[BitStorage] = None
         self._spanning = False
@@ -154,9 +158,14 @@ class PalettedContainer:
 
     @staticmethod
     def filled(value: NbtTag, entry_count: int, min_bits: int) -> "PalettedContainer":
-        """単一の値で埋めたコンテナを作る"""
+        """単一の値で埋めたコンテナを作る
+        渡したタグは複製して持つので、あとで書き換えても中身は変わらない
+
+        :raises SpringNbtError: ``min_bits``が1〜31の外の場合と、
+            ``entry_count``が0〜2147483647の整数でない場合（INVALID_ARGUMENT）
+        """
         result = PalettedContainer(entry_count, min_bits)
-        result._palette.append(value)
+        result._palette.append(value.copy())
         return result
 
     @staticmethod
@@ -165,7 +174,8 @@ class PalettedContainer:
         """NBTから読み込む
         パレットの要素は複製して持つので、渡したNBTとは何も共有しない
 
-        :raises SpringNbtError: ``min_bits``が1〜31の外の場合（INVALID_ARGUMENT）、
+        :raises SpringNbtError: ``min_bits``が1〜31の外の場合と、
+            ``entry_count``が0〜2147483647の整数でない場合（INVALID_ARGUMENT）、
             パレットが空、dataの長さが合わない、添字がパレット範囲外のいずれか（MALFORMED_DATA）
         """
         result = PalettedContainer._from_nbt_shared(
@@ -180,6 +190,8 @@ class PalettedContainer:
         チャンクは元のNBTを持ち続け、返すときにまとめて複製するので、ここでは複製しない
         """
         _check_bits(min_bits)
+        # 引数の誤りは、NBTの中身より先に知らせる
+        entry_count = _check_entry_count(entry_count)
         palette_tag = nbt.opt_list("palette")
 
         if palette_tag is None or len(palette_tag) == 0:
@@ -303,16 +315,44 @@ class PalettedContainer:
 
     def set(self, index: int, value: NbtTag) -> None:
         """添字の値を書き換える
-        パレットに無ければ追加する
+        パレットに無ければ、渡したタグを複製して追加する
         """
         self._check_index(index)
-        palette_index = self._index_of_or_add(value)
+        palette_length = len(self._palette)
+        palette_index = self._index_of(value)
 
+        # 新しい値は、あとで書き換えられても中身が変わらないように複製して持つ
+        if palette_index is None:
+            palette_index = self._add(value.copy())
+
+        self._put(index, palette_index, palette_length)
+
+    def _set_owned(self, index: int, value: NbtTag) -> None:
+        """呼び出し側がこのあと使わないタグを、複製せずに書き込む（内部用）"""
+        self._check_index(index)
+        palette_length = len(self._palette)
+        palette_index = self._index_of(value)
+
+        # 新しい値はそのまま持つ
+        if palette_index is None:
+            palette_index = self._add(value)
+
+        self._put(index, palette_index, palette_length)
+
+    def _put(self, index: int, palette_index: int, palette_length: int) -> None:
+        """確かめ済みの添字に、パレット内の位置を書き込む（内部用）
+        ``palette_length``は、値を足す前のパレットの長さ
+        """
         # 記憶域が無く、書き込む値も0番目なら何もしなくてよい
         if self._storage is None and palette_index == 0:
             return
 
-        self._ensure_storage()
+        try:
+            self._ensure_storage()
+        except SpringNbtError:
+            # 記憶域を用意できなければ、足した要素を取り除いて元のまま残す
+            del self._palette[palette_length:]
+            raise
 
         # 指す添字が変わらなければ、中身は変わらない
         if self._storage.get(index) == palette_index:
@@ -324,12 +364,20 @@ class PalettedContainer:
     def fill(self, value: NbtTag) -> None:
         """全エントリを1つの値で埋める
         パレットもその1要素だけにする
+        パレットに無い値は、渡したタグを複製して持つ
         """
         # パレットがその値1つだけなら、中身は変わらない
         if len(self._palette) != 1 or self._palette[0] != value:
             self._modified = True
 
-        self._palette = [value]
+        position = self._index_of(value)
+
+        # 持っている値ならその要素を使い続け、新しい値は複製して持つ
+        if position is None:
+            self._palette = [value.copy()]
+        else:
+            self._palette = [self._palette[position]]
+
         self._storage = None
 
     def compact(self) -> None:
@@ -376,15 +424,20 @@ class PalettedContainer:
         else:
             self._storage = rebuilt
 
-    def _index_of_or_add(self, value: NbtTag) -> int:
+    def _index_of(self, value: NbtTag) -> Optional[int]:
         """パレット内の位置を返す
-        無ければ末尾へ追加する
+        無ければNone
         """
         # パレットは高々4096要素なので線形探索で足りる
         for index in range(len(self._palette)):
+            # 同じ値の要素があれば、その位置を使う
             if self._palette[index] == value:
                 return index
 
+        return None
+
+    def _add(self, value: NbtTag) -> int:
+        """パレットの末尾へ足して、その位置を返す"""
         self._palette.append(value)
         return len(self._palette) - 1
 

@@ -2,6 +2,7 @@ package io.github.scriptarts.springnbt.world;
 
 import io.github.scriptarts.springnbt.SpringNbt;
 import io.github.scriptarts.springnbt.SpringNbtException;
+import io.github.scriptarts.springnbt.nbt.Mutf8;
 import io.github.scriptarts.springnbt.nbt.NbtCompound;
 import io.github.scriptarts.springnbt.nbt.NbtString;
 import io.github.scriptarts.springnbt.nbt.NbtTag;
@@ -302,7 +303,8 @@ public final class BlockState {
      *
      * @param dataVersion 書き込み先のチャンクのDataVersion（1519以上）
      * @return NBT
-     * @throws SpringNbtException {@code dataVersion}が1519未満の場合（INVALID_ARGUMENT）
+     * @throws SpringNbtException {@code dataVersion}が1519未満の場合と、
+     * 名前、プロパティ名、値のどれかがMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）
      */
     public NbtTag toNbtForDataVersion(int dataVersion) {
         checkDataVersion(dataVersion);
@@ -324,14 +326,7 @@ public final class BlockState {
 
         NbtCompound result = new NbtCompound();
         result.set("id", new NbtString(name));
-        NbtCompound propertiesTag = new NbtCompound();
-
-        // 名前の昇順で並ぶ
-        for (Map.Entry<String, String> entry : properties.entrySet()) {
-            propertiesTag.set(entry.getKey(), new NbtString(entry.getValue()));
-        }
-
-        result.set("properties", propertiesTag);
+        result.set("properties", propertiesTag());
         return result;
     }
 
@@ -345,14 +340,28 @@ public final class BlockState {
             return result;
         }
 
-        NbtCompound propertiesTag = new NbtCompound();
+        result.set("Properties", propertiesTag());
+        return result;
+    }
+
+    /** プロパティを、名前の昇順のCompoundにする */
+    private NbtCompound propertiesTag() {
+        NbtCompound result = new NbtCompound();
 
         // 名前の昇順で並ぶ
         for (Map.Entry<String, String> entry : properties.entrySet()) {
-            propertiesTag.set(entry.getKey(), new NbtString(entry.getValue()));
+            // 値の長さはNbtStringが調べる
+            int length = Mutf8.byteLength(entry.getKey());
+
+            // Compoundは長いキーも持てるが書き出せないので、ここで止める
+            if (length > Mutf8.MAX_BYTE_LENGTH) {
+                throw SpringNbtException.invalidArgument(
+                        "プロパティ名が長すぎる: MUTF-8で" + length + "バイト (上限" + Mutf8.MAX_BYTE_LENGTH + ")");
+            }
+
+            result.set(entry.getKey(), new NbtString(entry.getValue()));
         }
 
-        result.set("Properties", propertiesTag);
         return result;
     }
 
