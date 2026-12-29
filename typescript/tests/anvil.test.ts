@@ -836,6 +836,16 @@ function canWrite(path: string): boolean {
   }
 }
 
+/** 読み込み用に開けるかを調べる */
+function canRead(path: string): boolean {
+  try {
+    closeSync(openSync(path, "r"));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** ディレクトリにファイルを作れるかを調べる */
 function canCreateIn(directory: string): boolean {
   const probe = join(directory, "probe");
@@ -1453,7 +1463,8 @@ test("RegionFile: 読めない.mccはIO", (context) => {
     const external = join(work, "c.0.0.mcc");
 
     // 権限による制限が効かない環境では確かめられない
-    if (!restrict(external, 0o000, () => !canWrite(external))) {
+    // Windowsでは権限を外しても読めるので、読めなくなったことを確かめる
+    if (!restrict(external, 0o000, () => !canRead(external))) {
       context.skip();
       return;
     }
