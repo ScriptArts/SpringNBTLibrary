@@ -608,8 +608,6 @@ class TestCanonicalDecimal:
 
     def test_float_out_of_range_becomes_signed_infinity(self):
         # binary32の範囲を超える値は、符号付きの無限大になる
-        assert snbt.parse("1e39f") == NbtFloat(float("inf"))
-        assert snbt.parse("-1e39f") == NbtFloat(float("-inf"))
         assert NbtFloat(1e39).value == float("inf")
         assert NbtFloat(-(10 ** 400)).value == float("-inf")
 

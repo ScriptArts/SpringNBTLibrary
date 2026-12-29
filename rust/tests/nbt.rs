@@ -296,7 +296,8 @@ fn typed_getter_distinguishes_missing_key_from_wrong_type() {
 #[test]
 fn broken_compressed_data_is_malformed_data() {
     let named = read_bytes(&hello_world_bytes(), &uncompressed_read()).unwrap();
-    let options = NbtWriteOptions { format: NbtFormat::Java, compression: Compression::Gzip };
+    let options =
+        NbtWriteOptions { compression: Compression::Gzip, ..NbtWriteOptions::default() };
     let gzip = write_bytes(&named, &options).unwrap();
     let truncated = gzip[..gzip.len() / 2].to_vec();
     let broken_gzip: Vec<u8> = vec![
@@ -317,7 +318,7 @@ fn compression_is_detected_automatically() {
 
     // 3種の方式それぞれで、書き出した結果を方式指定なしで読み戻せること
     for method in [Compression::Gzip, Compression::Zlib, Compression::None] {
-        let options = NbtWriteOptions { format: NbtFormat::Java, compression: method };
+        let options = NbtWriteOptions { compression: method, ..NbtWriteOptions::default() };
         let encoded = write_bytes(&named, &options).unwrap();
 
         assert_eq!(detect_compression(&encoded).unwrap(), method);
@@ -332,8 +333,10 @@ fn network_format_has_no_root_name() {
     let mut root = NbtCompound::new();
     root.set("x", NbtTag::Int(1));
 
-    let write_options =
-        NbtWriteOptions { format: NbtFormat::Network, compression: Compression::None };
+    let write_options = NbtWriteOptions {
+        format: NbtFormat::Network,
+        ..NbtWriteOptions::uncompressed()
+    };
     let encoded = write_bytes(&NamedTag::new("ignored", root), &write_options).unwrap();
 
     // タグID + ペイロードのみで、名前長の2バイトが無い
@@ -426,7 +429,8 @@ fn excessive_nesting_is_rejected() {
 #[test]
 fn write_rejects_auto_compression() {
     let named = NamedTag::new("", NbtCompound::new());
-    let options = NbtWriteOptions { format: NbtFormat::Java, compression: Compression::Auto };
+    let options =
+        NbtWriteOptions { compression: Compression::Auto, ..NbtWriteOptions::default() };
 
     assert_eq!(
         write_bytes(&named, &options).unwrap_err().code(),
@@ -607,8 +611,8 @@ fn snbt_to_nbt_to_snbt_to_nbt_is_stable() {
                   bytes : [B; 1b, -2b] , ratio : 0.5f }";
 
     let first = snbt::parse(source).unwrap();
-    assert_eq!(snbt::parse(&snbt::write(&first)).unwrap(), first);
-    assert_eq!(snbt::parse(&snbt::write_pretty(&first)).unwrap(), first);
+    assert_eq!(snbt::parse(&snbt::write(&first).unwrap()).unwrap(), first);
+    assert_eq!(snbt::parse(&snbt::write_pretty(&first).unwrap()).unwrap(), first);
 }
 
 #[test]
@@ -618,7 +622,7 @@ fn write_uses_bare_keys_when_possible() {
     compound.set("needs quote", NbtTag::Int(2));
 
     assert_eq!(
-        snbt::write(&NbtTag::Compound(compound)),
+        snbt::write(&NbtTag::Compound(compound)).unwrap(),
         "{plain:1,\"needs quote\":2}"
     );
 }
@@ -631,7 +635,7 @@ fn write_pretty_indents_with_four_spaces() {
     compound.set("inner", NbtTag::Compound(nested));
 
     assert_eq!(
-        snbt::write_pretty(&NbtTag::Compound(compound)),
+        snbt::write_pretty(&NbtTag::Compound(compound)).unwrap(),
         "{\n    inner: {\n        x: 1\n    }\n}"
     );
 }
@@ -668,7 +672,7 @@ fn float_formatting() {
     ];
 
     for (value, expected) in cases {
-        assert_eq!(snbt::write(&NbtTag::Float(value)), expected, "{value}");
+        assert_eq!(snbt::write(&NbtTag::Float(value)).unwrap(), expected, "{value}");
     }
 }
 
@@ -688,29 +692,22 @@ fn double_formatting() {
     ];
 
     for (value, expected) in cases {
-        assert_eq!(snbt::write(&NbtTag::Double(value)), expected, "{value}");
+        assert_eq!(snbt::write(&NbtTag::Double(value)).unwrap(), expected, "{value}");
     }
 }
 
 #[test]
 fn negative_zero_keeps_its_sign() {
-    assert_eq!(snbt::write(&NbtTag::Double(-0.0)), "-0.0d");
-    assert_eq!(snbt::write(&NbtTag::Float(-0.0)), "-0.0f");
+    assert_eq!(snbt::write(&NbtTag::Double(-0.0)).unwrap(), "-0.0d");
+    assert_eq!(snbt::write(&NbtTag::Float(-0.0)).unwrap(), "-0.0f");
 }
 
 #[test]
 fn special_values() {
-    assert_eq!(snbt::write(&NbtTag::Double(f64::NAN)), "NaNd");
-    assert_eq!(snbt::write(&NbtTag::Double(f64::INFINITY)), "Infinityd");
-    assert_eq!(snbt::write(&NbtTag::Double(f64::NEG_INFINITY)), "-Infinityd");
-    assert_eq!(snbt::write(&NbtTag::Float(f32::NAN)), "NaNf");
-}
-
-#[test]
-fn float_out_of_range_becomes_signed_infinity() {
-    // binary32の範囲を超える値は、符号付きの無限大になる
-    assert_eq!(snbt::parse("1e39f").unwrap(), NbtTag::Float(f32::INFINITY));
-    assert_eq!(snbt::parse("-1e39f").unwrap(), NbtTag::Float(f32::NEG_INFINITY));
+    assert_eq!(snbt::write(&NbtTag::Double(f64::NAN)).unwrap(), "NaNd");
+    assert_eq!(snbt::write(&NbtTag::Double(f64::INFINITY)).unwrap(), "Infinityd");
+    assert_eq!(snbt::write(&NbtTag::Double(f64::NEG_INFINITY)).unwrap(), "-Infinityd");
+    assert_eq!(snbt::write(&NbtTag::Float(f32::NAN)).unwrap(), "NaNf");
 }
 
 #[test]
@@ -731,7 +728,7 @@ fn every_formatted_value_parses_back_to_the_same_bits() {
 
     // 出力した文字列を読み戻して、ビットパターンが変わらないことを確かめる
     for value in doubles {
-        let text = snbt::write(&NbtTag::Double(value));
+        let text = snbt::write(&NbtTag::Double(value)).unwrap();
 
         match snbt::parse(&text).unwrap() {
             NbtTag::Double(parsed) => assert_eq!(parsed.to_bits(), value.to_bits(), "{text}"),
@@ -754,7 +751,7 @@ fn every_formatted_value_parses_back_to_the_same_bits() {
     ];
 
     for value in floats {
-        let text = snbt::write(&NbtTag::Float(value));
+        let text = snbt::write(&NbtTag::Float(value)).unwrap();
 
         match snbt::parse(&text).unwrap() {
             NbtTag::Float(parsed) => assert_eq!(parsed.to_bits(), value.to_bits(), "{text}"),

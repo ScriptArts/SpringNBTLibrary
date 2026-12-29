@@ -14,6 +14,12 @@ namespace SpringNBTLibrary.Nbt;
 internal sealed class NbtBinaryWriter
 {
     private readonly List<byte> buffer = new List<byte>();
+    private readonly int maxDepth;
+
+    internal NbtBinaryWriter(int maxDepth)
+    {
+        this.maxDepth = maxDepth;
+    }
 
     /// <summary>ルートタグを書き出し、結果のバイト列を返す</summary>
     internal byte[] WriteRoot(NamedTag named, NbtFormat format)
@@ -26,12 +32,18 @@ internal sealed class NbtBinaryWriter
             WriteString(named.Name);
         }
 
-        WriteCompoundPayload(named.Tag);
+        WriteCompoundPayload(named.Tag, 1);
         return buffer.ToArray();
     }
 
-    private void WritePayload(NbtTag tag)
+    private void WritePayload(NbtTag tag, int depth)
     {
+        // 読み込みと同じ数え方で、深さの上限を超えるタグは書き出さない
+        if (depth > maxDepth)
+        {
+            throw SpringNbtException.LimitExceeded($"ネストが深すぎる (上限 {maxDepth})");
+        }
+
         switch (tag)
         {
             case NbtByte value:
@@ -60,10 +72,10 @@ internal sealed class NbtBinaryWriter
                 WriteString(value.Value);
                 break;
             case NbtList value:
-                WriteListPayload(value);
+                WriteListPayload(value, depth);
                 break;
             case NbtCompound value:
-                WriteCompoundPayload(value);
+                WriteCompoundPayload(value, depth);
                 break;
             case NbtIntArray value:
                 WriteIntArrayPayload(value.Value);
@@ -76,20 +88,20 @@ internal sealed class NbtBinaryWriter
         }
     }
 
-    private void WriteCompoundPayload(NbtCompound compound)
+    private void WriteCompoundPayload(NbtCompound compound, int depth)
     {
         // 挿入順のまま「タグID + 名前 + ペイロード」を並べる
         foreach (KeyValuePair<string, NbtTag> entry in compound)
         {
             buffer.Add((byte)entry.Value.Type);
             WriteString(entry.Key);
-            WritePayload(entry.Value);
+            WritePayload(entry.Value, depth + 1);
         }
 
         buffer.Add((byte)TagType.End);
     }
 
-    private void WriteListPayload(NbtList list)
+    private void WriteListPayload(NbtList list, int depth)
     {
         buffer.Add((byte)list.ElementType);
         WriteInt32(list.Count);
@@ -97,7 +109,7 @@ internal sealed class NbtBinaryWriter
         // 要素型は共通なので、ペイロードだけを並べる
         foreach (NbtTag item in list)
         {
-            WritePayload(item);
+            WritePayload(item, depth + 1);
         }
     }
 

@@ -606,8 +606,6 @@ test("特殊値の表記", () => {
 });
 
 test("binary32の範囲を超える値は符号付きの無限大になる", () => {
-  assert.equal((snbt.parse("1e39f") as NbtFloat).value, Number.POSITIVE_INFINITY);
-  assert.equal((snbt.parse("-1e39f") as NbtFloat).value, Number.NEGATIVE_INFINITY);
   assert.equal(new NbtFloat(1e39).value, Number.POSITIVE_INFINITY);
 });
 

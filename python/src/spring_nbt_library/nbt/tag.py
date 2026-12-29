@@ -88,6 +88,10 @@ def _join_surrogate_pairs(text: str) -> str:
     他言語は文字列をUTF-16で持つので、対になったサロゲートと補助文字は同じ文字列になる
     Pythonでも同じ文字列として比べられるよう、対になったものだけを合成し、孤立したものは残す
     """
+    # キーのほとんどはASCIIなので、その場合は1文字ずつ調べずに返す
+    if isinstance(text, str) and text.isascii():
+        return text
+
     # サロゲートを含む文字列だけを組み直す
     for character in text:
         if 0xD800 <= ord(character) <= 0xDFFF:
@@ -160,7 +164,10 @@ class _ScalarTag(NbtTag):
 
     def copy(self) -> "NbtTag":
         """このタグの深いコピーを作る"""
-        return type(self)(self._value)
+        # 値は検査済みなので、コンストラクタを通さずに写す
+        result = type(self).__new__(type(self))
+        result._value = self._value
+        return result
 
     def __eq__(self, other) -> bool:
         if type(other) is not type(self):
@@ -286,7 +293,9 @@ class NbtFloat(_ScalarTag):
 
     def copy(self) -> "NbtTag":
         """このタグの深いコピーを作る"""
-        result = NbtFloat(self._value)
+        # 値は検査済みなので、コンストラクタを通さずに写す
+        result = NbtFloat.__new__(NbtFloat)
+        result._value = self._value
         result._bits = self._bits
         return result
 
@@ -384,9 +393,27 @@ class _ArrayTag(NbtTag):
 
         return result
 
+    def _checked_values(self) -> List[int]:
+        """書き出す前に要素の型と範囲を確かめて、配列を返す
+        取り出した配列は後から書き換えられるので、構築時の検査だけでは足りない
+        """
+        values = self._value
+
+        # すべてintで最小値と最大値が範囲内なら、1つずつ調べなくてよい
+        if values and (set(map(type, values)) != {int}
+                       or min(values) < self._minimum or max(values) > self._maximum):
+            # 型か範囲の合わない要素があれば、その値を示してINVALID_ARGUMENTにする
+            for element in values:
+                _check_range(element, self._minimum, self._maximum, self._element_name)
+
+        return values
+
     def copy(self) -> "NbtTag":
         """このタグの深いコピーを作る"""
-        return type(self)(list(self._value))
+        # 要素を検査し直すと大きな配列で遅いので、コンストラクタを通さずに配列だけを複製する
+        result = type(self).__new__(type(self))
+        result._value = list(self._value)
+        return result
 
     def __eq__(self, other) -> bool:
         if type(other) is not type(self):
@@ -471,7 +498,16 @@ class NbtList(NbtTag):
         self._items.append(item)
 
     def insert(self, index: int, item: NbtTag) -> None:
-        """位置を指定して挿入する"""
+        """位置を指定して挿入する
+        負の位置は末尾から数える
+
+        :raises IndexError: 位置が範囲外の場合
+        :raises SpringNbtError: 要素型と一致しない場合
+        """
+        # 要素型を確定させる前に位置を確かめ、失敗したときに状態を変えない
+        if index < -len(self._items) or index > len(self._items):
+            raise IndexError("位置が範囲外: %d" % index)
+
         self._ensure_element_type(item)
         self._items.insert(index, item)
 
@@ -683,10 +719,12 @@ class NbtCompound(NbtTag):
     def copy(self) -> "NbtTag":
         """このタグの深いコピーを作る"""
         copy = NbtCompound()
+        entries = copy._entries
 
         # 挿入順のまま深くコピーする
+        # キーは検査済みなので、setを通さずに入れる
         for key, value in self._entries.items():
-            copy.set(key, value.copy())
+            entries[key] = value.copy()
 
         return copy
 
@@ -731,7 +769,7 @@ class NbtCompound(NbtTag):
         """キーに対応するタグを目的の型として取り出す
         キーが無ければNone、型が違えば例外
         """
-        tag = self._entries.get(key)
+        tag = self._entries.get(_join_surrogate_pairs(key))
 
         if tag is None:
             return None

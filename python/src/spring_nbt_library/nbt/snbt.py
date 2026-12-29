@@ -6,11 +6,14 @@
 
 from __future__ import annotations
 
-import uuid as uuid_module
+import math
+import re
 from typing import Optional
 
 from ..errors import ErrorCode, SpringNbtError
-from . import _recursion, canonical
+from . import _recursion, canonical, mutf8
+from ._float32 import parse_float32
+from ._whitespace import WHITESPACE
 from .tag import (
     NbtByte,
     NbtByteArray,
@@ -36,7 +39,49 @@ _INDENT_UNIT = "    "
 
 _BARE_EXTRA = "_-.+"
 
-_WIDTH_SUFFIXES = "bBsSlLfFdD"
+#: ネストの深さの上限
+#: バイナリの読み込みの既定値と同じ
+_MAX_DEPTH = _recursion.DEFAULT_MAX_DEPTH
+
+#: 特殊な浮動小数点値の綴り
+_SPECIAL_PATTERN = re.compile(r"([+-]?)(Infinity|NaN)([fFdD]?)")
+
+#: 整数の文法
+#: 16進、2進、10進の数字の並びと、型の接尾辞
+#: 数字の並びは、先頭と末尾に``_``を置けない
+_INTEGER_PATTERN = re.compile(
+    r"(?:0[xX]([0-9a-fA-F](?:[0-9a-fA-F_]*[0-9a-fA-F])?)"
+    r"|0[bB]([01](?:[01_]*[01])?)"
+    r"|(0|[1-9](?:[0-9_]*[0-9])?))"
+    r"([uUsS]?[bBsSiIlL])?"
+)
+
+#: 小数の文法で使う数字の並び
+_DIGITS = "[0-9](?:[0-9_]*[0-9])?"
+
+#: 小数の指数部
+_EXPONENT = "[eE][+-]?" + _DIGITS
+
+#: 小数の文法
+#: ``D.D? | .D | D指数 | D幅``で、指数と幅は後ろに続けられる
+_DECIMAL_PATTERN = re.compile(
+    r"{d}\.(?:{d})?(?:{e})?[fFdD]?"
+    r"|\.{d}(?:{e})?[fFdD]?"
+    r"|{d}{e}[fFdD]?"
+    r"|{d}[fFdD]".replace("{d}", _DIGITS).replace("{e}", _EXPONENT)
+)
+
+#: UUIDの1つの部分
+_HEX_PATTERN = re.compile(r"[0-9a-fA-F]+")
+
+#: Unicodeの文字名に使える文字の並び
+_NAME_PATTERN = re.compile(r"[-a-zA-Z0-9 ]+")
+
+#: 接尾辞の文字と、型の幅（ビット数）
+_SUFFIX_BITS = {"b": 8, "s": 16, "i": 32, "l": 64}
+
+#: 型の幅と、整数タグのクラス
+_INTEGER_TAGS = {8: NbtByte, 16: NbtShort, 32: NbtInt, 64: NbtLong}
 
 _ESCAPES = {
     "\\": "\\",
@@ -74,12 +119,14 @@ class _Parser:
     def __init__(self, text: str) -> None:
         self._text = text
         self._position = 0
+        #: 入れ子になっているbool() / uuid()の数
+        self._function_depth = 0
 
     def parse_whole(self) -> NbtTag:
         """入力全体を1つのタグとして読む
         末尾に余りがあればエラーにする
         """
-        value = self._parse_value()
+        value = self._parse_value(1)
         self._skip_whitespace()
 
         # 値の後に余分な文字が残っていたら、書き手の意図と違う解釈をしている
@@ -88,8 +135,12 @@ class _Parser:
 
         return value
 
-    def _parse_value(self) -> NbtTag:
+    def _parse_value(self, depth: int) -> NbtTag:
+        """値を1つ読む
+        深さはバイナリの読み込みと同じく、ルートを1段目として数える
+        """
         self._skip_whitespace()
+        _check_depth(depth)
 
         if self._position >= len(self._text):
             raise self._malformed("値が来るべき位置で入力が尽きた")
@@ -97,17 +148,17 @@ class _Parser:
         character = self._text[self._position]
 
         if character == "{":
-            return self._parse_compound()
+            return self._parse_compound(depth)
 
         if character == "[":
-            return self._parse_list_or_array()
+            return self._parse_list_or_array(depth)
 
         if character in "\"'":
             return NbtString(self._parse_quoted_string())
 
-        return self._parse_unquoted()
+        return self._parse_unquoted(depth, 32)
 
-    def _parse_compound(self) -> NbtCompound:
+    def _parse_compound(self, depth: int) -> NbtCompound:
         self._expect("{")
         compound = NbtCompound()
         self._skip_whitespace()
@@ -129,7 +180,7 @@ class _Parser:
             key = self._parse_key()
             self._skip_whitespace()
             self._expect(":")
-            compound.set(key, self._parse_value())
+            compound.set(key, self._parse_value(depth + 1))
 
             self._skip_whitespace()
             following = self._peek()
@@ -144,22 +195,30 @@ class _Parser:
             else:
                 raise self._malformed("Compound の区切りが不正: '%s'" % following)
 
-    def _parse_list_or_array(self) -> NbtTag:
+    def _parse_list_or_array(self, depth: int) -> NbtTag:
         self._expect("[")
+        after_bracket = self._position
 
         # "[B;"のような型付き配列かどうかを先に判定する
-        if self._position + 1 < len(self._text) and self._text[self._position + 1] == ";":
-            marker = self._text[self._position]
+        # 型の文字の前後には空白を置ける
+        self._skip_whitespace()
+        marker = self._peek_or_empty()
 
-            # [B; [I; [L;は型付き配列の印
-            # ただのListと見分ける
-            if marker in "BIL":
-                self._position += 2
-                return self._parse_typed_array(marker)
+        # 型の文字で始まる場合は、型付き配列かを調べる
+        if marker in ("B", "I", "L"):
+            self._position += 1
+            self._skip_whitespace()
 
-        return self._parse_list()
+            # 後ろに;があれば型付き配列
+            if self._peek_or_empty() == ";":
+                self._position += 1
+                return self._parse_typed_array(marker, depth)
 
-    def _parse_list(self) -> NbtList:
+        # 型付き配列でなければ、角括弧の直後に戻ってListとして読む
+        self._position = after_bracket
+        return self._parse_list(depth)
+
+    def _parse_list(self, depth: int) -> NbtList:
         result = NbtList()
         self._skip_whitespace()
 
@@ -177,7 +236,7 @@ class _Parser:
                 self._position += 1
                 return result
 
-            value = self._parse_value()
+            value = self._parse_value(depth + 1)
 
             # 異種リストはバイナリNBTへ写せないため受理しない
             if result.element_type != TagType.END and result.element_type != value.type:
@@ -200,7 +259,9 @@ class _Parser:
             else:
                 raise self._malformed("リストの区切りが不正: '%s'" % following)
 
-    def _parse_typed_array(self, marker: str) -> NbtTag:
+    def _parse_typed_array(self, marker: str, depth: int) -> NbtTag:
+        # 接尾辞の無い整数は、配列の要素の型で読む
+        element_bits = {"B": 8, "I": 32, "L": 64}[marker]
         values = []
         self._skip_whitespace()
 
@@ -217,7 +278,7 @@ class _Parser:
                     self._position += 1
                     break
 
-                values.append(self._to_integral(self._parse_value()))
+                values.append(self._to_integral(self._parse_array_element(element_bits, depth)))
 
                 self._skip_whitespace()
                 following = self._peek()
@@ -252,6 +313,20 @@ class _Parser:
             if value < minimum or value > maximum:
                 raise self._malformed("%s の要素が範囲外: %d" % (name, value))
 
+    def _parse_array_element(self, element_bits: int, depth: int) -> NbtTag:
+        """型付き配列の要素を1つ読む
+        要素は配列の中に直接並ぶので、深さには数えない
+        """
+        self._skip_whitespace()
+        first = self._peek()
+
+        # 入れ子や文字列は整数にならないので、読み進める前に弾く
+        # ここで読み進めると、深さを数えないまま再帰が続いてしまう
+        if first in ("{", "[", "\"", "'"):
+            raise self._malformed("型付き配列の要素が整数でない: '%s'" % first)
+
+        return self._parse_unquoted(depth, element_bits)
+
     def _to_integral(self, tag: NbtTag) -> int:
         """整数タグから値を取り出す
         整数以外なら例外
@@ -272,6 +347,7 @@ class _Parser:
             if _has_lone_surrogate(quoted):
                 raise self._malformed("Compound のキーが UTF-8 に写せない（孤立サロゲートを含む）")
 
+            _check_key_length(quoted)
             return quoted
 
         bare = self._read_bare_token()
@@ -279,6 +355,7 @@ class _Parser:
         if len(bare) == 0:
             raise self._malformed("Compound のキーが空")
 
+        _check_key_length(bare)
         return bare
 
     def _parse_quoted_string(self) -> str:
@@ -353,25 +430,32 @@ class _Parser:
 
     def _read_named_character(self) -> str:
         """Unicode文字名によるエスケープ``\\N{...}``を読む"""
-        self._expect("{")
-        start = self._position
+        # \\N{名前}の形になっていなければ、壊れた入力とする
+        if self._peek_or_empty() != "{":
+            raise self._malformed("文字名エスケープに '{' が無い")
 
-        # 閉じ波括弧まで名前を読む
-        while self._position < len(self._text) and self._text[self._position] != "}":
-            self._position += 1
+        self._position += 1
+        match = _NAME_PATTERN.match(self._text, self._position)
 
-        if self._position >= len(self._text):
-            raise self._malformed("文字名エスケープが閉じられていない")
+        if match is None:
+            raise self._malformed("文字名エスケープの名前が不正")
 
-        name = self._text[start:self._position]
+        self._position = match.end()
+
+        if self._peek_or_empty() != "}":
+            raise self._malformed("文字名エスケープの名前が不正")
+
         self._position += 1
 
         # 実装間でUnicode文字名の表が揃わないため対応しない（C# / TypeScript / Rustには表が無い）
         raise SpringNbtError(
             ErrorCode.UNSUPPORTED_FEATURE,
-            "文字名によるエスケープには対応していない: \\N{%s}" % name)
+            "文字名によるエスケープには対応していない: \\N{%s}" % match.group())
 
-    def _parse_unquoted(self) -> NbtTag:
+    def _parse_unquoted(self, depth: int, integer_bits: int) -> NbtTag:
+        """引用符なしの値を読む
+        接尾辞の無い整数は``integer_bits``の幅の型で読む
+        """
         token = self._read_bare_token()
 
         if len(token) == 0:
@@ -380,225 +464,224 @@ class _Parser:
         # bool(...) / uuid(...)の関数呼び出し
         self._skip_whitespace()
         if self._peek_or_empty() == "(" and token in ("bool", "uuid"):
-            return self._parse_function(token)
+            return self._parse_function(token, depth)
 
-        if token == "true":
+        # trueとfalseは、ASCIIの大文字と小文字を区別しない
+        lower = token.lower()
+
+        if lower == "true":
             return NbtByte(1)
 
-        if token == "false":
+        if lower == "false":
             return NbtByte(0)
 
-        number = self._try_parse_number(token)
+        special = _parse_special(token)
 
-        if number is not None:
-            return number
+        if special is not None:
+            return special
+
+        # 数字や符号で始まる値は数値として読む
+        # 文法に合わなければ文字列にせずエラーにする
+        if token[0] in "+-.0123456789":
+            return self._parse_number(token, integer_bits)
 
         return NbtString(token)
 
-    def _parse_function(self, name: str) -> NbtTag:
+    def _parse_function(self, name: str, depth: int) -> NbtTag:
         self._expect("(")
-        argument = self._parse_value()
+
+        # 引数の入れ子は値の深さに含めず、関数だけで数える
+        self._function_depth += 1
+        _check_depth(self._function_depth)
         self._skip_whitespace()
+        first = self._peek_or_empty()
+
+        # 引数は数値か文字列だけなので、入れ子は読み進める前に弾く
+        if first in ("{", "["):
+            raise self._malformed("%s()の引数に入れ子は渡せない" % name)
+
+        argument = self._parse_value(depth)
+        self._skip_whitespace()
+
+        # 引数の後ろのカンマは許す
+        if self._peek_or_empty() == ",":
+            self._position += 1
+
         self._expect(")")
+        self._function_depth -= 1
 
         if name == "bool":
-            # 0以外を真とする
-            if self._to_integral(argument) != 0:
-                return NbtByte(1)
-
-            return NbtByte(0)
+            return self._to_boolean(argument)
 
         return self._uuid_to_int_array(argument)
 
+    def _to_boolean(self, argument: NbtTag) -> NbtByte:
+        """``bool()``の結果を作る
+        0以外の数値は1、NaNも1になる
+        """
+        if not isinstance(argument, (NbtByte, NbtShort, NbtInt, NbtLong, NbtFloat, NbtDouble)):
+            raise self._malformed("bool()の引数が数値でない: %s" % argument.type.as_string())
+
+        if argument.value != 0:
+            return NbtByte(1)
+
+        return NbtByte(0)
+
     def _uuid_to_int_array(self, argument: NbtTag) -> NbtIntArray:
+        """``uuid()``の引数をIntArrayへ変換する
+        Minecraftと同じく、5つの16進数字の並びを``-``でつないだ36文字以下の文字列を受け取る
+        """
         if not isinstance(argument, NbtString):
             raise self._malformed("uuid() の引数は文字列でなければならない")
 
-        try:
-            parsed = uuid_module.UUID(argument.value)
-        except ValueError as error:
-            raise self._malformed("UUID として解釈できない: %s" % argument.value) from error
+        source = argument.value
+        parts = source.split("-")
+
+        if len(source) > 36 or len(parts) != 5:
+            raise self._malformed("UUID として解釈できない: %s" % source)
+
+        # 各部分は短くても長くてもよく、下位の桁だけを使う
+        groups = [self._parse_uuid_group(part, source) for part in parts]
+        most = ((groups[0] & 0xFFFFFFFF) << 32) | ((groups[1] & 0xFFFF) << 16) | (groups[2] & 0xFFFF)
+        least = ((groups[3] & 0xFFFF) << 48) | (groups[4] & 0xFFFFFFFFFFFF)
 
         # UUIDを上位から32bitずつ4要素のIntArrayへ写す
-        raw = parsed.bytes
-        values = []
+        values = [most >> 32, most & 0xFFFFFFFF, least >> 32, least & 0xFFFFFFFF]
+        return NbtIntArray([_wrap_unsigned(value, 32) for value in values])
 
-        # UUIDの16バイトを、4バイトずつ4つのi32へ詰める
-        for index in range(4):
-            chunk = int.from_bytes(raw[index * 4:(index * 4) + 4], "big", signed=True)
-            values.append(chunk)
-
-        return NbtIntArray(values)
-
-    def _try_parse_number(self, token: str) -> Optional[NbtTag]:
-        """数値トークンを解釈する
-        数値として読めなければNoneを返す（文字列として扱われる）
+    def _parse_uuid_group(self, part: str, source: str) -> int:
+        """UUIDの1つの部分を16進数として読む
+        2の63乗以上は受け取らない
         """
-        negative = False
-        start = 0
+        if _HEX_PATTERN.fullmatch(part) is None or int(part, 16) > 9223372036854775807:
+            raise self._malformed("UUID として解釈できない: %s" % source)
 
-        # 先頭の符号を取り除き、数字の並びだけを残す
+        return int(part, 16)
+
+    def _parse_number(self, token: str, integer_bits: int) -> NbtTag:
+        """数値の文法に全体が一致すれば値を返し、一致しなければエラーにする"""
+        negative = token[0] == "-"
+        body = token
+
+        # 先頭の符号を外し、数字の並びから読む
         if token[0] in "+-":
-            negative = token[0] == "-"
-            start = 1
+            body = token[1:]
 
-        body = token[start:]
+        integer = _INTEGER_PATTERN.fullmatch(body)
 
-        if len(body) == 0:
-            return None
+        if integer is not None:
+            return self._parse_integer(integer, negative, integer_bits, token)
 
-        width_suffix = ""
-        unsigned_suffix = False
+        if _DECIMAL_PATTERN.fullmatch(body) is None:
+            raise self._malformed("数値として解釈できない: %s" % token)
 
-        is_hex = _is_hex_body(body)
+        return self._parse_decimal(body, negative, token)
 
-        # 幅接尾辞を末尾から剥がす
-        last = body[-1]
+    def _parse_integer(self, match, negative: bool, bits: int, token: str) -> NbtTag:
+        """整数の文法に一致した結果を、型の範囲を調べて読む"""
+        hex_digits, binary_digits, decimal_digits, suffix = match.groups()
+        radix = 10
+        digits = decimal_digits
 
-        # 16進ではb/d/fが数字と紛れるためs/lだけを認める
-        if is_hex:
-            suffix_allowed = last in "sSlL"
-        else:
-            suffix_allowed = last in _WIDTH_SUFFIXES
+        # 一致した数字の並びで基数が決まる
+        if hex_digits is not None:
+            radix = 16
+            digits = hex_digits
+        elif binary_digits is not None:
+            radix = 2
+            digits = binary_digits
 
-        # 末尾1文字が型の印なら切り離す
-        # 符号を除いた本体が1文字だけなら、接尾辞とみなさず剥がさない
-        if suffix_allowed and len(body) >= 2:
-            width_suffix = last.lower()
-            body = body[:-1]
+        # 符号の印が無いとき、10進は符号付き、16進と2進は符号なし
+        unsigned = radix != 10
 
-            # 符号接尾辞u / sは幅接尾辞の手前に置かれる
-            if len(body) >= 2:
-                sign_char = body[-1]
+        # 接尾辞は型の1文字か、符号の印と型の2文字
+        if suffix is not None:
+            bits = _SUFFIX_BITS[suffix[-1].lower()]
 
-                # u / Uは符号なしの印
-                # 1.21.5以降の拡張構文
-                if sign_char in "uU":
-                    unsigned_suffix = True
-                    body = body[:-1]
-                elif sign_char in "sS":
-                    body = body[:-1]
+            # 2文字の接尾辞は、1文字目が符号の印
+            if len(suffix) == 2:
+                unsigned = suffix[0].lower() == "u"
 
-        body = body.replace("_", "")
+        magnitude = self._read_magnitude(digits, radix, token)
 
-        if len(body) == 0:
-            return None
+        if unsigned:
+            # 符号なしの値に-は付けられない
+            if negative:
+                raise self._malformed("符号なしの整数にマイナスは付けられない: %s" % token)
 
-        # 特殊な浮動小数点値
-        if body == "Infinity":
-            return self._make_floating(float("inf"), negative, width_suffix)
+            if magnitude >= 1 << bits:
+                raise self._malformed("符号なし整数が範囲外: %s" % token)
 
-        if body == "NaN":
-            return self._make_floating(float("nan"), negative, width_suffix)
+            # 同じビット列の符号付きの値へ読み替える
+            return _INTEGER_TAGS[bits](_wrap_unsigned(magnitude, bits))
 
-        if _is_hex_body(body):
-            return self._parse_radix(body[2:], 16, negative, width_suffix, unsigned_suffix)
+        value = magnitude
 
-        if _is_binary_body(body):
-            return self._parse_radix(body[2:], 2, negative, width_suffix, unsigned_suffix)
-
-        looks_floating = "." in body or "e" in body or "E" in body
-
-        # 小数点・指数・f/dの印があれば浮動小数点として読む
-        if looks_floating or width_suffix in ("f", "d"):
-            try:
-                parsed = float(body)
-            except ValueError:
-                return None
-
-            return self._make_floating(parsed, negative, width_suffix)
-
-        return self._parse_radix(body, 10, negative, width_suffix, unsigned_suffix)
-
-    def _make_floating(self, value: float, negative: bool, width_suffix: str) -> NbtTag:
-        # 符号を戻してから型ごとの範囲に収める
+        # 負の値は、絶対値の符号を反転して作る
         if negative:
-            signed = -value
-        else:
-            signed = value
+            value = -magnitude
 
-        if width_suffix == "f":
-            return NbtFloat(signed)
+        limit = 1 << (bits - 1)
 
-        # 接尾辞なしの小数はDouble
-        if width_suffix in ("", "d"):
-            return NbtDouble(signed)
+        if value < -limit or value >= limit:
+            raise self._malformed("整数が範囲外: %s" % token)
 
-        raise self._malformed("小数に整数の接尾辞 '%s' は付けられない" % width_suffix)
+        return _INTEGER_TAGS[bits](value)
 
-    def _parse_radix(self, digits: str, radix: int, negative: bool,
-                     width_suffix: str, unsigned_suffix: bool) -> Optional[NbtTag]:
-        if len(digits) == 0:
-            return None
+    def _read_magnitude(self, digits: str, radix: int, token: str) -> int:
+        """数字の並びを読み、64bitを超えたらエラーにする"""
+        # 短い並びは、まとめて変換してから範囲を調べる
+        if len(digits) <= 64:
+            magnitude = int(digits.replace("_", ""), radix)
+
+            if magnitude > 0xFFFFFFFFFFFFFFFF:
+                raise self._malformed("整数が大きすぎる: %s" % token)
+
+            return magnitude
 
         magnitude = 0
 
-        # 桁を1つずつ積み上げる
+        # 桁を1つずつ積み上げ、64bitを超えたところで打ち切る
         for character in digits:
-            digit = _hex_digit_value(character)
+            if character == "_":
+                continue
 
-            if digit < 0 or digit >= radix:
-                return None
+            magnitude = (magnitude * radix) + _hex_digit_value(character)
 
-            magnitude = (magnitude * radix) + digit
-
-        return self._make_integral(magnitude, negative, width_suffix, unsigned_suffix)
-
-    def _make_integral(self, magnitude: int, negative: bool,
-                       width_suffix: str, unsigned_suffix: bool) -> NbtTag:
-        if unsigned_suffix:
-            # 符号なし指定は、その幅の符号なし最大値までを受け付けて符号付きへ読み替える
-            if width_suffix == "b":
-                return NbtByte(_wrap_unsigned(self._check_unsigned(magnitude, 0xFF), 8))
-
-            if width_suffix == "s":
-                return NbtShort(_wrap_unsigned(self._check_unsigned(magnitude, 0xFFFF), 16))
-
-            if width_suffix == "l":
-                return NbtLong(_wrap_unsigned(
-                    self._check_unsigned(magnitude, 0xFFFFFFFFFFFFFFFF), 64))
-
-            return NbtInt(_wrap_unsigned(self._check_unsigned(magnitude, 0xFFFFFFFF), 32))
-
-        # 符号を戻してから型ごとの範囲に収める
-        if negative:
-            value = -magnitude
-        else:
-            value = magnitude
-
-        if value < -9223372036854775808 or value > 9223372036854775807:
-            raise self._malformed("整数が 64bit に収まらない: %d" % value)
-
-        if width_suffix == "b":
-            return NbtByte(self._check_range(value, -128, 127, "byte"))
-
-        if width_suffix == "s":
-            return NbtShort(self._check_range(value, -32768, 32767, "short"))
-
-        if width_suffix == "l":
-            return NbtLong(value)
-
-        if width_suffix == "f":
-            return NbtFloat(float(value))
-
-        if width_suffix == "d":
-            return NbtDouble(float(value))
-
-        # 接尾辞なしの整数はInt
-        # 暗黙にLongへ格上げしない
-        return NbtInt(self._check_range(value, -2147483648, 2147483647, "int"))
-
-    def _check_unsigned(self, magnitude: int, maximum: int) -> int:
-        if magnitude > maximum:
-            raise self._malformed("符号なし整数が範囲外: %d (上限 %d)" % (magnitude, maximum))
+            if magnitude > 0xFFFFFFFFFFFFFFFF:
+                raise self._malformed("整数が大きすぎる: %s" % token)
 
         return magnitude
 
-    def _check_range(self, value: int, minimum: int, maximum: int, type_name: str) -> int:
-        if value < minimum or value > maximum:
-            raise self._malformed("%s の範囲外: %d" % (type_name, value))
+    def _parse_decimal(self, body: str, negative: bool, token: str) -> NbtTag:
+        """小数の文法に一致した並びを読む"""
+        digits = body
+        width = ""
 
-        return value
+        # 末尾のfとdは型の接尾辞
+        if body[-1] in "fFdD":
+            width = body[-1].lower()
+            digits = body[:-1]
+
+        digits = digits.replace("_", "")
+
+        # Floatは10進の値から直接binary32へ丸める
+        if width == "f":
+            value = parse_float32(digits)
+        else:
+            value = float(digits)
+
+        if not math.isfinite(value):
+            raise self._malformed("小数が大きすぎる: %s" % token)
+
+        # 符号は丸めた後で付ける
+        if negative:
+            value = -value
+
+        if width == "f":
+            return NbtFloat(value)
+
+        return NbtDouble(value)
 
     def _read_bare_token(self) -> str:
         start = self._position
@@ -611,7 +694,7 @@ class _Parser:
 
     def _skip_whitespace(self) -> None:
         # 空白・改行・タブを読み飛ばす
-        while self._position < len(self._text) and self._text[self._position].isspace():
+        while self._position < len(self._text) and self._text[self._position] in WHITESPACE:
             self._position += 1
 
     def _peek(self) -> str:
@@ -645,20 +728,54 @@ class _Parser:
         return SpringNbtError.malformed("SNBT (%d 文字目): %s" % (self._position, message))
 
 
-def _is_hex_body(body: str) -> bool:
-    return len(body) > 2 and body[0] == "0" and body[1] in "xX"
+def _check_depth(depth: int) -> None:
+    """深さが上限を超えていたらエラー
+    再帰上限に達する前に止める
+    """
+    if depth > _MAX_DEPTH:
+        raise SpringNbtError.limit_exceeded("SNBTのネストが深すぎる (上限 %d)" % _MAX_DEPTH)
 
 
-def _is_binary_body(body: str) -> bool:
-    if not (len(body) > 2 and body[0] == "0" and body[1] in "bB"):
-        return False
+def _check_key_length(key: str) -> None:
+    """バイナリNBTに書けない長さのキーは、解析の時点で弾く
+    文字列の値は:class:`NbtString`が同じ検査をする
+    """
+    # 1文字は最大6バイトなので、短いキーは数えなくてよい
+    if len(key) <= mutf8.MAX_BYTE_LENGTH // 6:
+        return
 
-    # 2進リテラルの本体は0と1だけ
-    for character in body[2:]:
-        if character not in "01":
-            return False
+    if mutf8.byte_length(key) > mutf8.MAX_BYTE_LENGTH:
+        raise SpringNbtError.invalid_argument("キーが長すぎる: MUTF-8で%dバイトを超える" % mutf8.MAX_BYTE_LENGTH)
 
-    return True
+
+def _parse_special(token: str) -> Optional[NbtTag]:
+    """``Infinity``と``NaN``を読む
+    特殊値の綴りでなければNoneを返す
+    """
+    # ほとんどの値は、正規表現にかけるまでもなく特殊値でないと分かる
+    if "NaN" not in token and "Infinity" not in token:
+        return None
+
+    match = _SPECIAL_PATTERN.fullmatch(token)
+
+    if match is None:
+        return None
+
+    sign, body, width = match.groups()
+    value = float("nan")
+
+    # NaNは符号を付けず、決まったビット列のまま使う
+    if body == "Infinity":
+        value = float("inf")
+
+        # -Infinityは負の無限大
+        if sign == "-":
+            value = float("-inf")
+
+    if width in ("f", "F"):
+        return NbtFloat(value)
+
+    return NbtDouble(value)
 
 
 def _hex_digit_value(character: str) -> int:
@@ -687,7 +804,7 @@ def _wrap_unsigned(magnitude: int, bits: int) -> int:
 def parse(text: str) -> NbtTag:
     """SNBT文字列をタグへ変換する"""
     # Pythonは既定の再帰上限が仕様の深さ上限に届かないため、ここで引き上げる
-    with _recursion.guard(_recursion.DEFAULT_MAX_DEPTH, "SNBT のネストが深すぎる"):
+    with _recursion.guard(_recursion.DEFAULT_MAX_DEPTH, "SNBTのネストが深すぎる"):
         return _Parser(text).parse_whole()
 
 
@@ -707,11 +824,14 @@ def parse_compound(text: str) -> NbtCompound:
 
 
 def write(tag: NbtTag) -> str:
-    """タグを1行のSNBTへ変換する"""
+    """タグを1行のSNBTへ変換する
+
+    :raises SpringNbtError: ネストが512段を超える場合（LIMIT_EXCEEDED）
+    """
     parts = []
 
-    with _recursion.guard(_recursion.DEFAULT_MAX_DEPTH, "SNBT のネストが深すぎる"):
-        _write_tag(parts, tag, -1)
+    with _recursion.guard(_recursion.DEFAULT_MAX_DEPTH, "SNBTのネストが深すぎる"):
+        _write_tag(parts, tag, -1, 1)
 
     return "".join(parts)
 
@@ -719,19 +839,27 @@ def write(tag: NbtTag) -> str:
 def write_pretty(tag: NbtTag) -> str:
     """タグを整形したSNBTへ変換する
     インデントは空白4個
+
+    :raises SpringNbtError: ネストが512段を超える場合（LIMIT_EXCEEDED）
     """
     parts = []
 
-    with _recursion.guard(_recursion.DEFAULT_MAX_DEPTH, "SNBT のネストが深すぎる"):
-        _write_tag(parts, tag, 0)
+    with _recursion.guard(_recursion.DEFAULT_MAX_DEPTH, "SNBTのネストが深すぎる"):
+        _write_tag(parts, tag, 0, 1)
 
     return "".join(parts)
 
 
-def _write_tag(parts, tag: NbtTag, depth: int) -> None:
+def _write_tag(parts, tag: NbtTag, depth: int, level: int) -> None:
     """タグを書き出す
     ``depth``が負なら1行、0以上なら整形して出力する
+    ``level``はルートを1とする入れ子の段数で、解析と同じ上限を当てる
     """
+    # 全部のタグで呼ぶと遅くなるため、超えた場合だけ関数を呼ぶ
+    if level > _MAX_DEPTH:
+        _check_depth(level)
+
+    # タグの型ごとに書き方を変える
     if isinstance(tag, NbtByte):
         parts.append("%db" % tag.value)
     elif isinstance(tag, NbtShort):
@@ -747,20 +875,20 @@ def _write_tag(parts, tag: NbtTag, depth: int) -> None:
     elif isinstance(tag, NbtString):
         parts.append(_quote_string(tag.value))
     elif isinstance(tag, NbtByteArray):
-        _write_typed_array(parts, "B", tag.value, "B")
+        _write_typed_array(parts, "B", tag._checked_values(), "B")
     elif isinstance(tag, NbtIntArray):
-        _write_typed_array(parts, "I", tag.value, "")
+        _write_typed_array(parts, "I", tag._checked_values(), "")
     elif isinstance(tag, NbtLongArray):
-        _write_typed_array(parts, "L", tag.value, "L")
+        _write_typed_array(parts, "L", tag._checked_values(), "L")
     elif isinstance(tag, NbtList):
-        _write_list(parts, tag, depth)
+        _write_list(parts, tag, depth, level)
     elif isinstance(tag, NbtCompound):
-        _write_compound(parts, tag, depth)
+        _write_compound(parts, tag, depth, level)
     else:
         raise SpringNbtError.unexpected_tag_type("SNBT へ書けないタグ: %s" % tag.type.as_string())
 
 
-def _write_compound(parts, compound: NbtCompound, depth: int) -> None:
+def _write_compound(parts, compound: NbtCompound, depth: int, level: int) -> None:
     # 空のcompoundは改行もインデントも入れず{}と書く
     if len(compound) == 0:
         parts.append("{}")
@@ -784,13 +912,13 @@ def _write_compound(parts, compound: NbtCompound, depth: int) -> None:
         if depth >= 0:
             parts.append(" ")
 
-        _write_tag(parts, value, _next_depth(depth))
+        _write_tag(parts, value, _next_depth(depth), level + 1)
 
     _append_separator(parts, depth)
     parts.append("}")
 
 
-def _write_list(parts, value: NbtList, depth: int) -> None:
+def _write_list(parts, value: NbtList, depth: int, level: int) -> None:
     # 空のリストは改行もインデントも入れず[]と書く
     if len(value) == 0:
         parts.append("[]")
@@ -807,7 +935,7 @@ def _write_list(parts, value: NbtList, depth: int) -> None:
 
         first = False
         _append_separator(parts, _next_depth(depth))
-        _write_tag(parts, item, _next_depth(depth))
+        _write_tag(parts, item, _next_depth(depth), level + 1)
 
     _append_separator(parts, depth)
     parts.append("]")

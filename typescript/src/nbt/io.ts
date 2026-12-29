@@ -3,15 +3,10 @@
  */
 
 import { readFileSync, writeFileSync } from "node:fs";
-import {
-  deflateSync,
-  gunzipSync,
-  gzipSync,
-  inflateSync,
-  constants as zlibConstants,
-} from "node:zlib";
+import { deflateSync, gzipSync, constants as zlibConstants } from "node:zlib";
 
 import { ErrorCode, SpringNbtError } from "../errors.js";
+import { gunzip, unzlib } from "./_inflate.js";
 import * as mutf8 from "./mutf8.js";
 import {
   NbtByte,
@@ -97,6 +92,7 @@ export interface NbtReadOptions {
   maxDepth?: number;
   /**
    * 展開後の総バイト数の上限
+   * 圧縮されたデータを展開するときだけ調べる
    * 負値なら無制限
    * 既定は-1
    */
@@ -115,6 +111,12 @@ export interface NbtWriteOptions {
    * 既定は{@link Compression.Gzip}
    */
   compression?: Compression;
+  /**
+   * ネストの深さ上限
+   * これより深いデータは書き出さない
+   * 既定は512
+   */
+  maxDepth?: number;
 }
 
 /**
@@ -465,6 +467,11 @@ function requireUtf8Representable(text: string, role: string): string {
 class Writer {
   #chunks: Uint8Array[] = [];
   #scratch = new DataView(new ArrayBuffer(8));
+  readonly #maxDepth: number;
+
+  constructor(maxDepth: number) {
+    this.#maxDepth = maxDepth;
+  }
 
   /**
    * ルートタグを1つ書き出す
@@ -478,11 +485,16 @@ class Writer {
       this.#writeString(named.name);
     }
 
-    this.#writeCompoundPayload(named.tag);
+    this.#writeCompoundPayload(named.tag, 1);
     return this.#concat();
   }
 
-  #writePayload(tag: NbtTag): void {
+  #writePayload(tag: NbtTag, depth: number): void {
+    // 読み込みと同じ数え方で、深さの上限を超えるタグは書き出さない
+    if (depth > this.#maxDepth) {
+      throw SpringNbtError.limitExceeded(`ネストが深すぎる (上限 ${this.#maxDepth})`);
+    }
+
     switch (tag.type) {
       case TagType.Byte:
         this.#pushByte(tag.value & 0xff);
@@ -511,10 +523,10 @@ class Writer {
         this.#writeString(tag.value);
         break;
       case TagType.List:
-        this.#writeListPayload(tag);
+        this.#writeListPayload(tag, depth);
         break;
       case TagType.Compound:
-        this.#writeCompoundPayload(tag);
+        this.#writeCompoundPayload(tag, depth);
         break;
       case TagType.IntArray:
         this.#writeScalar(4, (view) => view.setInt32(0, tag.value.length, false));
@@ -539,24 +551,24 @@ class Writer {
     }
   }
 
-  #writeCompoundPayload(compound: NbtCompound): void {
+  #writeCompoundPayload(compound: NbtCompound, depth: number): void {
     // 挿入順のまま「タグID + 名前 + ペイロード」を並べる
     for (const [key, value] of compound.entries()) {
       this.#pushByte(value.type);
       this.#writeString(key);
-      this.#writePayload(value);
+      this.#writePayload(value, depth + 1);
     }
 
     this.#pushByte(TagType.End);
   }
 
-  #writeListPayload(list: NbtList): void {
+  #writeListPayload(list: NbtList, depth: number): void {
     this.#pushByte(list.elementType);
     this.#writeScalar(4, (view) => view.setInt32(0, list.size, false));
 
     // 要素型は共通なので、ペイロードだけを並べる
     for (const item of list) {
-      this.#writePayload(item);
+      this.#writePayload(item, depth + 1);
     }
   }
 
@@ -652,35 +664,22 @@ function decompress(bytes: Uint8Array, options: Required<NbtReadOptions>): Uint8
     method = options.compression;
   }
 
+  // 無圧縮の入力はそのまま使う
+  // 展開後のサイズ上限は圧縮されたデータにだけ当てる
   if (method === Compression.None) {
     return bytes;
   }
 
-  let plain: Uint8Array;
-  try {
-    if (method === Compression.Gzip) {
-      plain = new Uint8Array(gunzipSync(bytes));
-    } else if (method === Compression.Zlib) {
-      plain = new Uint8Array(inflateSync(bytes));
-    } else {
-      throw SpringNbtError.invalidArgument(`展開できない圧縮方式: ${method}`);
-    }
-  } catch (error) {
-    if (error instanceof SpringNbtError) {
-      throw error;
-    }
-
-    throw new SpringNbtError(ErrorCode.MalformedData, "圧縮データを展開できない", { cause: error });
+  // 方式ごとに、上限を調べながら展開する
+  if (method === Compression.Gzip) {
+    return gunzip(bytes, options.maxDecompressedSize);
   }
 
-  // 展開後のサイズ上限を確認する
-  if (options.maxDecompressedSize >= 0 && plain.length > options.maxDecompressedSize) {
-    throw SpringNbtError.limitExceeded(
-      `展開後のサイズが上限 ${options.maxDecompressedSize} バイトを超えた`,
-    );
+  if (method === Compression.Zlib) {
+    return unzlib(bytes, options.maxDecompressedSize);
   }
 
-  return plain;
+  throw SpringNbtError.invalidArgument(`展開できない圧縮方式: ${method}`);
 }
 
 function compress(plain: Uint8Array, method: Compression): Uint8Array {
@@ -741,6 +740,7 @@ function fillWriteOptions(options?: NbtWriteOptions): Required<NbtWriteOptions> 
   const filled: Required<NbtWriteOptions> = {
     format: NbtFormat.Java,
     compression: Compression.Gzip,
+    maxDepth: DEFAULT_MAX_DEPTH,
   };
 
   if (options === undefined) {
@@ -754,6 +754,10 @@ function fillWriteOptions(options?: NbtWriteOptions): Required<NbtWriteOptions> 
 
   if (options.compression !== undefined) {
     filled.compression = options.compression;
+  }
+
+  if (options.maxDepth !== undefined) {
+    filled.maxDepth = options.maxDepth;
   }
 
   return filled;
@@ -857,7 +861,7 @@ export function writeBytes(named: NamedTag, options?: NbtWriteOptions): Uint8Arr
     throw SpringNbtError.invalidArgument("書き込みで Compression.Auto は指定できない");
   }
 
-  const plain = new Writer().writeRoot(named, effective.format);
+  const plain = new Writer(effective.maxDepth).writeRoot(named, effective.format);
   return compress(plain, effective.compression);
 }
 

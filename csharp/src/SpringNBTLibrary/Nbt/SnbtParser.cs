@@ -8,8 +8,19 @@ namespace SpringNBTLibrary.Nbt;
 /// </summary>
 internal sealed class SnbtParser
 {
+    /// <summary>ネストの深さの上限
+    /// バイナリの読み込みの既定値と同じ</summary>
+    internal const int MaxDepth = 512;
+
+    /// <summary>.NETの小数の解析へそのまま渡せる指数の絶対値の上限
+    /// これを超える指数は解析の側で別の値に置き換えられる</summary>
+    private const int MaxNativeExponent = 1000;
+
     private readonly string text;
     private int position;
+
+    /// <summary>入れ子になっているbool() / uuid()の数</summary>
+    private int functionDepth;
 
     internal SnbtParser(string text)
     {
@@ -21,7 +32,7 @@ internal sealed class SnbtParser
     /// 末尾に余りがあれば例外</summary>
     internal NbtTag ParseWhole()
     {
-        NbtTag value = ParseValue();
+        NbtTag value = ParseValue(1);
         SkipWhitespace();
 
         // 値の後に余分な文字が残っていたら、書き手の意図と違う解釈をしている
@@ -33,9 +44,12 @@ internal sealed class SnbtParser
         return value;
     }
 
-    private NbtTag ParseValue()
+    /// <summary>値を1つ読む
+    /// 深さはバイナリの読み込みと同じく、ルートを1段目として数える</summary>
+    private NbtTag ParseValue(int depth)
     {
         SkipWhitespace();
+        CheckDepth(depth);
 
         if (position >= text.Length)
         {
@@ -46,12 +60,12 @@ internal sealed class SnbtParser
 
         if (c == '{')
         {
-            return ParseCompound();
+            return ParseCompound(depth);
         }
 
         if (c == '[')
         {
-            return ParseListOrArray();
+            return ParseListOrArray(depth);
         }
 
         if (c == '"' || c == '\'')
@@ -59,10 +73,20 @@ internal sealed class SnbtParser
             return new NbtString(ParseQuotedString());
         }
 
-        return ParseUnquoted();
+        return ParseUnquoted(depth, TagType.Int);
     }
 
-    private NbtCompound ParseCompound()
+    /// <summary>深さが上限を超えていたら例外
+    /// 再帰でスタックが尽きる前に止める</summary>
+    internal static void CheckDepth(int depth)
+    {
+        if (depth > MaxDepth)
+        {
+            throw SpringNbtException.LimitExceeded($"SNBTのネストが深すぎる (上限 {MaxDepth})");
+        }
+    }
+
+    private NbtCompound ParseCompound(int depth)
     {
         Expect('{');
         NbtCompound compound = new NbtCompound();
@@ -90,7 +114,7 @@ internal sealed class SnbtParser
             string key = ParseKey();
             SkipWhitespace();
             Expect(':');
-            NbtTag value = ParseValue();
+            NbtTag value = ParseValue(depth + 1);
             compound.Set(key, value);
 
             SkipWhitespace();
@@ -114,28 +138,36 @@ internal sealed class SnbtParser
         }
     }
 
-    private NbtTag ParseListOrArray()
+    private NbtTag ParseListOrArray(int depth)
     {
         Expect('[');
+        int afterBracket = position;
 
         // "[B;"のような型付き配列かどうかを先に判定する
-        if (position + 1 < text.Length && text[position + 1] == ';')
-        {
-            char marker = text[position];
+        // 型の文字の前後には空白を置ける
+        SkipWhitespace();
+        char marker = PeekOrNul();
 
-            // [B; [I; [L;は型付き配列の印
-            // ただのListと見分ける
-            if (marker == 'B' || marker == 'I' || marker == 'L')
+        // 型の文字で始まる場合は、型付き配列かを調べる
+        if (marker == 'B' || marker == 'I' || marker == 'L')
+        {
+            position += 1;
+            SkipWhitespace();
+
+            // 後ろに;があれば型付き配列
+            if (PeekOrNul() == ';')
             {
-                position += 2;
-                return ParseTypedArray(marker);
+                position += 1;
+                return ParseTypedArray(marker, depth);
             }
         }
 
-        return ParseList();
+        // 型付き配列でなければ、角括弧の直後に戻ってListとして読む
+        position = afterBracket;
+        return ParseList(depth);
     }
 
-    private NbtList ParseList()
+    private NbtList ParseList(int depth)
     {
         NbtList list = new NbtList();
         SkipWhitespace();
@@ -159,7 +191,7 @@ internal sealed class SnbtParser
                 return list;
             }
 
-            NbtTag value = ParseValue();
+            NbtTag value = ParseValue(depth + 1);
 
             // 異種リストはバイナリNBTへ写せないため受理しない
             if (list.ElementType != TagType.End && list.ElementType != value.Type)
@@ -191,8 +223,20 @@ internal sealed class SnbtParser
         }
     }
 
-    private NbtTag ParseTypedArray(char marker)
+    private NbtTag ParseTypedArray(char marker, int depth)
     {
+        TagType elementType = TagType.Int;
+
+        // 接尾辞の無い整数は、配列の要素の型で読む
+        if (marker == 'B')
+        {
+            elementType = TagType.Byte;
+        }
+        else if (marker == 'L')
+        {
+            elementType = TagType.Long;
+        }
+
         List<long> values = new List<long>();
         SkipWhitespace();
 
@@ -215,7 +259,7 @@ internal sealed class SnbtParser
                     break;
                 }
 
-                NbtTag element = ParseValue();
+                NbtTag element = ParseArrayElement(elementType, depth);
                 values.Add(ToIntegral(element));
 
                 SkipWhitespace();
@@ -281,6 +325,23 @@ internal sealed class SnbtParser
         return new NbtLongArray(values.ToArray());
     }
 
+    /// <summary>型付き配列の要素を1つ読む
+    /// 要素は配列の中に直接並ぶので、深さには数えない</summary>
+    private NbtTag ParseArrayElement(TagType elementType, int depth)
+    {
+        SkipWhitespace();
+        char first = Peek();
+
+        // 入れ子や文字列は整数にならないので、読み進める前に弾く
+        // ここで読み進めると、深さを数えないまま再帰が続いてしまう
+        if (first == '{' || first == '[' || first == '"' || first == '\'')
+        {
+            throw Malformed($"型付き配列の要素が整数でない: '{first}'");
+        }
+
+        return ParseUnquoted(depth, elementType);
+    }
+
     /// <summary>整数タグから値を取り出す
     /// 整数以外なら例外</summary>
     private long ToIntegral(NbtTag tag)
@@ -315,6 +376,7 @@ internal sealed class SnbtParser
                 throw Malformed("Compound のキーが UTF-8 に写せない（孤立サロゲートを含む）");
             }
 
+            CheckKeyLength(quoted);
             return quoted;
         }
 
@@ -325,7 +387,25 @@ internal sealed class SnbtParser
             throw Malformed("Compound のキーが空");
         }
 
+        CheckKeyLength(bare);
         return bare;
+    }
+
+    /// <summary>バイナリNBTに書けない長さのキーは、解析の時点で弾く
+    /// 文字列の値は<see cref="NbtString"/>が同じ検査をする</summary>
+    private static void CheckKeyLength(string key)
+    {
+        // 1文字は最大3バイトなので、短いキーは数えなくてよい
+        if (key.Length <= Mutf8.MaxByteLength / 3)
+        {
+            return;
+        }
+
+        if (Mutf8.ByteLength(key) > Mutf8.MaxByteLength)
+        {
+            throw SpringNbtException.InvalidArgument(
+                $"キーが長すぎる: MUTF-8で{Mutf8.MaxByteLength}バイトを超える");
+        }
     }
 
     private string ParseQuotedString()
@@ -469,18 +549,24 @@ internal sealed class SnbtParser
     /// <summary>Unicode文字名によるエスケープ<c>\N{...}</c>を読む</summary>
     private void AppendNamedCharacter(StringBuilder builder)
     {
-        Expect('{');
+        // \N{名前}の形になっていなければ、壊れた入力とする
+        if (PeekOrNul() != '{')
+        {
+            throw Malformed("文字名エスケープに '{' が無い");
+        }
+
+        position += 1;
         int start = position;
 
-        // 閉じ波括弧まで名前を読む
-        while (position < text.Length && text[position] != '}')
+        // 名前に使える文字を読み進める
+        while (position < text.Length && IsNameChar(text[position]))
         {
             position += 1;
         }
 
-        if (position >= text.Length)
+        if (position == start || PeekOrNul() != '}')
         {
-            throw Malformed("文字名エスケープが閉じられていない");
+            throw Malformed("文字名エスケープの名前が不正");
         }
 
         string name = text.Substring(start, position - start);
@@ -493,7 +579,15 @@ internal sealed class SnbtParser
             $"文字名によるエスケープには対応していない: \\N{{{name}}}");
     }
 
-    private NbtTag ParseUnquoted()
+    /// <summary>Unicodeの文字名に使える文字か</summary>
+    private static bool IsNameChar(char c)
+    {
+        return char.IsAsciiLetterOrDigit(c) || c == '-' || c == ' ';
+    }
+
+    /// <summary>引用符なしの値を読む
+    /// 接尾辞の無い整数は<paramref name="integerType"/>で読む</summary>
+    private NbtTag ParseUnquoted(int depth, TagType integerType)
     {
         string token = ReadBareToken();
 
@@ -506,50 +600,102 @@ internal sealed class SnbtParser
         SkipWhitespace();
         if (PeekOrNul() == '(' && (token == "bool" || token == "uuid"))
         {
-            return ParseFunction(token);
+            return ParseFunction(token, depth);
         }
 
-        if (token == "true")
+        // trueとfalseは、ASCIIの大文字と小文字を区別しない
+        if (string.Equals(token, "true", StringComparison.OrdinalIgnoreCase))
         {
             return new NbtByte(1);
         }
 
-        if (token == "false")
+        if (string.Equals(token, "false", StringComparison.OrdinalIgnoreCase))
         {
             return new NbtByte(0);
         }
 
-        NbtTag? number = TryParseNumber(token);
+        NbtTag? special = TryParseSpecial(token);
 
-        if (number is not null)
+        if (special is not null)
         {
-            return number;
+            return special;
+        }
+
+        // 数字や符号で始まる値は数値として読む
+        // 文法に合わなければ文字列にせずエラーにする
+        char head = token[0];
+
+        if (head == '+' || head == '-' || head == '.' || char.IsAsciiDigit(head))
+        {
+            return ParseNumber(token, integerType);
         }
 
         return new NbtString(token);
     }
 
-    private NbtTag ParseFunction(string name)
+    private NbtTag ParseFunction(string name, int depth)
     {
         Expect('(');
-        NbtTag argument = ParseValue();
+
+        // 引数の入れ子は値の深さに含めず、関数だけで数える
+        functionDepth += 1;
+        CheckDepth(functionDepth);
         SkipWhitespace();
+        char first = PeekOrNul();
+
+        // 引数は数値か文字列だけなので、入れ子は読み進める前に弾く
+        if (first == '{' || first == '[')
+        {
+            throw Malformed($"{name}()の引数に入れ子は渡せない");
+        }
+
+        NbtTag argument = ParseValue(depth);
+        SkipWhitespace();
+
+        // 引数の後ろのカンマは許す
+        if (PeekOrNul() == ',')
+        {
+            position += 1;
+        }
+
         Expect(')');
+        functionDepth -= 1;
 
         if (name == "bool")
         {
-            // 0以外を真とする
-            if (ToIntegral(argument) != 0)
-            {
-                return new NbtByte(1);
-            }
-
-            return new NbtByte(0);
+            return ToBoolean(argument);
         }
 
         return UuidToIntArray(argument);
     }
 
+    /// <summary><c>bool()</c>の結果を作る
+    /// 0以外の数値は1、NaNも1になる</summary>
+    private NbtByte ToBoolean(NbtTag argument)
+    {
+        double number = argument switch
+        {
+            NbtByte value => value.Value,
+            NbtShort value => value.Value,
+            NbtInt value => value.Value,
+            NbtLong value => value.Value,
+            NbtFloat value => value.Value,
+            NbtDouble value => value.Value,
+            _ => throw Malformed($"bool()の引数が数値でない: {argument.Type.AsString()}"),
+        };
+
+        if (number != 0)
+        {
+            return new NbtByte(1);
+        }
+
+        return new NbtByte(0);
+    }
+
+    /// <summary>
+    /// <c>uuid()</c>の引数をIntArrayへ変換する
+    /// Minecraftと同じく、5つの16進数字の並びを<c>-</c>でつないだ36文字以下の文字列を受け取る
+    /// </summary>
     private NbtIntArray UuidToIntArray(NbtTag argument)
     {
         if (argument is not NbtString stringTag)
@@ -557,309 +703,531 @@ internal sealed class SnbtParser
             throw Malformed("uuid() の引数は文字列でなければならない");
         }
 
-        if (!Guid.TryParse(stringTag.Value, out Guid guid))
+        string source = stringTag.Value;
+        string[] parts = source.Split('-');
+
+        if (source.Length > 36 || parts.Length != 5)
         {
-            throw Malformed($"UUID として解釈できない: {stringTag.Value}");
+            throw Malformed($"UUID として解釈できない: {source}");
         }
+
+        ulong[] groups = new ulong[5];
+
+        // 各部分は短くても長くてもよく、下位の桁だけを使う
+        for (int i = 0; i < parts.Length; i++)
+        {
+            groups[i] = ParseUuidGroup(parts[i], source);
+        }
+
+        ulong most = ((groups[0] & 0xFFFFFFFFUL) << 32) | ((groups[1] & 0xFFFFUL) << 16) | (groups[2] & 0xFFFFUL);
+        ulong least = ((groups[3] & 0xFFFFUL) << 48) | (groups[4] & 0xFFFFFFFFFFFFUL);
 
         // UUIDを上位から32bitずつ4要素のIntArrayへ写す
-        byte[] bytes = guid.ToByteArray(bigEndian: true);
-        int[] result = new int[4];
-
-        // UUIDの16バイトを、4バイトずつ4つのi32へ詰める
-        for (int i = 0; i < 4; i++)
+        return new NbtIntArray(new[]
         {
-            result[i] = (bytes[i * 4] << 24)
-                | (bytes[(i * 4) + 1] << 16)
-                | (bytes[(i * 4) + 2] << 8)
-                | bytes[(i * 4) + 3];
-        }
-
-        return new NbtIntArray(result);
+            unchecked((int)(most >> 32)),
+            unchecked((int)most),
+            unchecked((int)(least >> 32)),
+            unchecked((int)least),
+        });
     }
 
-    /// <summary>
-    /// 数値トークンを解釈する
-    /// 数値として読めなければnullを返す（文字列として扱われる）
-    /// </summary>
-    private NbtTag? TryParseNumber(string token)
+    /// <summary>UUIDの1つの部分を16進数として読む
+    /// 2の63乗以上は受け取らない</summary>
+    private ulong ParseUuidGroup(string part, string source)
     {
-        bool negative = false;
-        int start = 0;
+        if (part.Length == 0)
+        {
+            throw Malformed($"UUID として解釈できない: {source}");
+        }
 
-        // 先頭の符号を取り除き、数字の並びだけを残す
+        ulong value = 0;
+
+        // 1桁ずつ積み上げ、桁があふれる前に打ち切る
+        foreach (char c in part)
+        {
+            int digit = HexDigitValue(c);
+
+            if (digit < 0 || value > (long.MaxValue - (ulong)digit) / 16)
+            {
+                throw Malformed($"UUID として解釈できない: {source}");
+            }
+
+            value = (value * 16) + (ulong)digit;
+        }
+
+        return value;
+    }
+
+    /// <summary><c>Infinity</c>と<c>NaN</c>を読む
+    /// 特殊値の綴りでなければnullを返す</summary>
+    private static NbtTag? TryParseSpecial(string token)
+    {
+        bool negative = token[0] == '-';
+        int start = 0;
+        int end = token.Length;
+        char width = '\0';
+
+        // 先頭の符号を外す
         if (token[0] == '+' || token[0] == '-')
         {
-            negative = token[0] == '-';
             start = 1;
         }
 
-        string body = token.Substring(start);
+        char last = token[end - 1];
 
-        if (body.Length == 0)
+        // 末尾のfとdは型の接尾辞
+        if (last == 'f' || last == 'F' || last == 'd' || last == 'D')
+        {
+            width = char.ToLowerInvariant(last);
+            end -= 1;
+        }
+
+        if (end <= start)
         {
             return null;
         }
 
-        bool isHex = body.Length > 2 && body[0] == '0' && (body[1] == 'x' || body[1] == 'X');
-        bool isBinary = body.Length > 2 && body[0] == '0' && (body[1] == 'b' || body[1] == 'B')
-            && IsBinaryBody(body.Substring(2));
+        ReadOnlySpan<char> body = token.AsSpan(start, end - start);
 
-        char widthSuffix = '\0';
-        bool unsignedSuffix = false;
-
-        // 幅接尾辞を末尾から剥がす
-        char last = body[body.Length - 1];
-        bool suffixAllowed;
-
-        // 16進ではb/d/fが数字と紛れるためs/lだけを認める
-        if (isHex)
+        // NaNは符号に関わらず、決まったビット列にする
+        if (body.SequenceEqual("NaN"))
         {
-            suffixAllowed = last == 's' || last == 'S' || last == 'l' || last == 'L';
-        }
-        else
-        {
-            suffixAllowed = "bBsSlLfFdD".IndexOf(last) >= 0;
-        }
-
-        // 末尾1文字が型の印なら切り離す
-        // 符号を除いた本体が1文字だけなら、接尾辞とみなさず剥がさない
-        if (suffixAllowed && body.Length >= 2)
-        {
-            widthSuffix = char.ToLowerInvariant(last);
-            body = body.Substring(0, body.Length - 1);
-
-            // 符号接尾辞u / sは幅接尾辞の手前に置かれる
-            if (body.Length >= 2)
+            if (width == 'f')
             {
-                char signChar = body[body.Length - 1];
-
-                // u / Uは符号なしの印
-                // 1.21.5以降の拡張構文
-                if (signChar == 'u' || signChar == 'U')
-                {
-                    unsignedSuffix = true;
-                    body = body.Substring(0, body.Length - 1);
-                }
-                else if (signChar == 's' || signChar == 'S')
-                {
-                    body = body.Substring(0, body.Length - 1);
-                }
+                return new NbtFloat(BitConverter.Int32BitsToSingle(0x7fc00000));
             }
 
-            // 接尾辞を剥がした結果で基数を判定し直す
-            isHex = body.Length > 2 && body[0] == '0' && (body[1] == 'x' || body[1] == 'X');
-            isBinary = body.Length > 2 && body[0] == '0' && (body[1] == 'b' || body[1] == 'B')
-                && IsBinaryBody(body.Substring(2));
+            return new NbtDouble(BitConverter.Int64BitsToDouble(0x7ff8000000000000L));
         }
 
-        body = body.Replace("_", string.Empty);
-
-        if (body.Length == 0)
+        if (!body.SequenceEqual("Infinity"))
         {
             return null;
         }
 
-        // 特殊な浮動小数点値
-        if (body == "Infinity")
-        {
-            return MakeFloating(double.PositiveInfinity, negative, widthSuffix);
-        }
+        double infinity = double.PositiveInfinity;
 
-        if (body == "NaN")
-        {
-            return MakeFloating(double.NaN, negative, widthSuffix);
-        }
-
-        if (isHex)
-        {
-            return ParseRadix(body.Substring(2), 16, negative, widthSuffix, unsignedSuffix);
-        }
-
-        if (isBinary)
-        {
-            return ParseRadix(body.Substring(2), 2, negative, widthSuffix, unsignedSuffix);
-        }
-
-        bool looksFloating = body.IndexOf('.') >= 0 || body.IndexOf('e') >= 0 || body.IndexOf('E') >= 0;
-
-        // 小数点・指数・f/dの印があれば浮動小数点として読む
-        if (looksFloating || widthSuffix == 'f' || widthSuffix == 'd')
-        {
-            if (!double.TryParse(body, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed))
-            {
-                return null;
-            }
-
-            return MakeFloating(parsed, negative, widthSuffix);
-        }
-
-        return ParseRadix(body, 10, negative, widthSuffix, unsignedSuffix);
-    }
-
-    private static bool IsBinaryBody(string body)
-    {
-        if (body.Length == 0)
-        {
-            return false;
-        }
-
-        // 2進リテラルの本体は0と1と桁区切りだけ
-        foreach (char c in body)
-        {
-            if (c != '0' && c != '1' && c != '_')
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private NbtTag MakeFloating(double value, bool negative, char widthSuffix)
-    {
-        double signed;
-
-        // 符号を戻してから型ごとの範囲に収める
+        // -Infinityは負の無限大
         if (negative)
         {
-            signed = -value;
-        }
-        else
-        {
-            signed = value;
+            infinity = double.NegativeInfinity;
         }
 
-        if (widthSuffix == 'f')
+        if (width == 'f')
         {
-            return new NbtFloat((float)signed);
+            return new NbtFloat((float)infinity);
         }
 
-        // 接尾辞なしの小数はDouble
-        if (widthSuffix == '\0' || widthSuffix == 'd')
-        {
-            return new NbtDouble(signed);
-        }
-
-        throw Malformed($"小数に整数の接尾辞 '{widthSuffix}' は付けられない");
+        return new NbtDouble(infinity);
     }
 
-    private NbtTag? ParseRadix(string digits, int radix, bool negative, char widthSuffix, bool unsignedSuffix)
+    /// <summary>数値の文法に全体が一致すれば値を返し、一致しなければ例外にする</summary>
+    private NbtTag ParseNumber(string token, TagType integerType)
     {
-        if (digits.Length == 0)
+        bool negative = token[0] == '-';
+        int start = 0;
+
+        // 先頭の符号を飛ばし、数字の並びから読む
+        if (token[0] == '+' || token[0] == '-')
+        {
+            start = 1;
+        }
+
+        NbtTag? integer = TryParseInteger(token, start, negative, integerType);
+
+        if (integer is not null)
+        {
+            return integer;
+        }
+
+        return ParseDecimal(token, start, negative);
+    }
+
+    /// <summary>
+    /// 整数の文法で読む
+    /// 文法に合わなければnullを返し、合っていて範囲に収まらなければ例外にする
+    /// </summary>
+    private NbtTag? TryParseInteger(string token, int start, bool negative, TagType integerType)
+    {
+        int radix = 10;
+        int digitsStart = start;
+
+        // 0xは16進、後ろに2進の数字がある0bは2進
+        // それ以外の0bは「0にByte接尾辞」
+        if (HasPrefix(token, start, 'x'))
+        {
+            radix = 16;
+            digitsStart = start + 2;
+        }
+        else if (HasPrefix(token, start, 'b')
+            && start + 2 < token.Length && (token[start + 2] == '0' || token[start + 2] == '1'))
+        {
+            radix = 2;
+            digitsStart = start + 2;
+        }
+
+        int digitsEnd = ScanDigits(token, digitsStart, radix);
+
+        if (!IsDigitRun(token, digitsStart, digitsEnd))
         {
             return null;
         }
 
-        ulong magnitude = 0;
-
-        // 桁を1つずつ積み上げる
-        // 桁あふれはその場で検出する
-        foreach (char c in digits)
+        // 10進の整数は、0そのもの以外を0で始められない
+        if (radix == 10 && token[digitsStart] == '0' && digitsEnd - digitsStart > 1)
         {
-            int digit = DigitValue(c, radix);
+            return null;
+        }
 
-            if (digit < 0)
+        char sign = '\0';
+        char width = '\0';
+
+        // 接尾辞は型の1文字か、符号の印と型の2文字
+        if (token.Length - digitsEnd == 1)
+        {
+            width = char.ToLowerInvariant(token[digitsEnd]);
+        }
+        else if (token.Length - digitsEnd == 2)
+        {
+            sign = char.ToLowerInvariant(token[digitsEnd]);
+            width = char.ToLowerInvariant(token[digitsEnd + 1]);
+
+            if (sign != 'u' && sign != 's')
             {
                 return null;
             }
-
-            ulong next = (magnitude * (ulong)radix) + (ulong)digit;
-
-            if (next < magnitude)
-            {
-                throw Malformed($"整数が大きすぎる: {digits}");
-            }
-
-            magnitude = next;
+        }
+        else if (token.Length != digitsEnd)
+        {
+            return null;
         }
 
-        return MakeIntegral(magnitude, negative, widthSuffix, unsignedSuffix);
+        TagType type = integerType;
+
+        // 接尾辞があれば、その型で読む
+        if (width != '\0')
+        {
+            // 接尾辞があれば、その型で読む
+            if (width == 'b')
+            {
+                type = TagType.Byte;
+            }
+            else if (width == 's')
+            {
+                type = TagType.Short;
+            }
+            else if (width == 'i')
+            {
+                type = TagType.Int;
+            }
+            else if (width == 'l')
+            {
+                type = TagType.Long;
+            }
+            else
+            {
+                return null;
+            }
+        }
+
+        // 符号の印が無いとき、10進は符号付き、16進と2進は符号なし
+        bool unsigned = radix != 10;
+
+        // 符号の印があれば、基数の既定より優先する
+        if (sign != '\0')
+        {
+            unsigned = sign == 'u';
+        }
+
+        ulong magnitude = ReadMagnitude(token, digitsStart, digitsEnd, radix);
+        return MakeIntegral(magnitude, negative, unsigned, type);
     }
 
-    private NbtTag MakeIntegral(ulong magnitude, bool negative, char widthSuffix, bool unsignedSuffix)
+    private static bool HasPrefix(string token, int start, char marker)
     {
-        if (unsignedSuffix)
-        {
-            // 符号なし指定は、その幅の符号なし最大値までを受け付けて符号付きへ読み替える
-            switch (widthSuffix)
-            {
-                case 'b':
-                    return new NbtByte(unchecked((sbyte)CheckUnsigned(magnitude, byte.MaxValue)));
-                case 's':
-                    return new NbtShort(unchecked((short)CheckUnsigned(magnitude, ushort.MaxValue)));
-                case 'l':
-                    return new NbtLong(unchecked((long)CheckUnsigned(magnitude, ulong.MaxValue)));
-                default:
-                    return new NbtInt(unchecked((int)CheckUnsigned(magnitude, uint.MaxValue)));
-            }
-        }
-
-        long value = ToSigned(magnitude, negative);
-
-        switch (widthSuffix)
-        {
-            case 'b':
-                return new NbtByte((sbyte)CheckRange(value, sbyte.MinValue, sbyte.MaxValue, "byte"));
-            case 's':
-                return new NbtShort((short)CheckRange(value, short.MinValue, short.MaxValue, "short"));
-            case 'l':
-                return new NbtLong(value);
-            case 'f':
-                return new NbtFloat((float)value);
-            case 'd':
-                return new NbtDouble(value);
-            default:
-                // 接尾辞なしの整数はInt
-                // 暗黙にLongへ格上げしない
-                return new NbtInt((int)CheckRange(value, int.MinValue, int.MaxValue, "int"));
-        }
+        return start + 1 < token.Length && token[start] == '0' && char.ToLowerInvariant(token[start + 1]) == marker;
     }
 
-    private ulong CheckUnsigned(ulong magnitude, ulong max)
+    /// <summary>数字と桁区切りが続く範囲の終わりを返す</summary>
+    private static int ScanDigits(string token, int start, int radix)
     {
-        if (magnitude > max)
+        int index = start;
+
+        // 基数の数字と_を読み進める
+        while (index < token.Length && (token[index] == '_' || DigitValue(token[index], radix) >= 0))
         {
-            throw Malformed($"符号なし整数が範囲外: {magnitude} (上限 {max})");
+            index += 1;
+        }
+
+        return index;
+    }
+
+    /// <summary>空でなく、先頭と末尾が桁区切りでない数字の並びか</summary>
+    private static bool IsDigitRun(string token, int start, int end)
+    {
+        return end > start && token[start] != '_' && token[end - 1] != '_';
+    }
+
+    private ulong ReadMagnitude(string token, int start, int end, int radix)
+    {
+        ulong magnitude = 0;
+
+        // 桁を1つずつ積み上げ、64bitを超える前に打ち切る
+        for (int i = start; i < end; i++)
+        {
+            if (token[i] == '_')
+            {
+                continue;
+            }
+
+            ulong digit = (ulong)DigitValue(token[i], radix);
+
+            if (magnitude > (ulong.MaxValue - digit) / (ulong)radix)
+            {
+                throw Malformed($"整数が大きすぎる: {token}");
+            }
+
+            magnitude = (magnitude * (ulong)radix) + digit;
         }
 
         return magnitude;
     }
 
-    private long ToSigned(ulong magnitude, bool negative)
+    /// <summary>絶対値と符号から、指定した型の整数タグを作る</summary>
+    private NbtTag MakeIntegral(ulong magnitude, bool negative, bool unsigned, TagType type)
     {
-        if (negative)
+        int bits = 64;
+
+        // 型の幅（ビット数）を求める
+        if (type == TagType.Byte)
         {
-            // long.MinValueの絶対値はlongに収まらないため個別に扱う
-            if (magnitude == 9223372036854775808UL)
-            {
-                return long.MinValue;
-            }
-
-            if (magnitude > long.MaxValue)
-            {
-                throw Malformed($"整数が小さすぎる: -{magnitude}");
-            }
-
-            return -(long)magnitude;
+            bits = 8;
+        }
+        else if (type == TagType.Short)
+        {
+            bits = 16;
+        }
+        else if (type == TagType.Int)
+        {
+            bits = 32;
         }
 
-        if (magnitude > long.MaxValue)
+        long value;
+
+        if (unsigned)
         {
-            throw Malformed($"整数が大きすぎる: {magnitude}");
+            // 符号なしの値に-は付けられない
+            if (negative)
+            {
+                throw Malformed($"符号なしの整数にマイナスは付けられない: {magnitude}");
+            }
+
+            if (magnitude > ulong.MaxValue >> (64 - bits))
+            {
+                throw Malformed($"符号なし整数が範囲外: {magnitude}");
+            }
+
+            // 同じビット列の符号付きの値へ読み替える
+            value = unchecked((long)(magnitude << (64 - bits))) >> (64 - bits);
+        }
+        else
+        {
+            ulong limit = 1UL << (bits - 1);
+
+            // 負の側は1つ多く表せる
+            if (magnitude > limit || (!negative && magnitude == limit))
+            {
+                throw Malformed($"整数が範囲外: {magnitude}");
+            }
+
+            // 負の値は、絶対値の符号を反転して作る
+            if (negative)
+            {
+                value = unchecked((long)(0UL - magnitude));
+            }
+            else
+            {
+                value = unchecked((long)magnitude);
+            }
         }
 
-        return (long)magnitude;
+        if (type == TagType.Byte)
+        {
+            return new NbtByte((sbyte)value);
+        }
+
+        if (type == TagType.Short)
+        {
+            return new NbtShort((short)value);
+        }
+
+        if (type == TagType.Int)
+        {
+            return new NbtInt((int)value);
+        }
+
+        return new NbtLong(value);
     }
 
-    private long CheckRange(long value, long min, long max, string typeName)
+    /// <summary>
+    /// 小数の文法で読む
+    /// <c>D.D? | .D | D指数 | D幅</c>（指数と幅は後ろに続けられる）
+    /// </summary>
+    private NbtTag ParseDecimal(string token, int start, bool negative)
     {
-        if (value < min || value > max)
+        int index = ScanDigits(token, start, 10);
+        bool hasWhole = index > start;
+        bool valid = !hasWhole || IsDigitRun(token, start, index);
+        bool hasPoint = false;
+        bool hasFraction = false;
+        bool hasExponent = false;
+        char width = '\0';
+
+        // 小数点と小数部
+        if (index < token.Length && token[index] == '.')
         {
-            throw Malformed($"{typeName} の範囲外: {value}");
+            hasPoint = true;
+            int fractionStart = index + 1;
+            index = ScanDigits(token, fractionStart, 10);
+            hasFraction = index > fractionStart;
+            valid = valid && (!hasFraction || IsDigitRun(token, fractionStart, index));
         }
 
-        return value;
+        // 指数部
+        if (index < token.Length && (token[index] == 'e' || token[index] == 'E'))
+        {
+            hasExponent = true;
+            int exponentStart = index + 1;
+
+            // 指数の符号は数字の前に置ける
+            if (exponentStart < token.Length && (token[exponentStart] == '+' || token[exponentStart] == '-'))
+            {
+                exponentStart += 1;
+            }
+
+            index = ScanDigits(token, exponentStart, 10);
+            valid = valid && IsDigitRun(token, exponentStart, index);
+        }
+
+        int end = index;
+
+        // 型の接尾辞
+        if (index < token.Length && "fFdD".IndexOf(token[index]) >= 0)
+        {
+            width = char.ToLowerInvariant(token[index]);
+            index += 1;
+        }
+
+        bool hasDigits = hasWhole || hasFraction;
+        bool isDecimal = hasPoint || hasExponent || width != '\0';
+
+        if (!valid || !hasDigits || !isDecimal || index != token.Length)
+        {
+            throw Malformed($"数値として解釈できない: {token}");
+        }
+
+        string body = NormalizeExponent(token.Substring(start, end - start).Replace("_", string.Empty));
+
+        // Floatは10進の値から直接binary32へ丸める
+        if (width == 'f')
+        {
+            float single = float.Parse(body, NumberStyles.Float, CultureInfo.InvariantCulture);
+
+            if (float.IsInfinity(single))
+            {
+                throw Malformed($"小数が大きすぎる: {token}");
+            }
+
+            // 符号は丸めた後で付ける
+            if (negative)
+            {
+                single = -single;
+            }
+
+            return new NbtFloat(single);
+        }
+
+        double number = double.Parse(body, NumberStyles.Float, CultureInfo.InvariantCulture);
+
+        if (double.IsInfinity(number))
+        {
+            throw Malformed($"小数が大きすぎる: {token}");
+        }
+
+        // 符号は丸めた後で付ける
+        if (negative)
+        {
+            number = -number;
+        }
+
+        return new NbtDouble(number);
+    }
+
+    /// <summary>指数の絶対値が大きい小数を、<c>0.数字の並びe指数</c>の形に書き直す
+    /// 長い数字の並びと大きい指数が打ち消し合う値を、0や無限大にしないため</summary>
+    private static string NormalizeExponent(string body)
+    {
+        int marker = body.AsSpan().IndexOfAny('e', 'E');
+
+        // 指数が無ければ書き直さない
+        if (marker < 0)
+        {
+            return body;
+        }
+
+        int index = marker + 1;
+        bool negative = body[index] == '-';
+
+        // 指数の符号を飛ばす
+        if (body[index] == '+' || body[index] == '-')
+        {
+            index += 1;
+        }
+
+        long exponent = 0;
+
+        // 桁あふれしないように、十分に大きい値で頭打ちにする
+        for (; index < body.Length; index++)
+        {
+            exponent = Math.Min((exponent * 10) + (body[index] - '0'), 1_000_000_000_000L);
+        }
+
+        // 指数が小さければ、そのまま解析できる
+        if (exponent <= MaxNativeExponent)
+        {
+            return body;
+        }
+
+        // 指数の符号を値に戻す
+        if (negative)
+        {
+            exponent = -exponent;
+        }
+
+        string mantissa = body.Substring(0, marker);
+        int point = mantissa.IndexOf('.', StringComparison.Ordinal);
+
+        // 小数点が無ければ、数字の並びの直後にあるとみなす
+        if (point < 0)
+        {
+            point = mantissa.Length;
+        }
+
+        string digits = mantissa.Replace(".", string.Empty, StringComparison.Ordinal);
+        string significant = digits.TrimStart('0');
+
+        // すべて0なら、指数に関わらず0
+        if (significant.Length == 0)
+        {
+            return "0";
+        }
+
+        // 値は0.significant × 10^scale
+        // 範囲の外まで離れたscaleは、頭打ちにしても0か無限大のまま
+        long scale = point - (digits.Length - significant.Length) + exponent;
+        scale = Math.Clamp(scale, -MaxNativeExponent, MaxNativeExponent);
+        return string.Create(CultureInfo.InvariantCulture, $"0.{significant}e{scale}");
     }
 
     private static int DigitValue(char c, int radix)
@@ -931,10 +1299,58 @@ internal sealed class SnbtParser
     private void SkipWhitespace()
     {
         // 空白・改行・タブを読み飛ばす
-        while (position < text.Length && char.IsWhiteSpace(text[position]))
+        while (position < text.Length && IsWhitespace(text[position]))
         {
             position += 1;
         }
+    }
+
+    /// <summary>
+    /// SNBTと<c>BlockState.Parse</c>で空白とみなす文字か
+    /// 言語の標準の判定は集合が違うため、表を持つ
+    /// </summary>
+    internal static bool IsWhitespace(char c)
+    {
+        // U+0009〜U+000DとU+001C〜U+0020
+        if (c <= ' ')
+        {
+            return (c >= '\t' && c <= '\r') || c >= '\u001C';
+        }
+
+        // 大半の文字はここで空白でないと分かる
+        if (c < '\u1680')
+        {
+            return false;
+        }
+
+        return c == '\u1680'
+            || (c >= '\u2000' && c <= '\u2006')
+            || (c >= '\u2008' && c <= '\u200A')
+            || c == '\u2028'
+            || c == '\u2029'
+            || c == '\u205F'
+            || c == '\u3000';
+    }
+
+    /// <summary>前後の空白を<see cref="IsWhitespace"/>の表で取り除く</summary>
+    internal static string TrimWhitespace(string value)
+    {
+        int start = 0;
+        int end = value.Length;
+
+        // 先頭の空白を飛ばす
+        while (start < end && IsWhitespace(value[start]))
+        {
+            start += 1;
+        }
+
+        // 末尾の空白を削る
+        while (end > start && IsWhitespace(value[end - 1]))
+        {
+            end -= 1;
+        }
+
+        return value.Substring(start, end - start);
     }
 
     private char Peek()

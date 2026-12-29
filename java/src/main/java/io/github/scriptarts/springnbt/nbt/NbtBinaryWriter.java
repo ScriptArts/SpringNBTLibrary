@@ -13,6 +13,11 @@ import java.util.Map;
 final class NbtBinaryWriter {
 
     private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+    private final int maxDepth;
+
+    NbtBinaryWriter(int maxDepth) {
+        this.maxDepth = maxDepth;
+    }
 
     /** ルートタグを書き出し、結果のバイト列を返す */
     byte[] writeRoot(NamedTag named, NbtFormat format) {
@@ -23,11 +28,16 @@ final class NbtBinaryWriter {
             writeString(named.name());
         }
 
-        writeCompoundPayload(named.tag());
+        writeCompoundPayload(named.tag(), 1);
         return buffer.toByteArray();
     }
 
-    private void writePayload(NbtTag tag) {
+    private void writePayload(NbtTag tag, int depth) {
+        // 読み込みと同じ数え方で、深さの上限を超えるタグは書き出さない
+        if (depth > maxDepth) {
+            throw SpringNbtException.limitExceeded("ネストが深すぎる (上限 " + maxDepth + ")");
+        }
+
         switch (tag) {
             case NbtByte value -> buffer.write(value.value());
             case NbtShort value -> writeUnsigned(value.value(), 2);
@@ -38,31 +48,31 @@ final class NbtBinaryWriter {
             case NbtDouble value -> writeUnsigned(Double.doubleToRawLongBits(value.value()), 8);
             case NbtByteArray value -> writeByteArrayPayload(value.value());
             case NbtString value -> writeString(value.value());
-            case NbtList value -> writeListPayload(value);
-            case NbtCompound value -> writeCompoundPayload(value);
+            case NbtList value -> writeListPayload(value, depth);
+            case NbtCompound value -> writeCompoundPayload(value, depth);
             case NbtIntArray value -> writeIntArrayPayload(value.value());
             case NbtLongArray value -> writeLongArrayPayload(value.value());
         }
     }
 
-    private void writeCompoundPayload(NbtCompound compound) {
+    private void writeCompoundPayload(NbtCompound compound, int depth) {
         // 挿入順のまま「タグID + 名前 + ペイロード」を並べる
         for (Map.Entry<String, NbtTag> entry : compound) {
             buffer.write(entry.getValue().type().id());
             writeString(entry.getKey());
-            writePayload(entry.getValue());
+            writePayload(entry.getValue(), depth + 1);
         }
 
         buffer.write(TagType.END.id());
     }
 
-    private void writeListPayload(NbtList list) {
+    private void writeListPayload(NbtList list, int depth) {
         buffer.write(list.elementType().id());
         writeUnsigned(list.size(), 4);
 
         // 要素型は共通なので、ペイロードだけを並べる
         for (NbtTag item : list) {
-            writePayload(item);
+            writePayload(item, depth + 1);
         }
     }
 

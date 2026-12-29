@@ -2,7 +2,7 @@ package io.github.scriptarts.springnbt.nbt;
 
 import io.github.scriptarts.springnbt.ErrorCode;
 import io.github.scriptarts.springnbt.SpringNbtException;
-import java.io.ByteArrayInputStream;
+import io.github.scriptarts.springnbt.internal.Compressions;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -12,11 +12,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.zip.Deflater;
-import java.util.zip.DeflaterOutputStream;
-import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
-import java.util.zip.InflaterInputStream;
 
 /**
  * NBTのファイル・バイト列・ストリームからの読み書き
@@ -224,7 +220,7 @@ public final class NbtIo {
             throw SpringNbtException.invalidArgument("書き込みで Compression.AUTO は指定できない");
         }
 
-        byte[] plain = new NbtBinaryWriter().writeRoot(tag, effective.format());
+        byte[] plain = new NbtBinaryWriter(effective.maxDepth()).writeRoot(tag, effective.format());
         return compress(plain, effective.compression());
     }
 
@@ -297,18 +293,22 @@ public final class NbtIo {
             method = options.compression();
         }
 
+        // 無圧縮の入力はそのまま使う
+        // 展開後のサイズ上限は圧縮されたデータにだけ当てる
         if (method == Compression.NONE) {
             return bytes;
         }
 
-        try (InputStream source = new ByteArrayInputStream(bytes);
-             InputStream decoder = createDecoder(source, method);
-             ByteArrayOutputStream destination = new ByteArrayOutputStream()) {
-            copyWithLimit(decoder, destination, options.maxDecompressedSize());
-            return destination.toByteArray();
-        } catch (IOException error) {
-            throw new SpringNbtException(ErrorCode.MALFORMED_DATA, "圧縮データを展開できない", error);
+        // 方式ごとに、上限を調べながら展開する
+        if (method == Compression.GZIP) {
+            return Compressions.gunzip(bytes, options.maxDecompressedSize());
         }
+
+        if (method == Compression.ZLIB) {
+            return Compressions.unzlib(bytes, options.maxDecompressedSize());
+        }
+
+        throw SpringNbtException.invalidArgument("展開できない圧縮方式: " + method);
     }
 
     /** 指定された方式で圧縮する */
@@ -317,66 +317,23 @@ public final class NbtIo {
             return plain;
         }
 
+        if (method == Compression.ZLIB) {
+            return Compressions.zlib(plain);
+        }
+
+        if (method != Compression.GZIP) {
+            throw SpringNbtException.invalidArgument("圧縮できない方式: " + method);
+        }
+
         try (ByteArrayOutputStream destination = new ByteArrayOutputStream()) {
             // ストリームを閉じてフッタを書かせてからtoByteArrayする必要がある
-            try (OutputStream encoder = createEncoder(destination, method)) {
+            try (OutputStream encoder = new GZIPOutputStream(destination)) {
                 encoder.write(plain);
             }
 
             return destination.toByteArray();
         } catch (IOException error) {
             throw new SpringNbtException(ErrorCode.IO, "圧縮に失敗した", error);
-        }
-    }
-
-    private static InputStream createDecoder(InputStream source, Compression method)
-            throws IOException {
-        if (method == Compression.GZIP) {
-            return new GZIPInputStream(source);
-        }
-
-        if (method == Compression.ZLIB) {
-            return new InflaterInputStream(source);
-        }
-
-        throw SpringNbtException.invalidArgument("展開できない圧縮方式: " + method);
-    }
-
-    private static OutputStream createEncoder(OutputStream destination, Compression method)
-            throws IOException {
-        if (method == Compression.GZIP) {
-            return new GZIPOutputStream(destination);
-        }
-
-        if (method == Compression.ZLIB) {
-            return new DeflaterOutputStream(destination, new Deflater(Deflater.BEST_COMPRESSION));
-        }
-
-        throw SpringNbtException.invalidArgument("圧縮できない方式: " + method);
-    }
-
-    /** 展開後のサイズ上限を見ながらコピーする */
-    private static void copyWithLimit(InputStream source, OutputStream destination, long maxSize)
-            throws IOException {
-        byte[] chunk = new byte[81920];
-        long total = 0;
-
-        // 展開しながら、上限を超えた時点で打ち切る
-        while (true) {
-            int read = source.read(chunk, 0, chunk.length);
-
-            if (read <= 0) {
-                return;
-            }
-
-            total += read;
-
-            if (maxSize >= 0 && total > maxSize) {
-                throw SpringNbtException.limitExceeded(
-                        "展開後のサイズが上限 " + maxSize + " バイトを超えた");
-            }
-
-            destination.write(chunk, 0, read);
         }
     }
 }

@@ -127,6 +127,7 @@ name = "spring-nbt-library"
 version = "0.0.0"
 dependencies = [
  "flate2",
+ "miniz_oxide",
  "serde_json",
 ]
 

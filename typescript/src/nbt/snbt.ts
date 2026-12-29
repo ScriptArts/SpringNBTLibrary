@@ -7,6 +7,8 @@
 
 import { ErrorCode, SpringNbtError } from "../errors.js";
 import * as canonical from "./canonical.js";
+import { parseFloat32 } from "./decimal.js";
+import { MAX_BYTE_LENGTH, byteLength } from "./mutf8.js";
 import {
   NbtByte,
   NbtByteArray,
@@ -25,10 +27,46 @@ import {
   hasLoneSurrogate,
   tagTypeAsString,
 } from "./tag.js";
+import { isWhitespace } from "./whitespace.js";
 
 const INDENT_UNIT = "    ";
 
-const WIDTH_SUFFIXES = "bBsSlLfFdD";
+/**
+ * ネストの深さの上限
+ * バイナリの読み込みの既定値と同じ
+ */
+const MAX_DEPTH = 512;
+
+/** 特殊な浮動小数点値の綴り */
+const SPECIAL_PATTERN = /^([+-]?)(Infinity|NaN)([fFdD]?)$/;
+
+/**
+ * 整数の文法
+ * 16進、2進、10進の数字の並びと、型の接尾辞
+ * 数字の並びは、先頭と末尾に`_`を置けない
+ */
+const INTEGER_PATTERN =
+  /^(?:0[xX]([0-9a-fA-F](?:[0-9a-fA-F_]*[0-9a-fA-F])?)|0[bB]([01](?:[01_]*[01])?)|(0|[1-9](?:[0-9_]*[0-9])?))([uUsS]?[bBsSiIlL])?$/;
+
+/** 小数の文法で使う数字の並び */
+const DIGITS = "[0-9](?:[0-9_]*[0-9])?";
+
+/** 小数の指数部 */
+const EXPONENT = `[eE][+-]?${DIGITS}`;
+
+/**
+ * 小数の文法
+ * `D.D? | .D | D指数 | D幅`で、指数と幅は後ろに続けられる
+ */
+const DECIMAL_PATTERN = new RegExp(
+  `^(?:${DIGITS}\\.(?:${DIGITS})?(?:${EXPONENT})?[fFdD]?` +
+    `|\\.${DIGITS}(?:${EXPONENT})?[fFdD]?` +
+    `|${DIGITS}${EXPONENT}[fFdD]?` +
+    `|${DIGITS}[fFdD])$`,
+);
+
+/** UUIDの1つの部分 */
+const HEX_PATTERN = /^[0-9a-fA-F]+$/;
 
 const SIMPLE_ESCAPES = new Map<string, string>([
   ["\\", "\\"],
@@ -78,25 +116,6 @@ function hexDigitValue(c: string): number {
   return -1;
 }
 
-function isHexBody(body: string): boolean {
-  return body.length > 2 && body[0] === "0" && (body[1] === "x" || body[1] === "X");
-}
-
-function isBinaryBody(body: string): boolean {
-  if (!(body.length > 2 && body[0] === "0" && (body[1] === "b" || body[1] === "B"))) {
-    return false;
-  }
-
-  // 2進リテラルの本体は0と1だけ
-  for (let index = 2; index < body.length; index++) {
-    if (body[index] !== "0" && body[index] !== "1") {
-      return false;
-    }
-  }
-
-  return true;
-}
-
 // ---------------------------------------------------------------------------
 // パーサ
 // ---------------------------------------------------------------------------
@@ -104,6 +123,8 @@ function isBinaryBody(body: string): boolean {
 class Parser {
   readonly #chars: string[];
   #position = 0;
+  /** 入れ子になっているbool() / uuid()の数 */
+  #functionDepth = 0;
 
   constructor(text: string) {
     // サロゲートペアを2コード単位のまま扱うため、コードポイント単位に分けない
@@ -115,7 +136,7 @@ class Parser {
    * 末尾に余りがあればエラーにする
    */
   parseWhole(): NbtTag {
-    const value = this.#parseValue();
+    const value = this.#parseValue(1);
     this.#skipWhitespace();
 
     // 値の後に余分な文字が残っていたら、書き手の意図と違う解釈をしている
@@ -126,8 +147,13 @@ class Parser {
     return value;
   }
 
-  #parseValue(): NbtTag {
+  /**
+   * 値を1つ読む
+   * 深さはバイナリの読み込みと同じく、ルートを1段目として数える
+   */
+  #parseValue(depth: number): NbtTag {
     this.#skipWhitespace();
+    checkDepth(depth);
 
     if (this.#position >= this.#chars.length) {
       throw this.#malformed("値が来るべき位置で入力が尽きた");
@@ -136,21 +162,21 @@ class Parser {
     const c = this.#chars[this.#position];
 
     if (c === "{") {
-      return this.#parseCompound();
+      return this.#parseCompound(depth);
     }
 
     if (c === "[") {
-      return this.#parseListOrArray();
+      return this.#parseListOrArray(depth);
     }
 
     if (c === '"' || c === "'") {
       return new NbtString(this.#parseQuotedString());
     }
 
-    return this.#parseUnquoted();
+    return this.#parseUnquoted(depth, TagType.Int);
   }
 
-  #parseCompound(): NbtCompound {
+  #parseCompound(depth: number): NbtCompound {
     this.#expect("{");
     const compound = new NbtCompound();
     this.#skipWhitespace();
@@ -174,7 +200,7 @@ class Parser {
       const key = this.#parseKey();
       this.#skipWhitespace();
       this.#expect(":");
-      compound.set(key, this.#parseValue());
+      compound.set(key, this.#parseValue(depth + 1));
 
       this.#skipWhitespace();
       const next = this.#peek();
@@ -190,23 +216,32 @@ class Parser {
     }
   }
 
-  #parseListOrArray(): NbtTag {
+  #parseListOrArray(depth: number): NbtTag {
     this.#expect("[");
+    const afterBracket = this.#position;
 
     // "[B;"のような型付き配列かどうかを先に判定する
-    if (this.#position + 1 < this.#chars.length && this.#chars[this.#position + 1] === ";") {
-      const marker = this.#chars[this.#position];
+    // 型の文字の前後には空白を置ける
+    this.#skipWhitespace();
+    const marker = this.#peekOrEmpty();
 
-      if (marker === "B" || marker === "I" || marker === "L") {
-        this.#position += 2;
-        return this.#parseTypedArray(marker);
+    if (marker === "B" || marker === "I" || marker === "L") {
+      this.#position += 1;
+      this.#skipWhitespace();
+
+      // 型の文字の後ろに;があれば型付き配列
+      if (this.#peekOrEmpty() === ";") {
+        this.#position += 1;
+        return this.#parseTypedArray(marker, depth);
       }
     }
 
-    return this.#parseList();
+    // 型付き配列でなければ、角括弧の直後に戻ってListとして読む
+    this.#position = afterBracket;
+    return this.#parseList(depth);
   }
 
-  #parseList(): NbtList {
+  #parseList(depth: number): NbtList {
     const list = new NbtList();
     this.#skipWhitespace();
 
@@ -226,7 +261,7 @@ class Parser {
         return list;
       }
 
-      const value = this.#parseValue();
+      const value = this.#parseValue(depth + 1);
 
       // 異種リストはバイナリNBTへ写せないため受理しない
       if (list.elementType !== TagType.End && list.elementType !== value.type) {
@@ -252,7 +287,16 @@ class Parser {
     }
   }
 
-  #parseTypedArray(marker: string): NbtTag {
+  #parseTypedArray(marker: string, depth: number): NbtTag {
+    let elementType: TagType = TagType.Int;
+
+    // 接尾辞の無い整数は、配列の要素の型で読む
+    if (marker === "B") {
+      elementType = TagType.Byte;
+    } else if (marker === "L") {
+      elementType = TagType.Long;
+    }
+
     const values: bigint[] = [];
     this.#skipWhitespace();
 
@@ -270,7 +314,7 @@ class Parser {
           break;
         }
 
-        values.push(this.#toIntegral(this.#parseValue()));
+        values.push(this.#toIntegral(this.#parseArrayElement(elementType, depth)));
 
         this.#skipWhitespace();
         const next = this.#peek();
@@ -324,6 +368,23 @@ class Parser {
   }
 
   /**
+   * 型付き配列の要素を1つ読む
+   * 要素は配列の中に直接並ぶので、深さには数えない
+   */
+  #parseArrayElement(elementType: TagType, depth: number): NbtTag {
+    this.#skipWhitespace();
+    const first = this.#peek();
+
+    // 入れ子や文字列は整数にならないので、読み進める前に弾く
+    // ここで読み進めると、深さを数えないまま再帰が続いてしまう
+    if (first === "{" || first === "[" || first === '"' || first === "'") {
+      throw this.#malformed(`型付き配列の要素が整数でない: '${first}'`);
+    }
+
+    return this.#parseUnquoted(depth, elementType);
+  }
+
+  /**
    * 整数タグから値を取り出す
    * 整数以外なら例外
    */
@@ -351,6 +412,7 @@ class Parser {
         throw this.#malformed("Compound のキーが UTF-8 に写せない（孤立サロゲートを含む）");
       }
 
+      checkKeyLength(quoted);
       return quoted;
     }
 
@@ -360,6 +422,7 @@ class Parser {
       throw this.#malformed("Compound のキーが空");
     }
 
+    checkKeyLength(bare);
     return bare;
   }
 
@@ -459,14 +522,25 @@ class Parser {
 
   /** Unicode文字名によるエスケープ`\N{...}`を読む */
   #readNamedCharacter(): SpringNbtError {
+    // \N{名前}の形になっていなければ、壊れた入力とする
+    if (this.#peekOrEmpty() !== "{") {
+      return this.#malformed("文字名エスケープに '{' が無い");
+    }
+
+    this.#position += 1;
     const start = this.#position;
 
-    // 閉じ波括弧まで読み飛ばす
-    while (this.#position < this.#chars.length && this.#chars[this.#position] !== "}") {
+    // 名前に使える文字を読み進める
+    while (this.#position < this.#chars.length && /^[-a-zA-Z0-9 ]$/.test(this.#chars[this.#position])) {
       this.#position += 1;
     }
 
+    if (this.#position === start || this.#peekOrEmpty() !== "}") {
+      return this.#malformed("文字名エスケープの名前が不正");
+    }
+
     const name = this.#chars.slice(start, this.#position).join("");
+    this.#position += 1;
 
     // 実装間でUnicode文字名の表が揃わないため対応しない
     return new SpringNbtError(
@@ -475,7 +549,11 @@ class Parser {
     );
   }
 
-  #parseUnquoted(): NbtTag {
+  /**
+   * 引用符なしの値を読む
+   * 接尾辞の無い整数は`integerType`で読む
+   */
+  #parseUnquoted(depth: number, integerType: TagType): NbtTag {
     const token = this.#readBareToken();
 
     if (token.length === 0) {
@@ -485,278 +563,324 @@ class Parser {
     // bool(...) / uuid(...)の関数呼び出し
     this.#skipWhitespace();
     if (this.#peekOrEmpty() === "(" && (token === "bool" || token === "uuid")) {
-      return this.#parseFunction(token);
+      return this.#parseFunction(token, depth);
     }
 
-    if (token === "true") {
+    // trueとfalseは、ASCIIの大文字と小文字を区別しない
+    const lower = token.toLowerCase();
+
+    if (lower === "true") {
       return new NbtByte(1);
     }
 
-    if (token === "false") {
+    if (lower === "false") {
       return new NbtByte(0);
     }
 
-    const number = this.#tryParseNumber(token);
+    const special = parseSpecial(token);
 
-    if (number !== undefined) {
-      return number;
+    if (special !== undefined) {
+      return special;
+    }
+
+    // 数字や符号で始まる値は数値として読む
+    // 文法に合わなければ文字列にせずエラーにする
+    if (/^[-+.0-9]/.test(token)) {
+      return this.#parseNumber(token, integerType);
     }
 
     return new NbtString(token);
   }
 
-  #parseFunction(name: string): NbtTag {
+  #parseFunction(name: string, depth: number): NbtTag {
     this.#expect("(");
-    const argument = this.#parseValue();
+
+    // 引数の入れ子は値の深さに含めず、関数だけで数える
+    this.#functionDepth += 1;
+    checkDepth(this.#functionDepth);
     this.#skipWhitespace();
+    const first = this.#peekOrEmpty();
+
+    // 引数は数値か文字列だけなので、入れ子は読み進める前に弾く
+    if (first === "{" || first === "[") {
+      throw this.#malformed(`${name}()の引数に入れ子は渡せない`);
+    }
+
+    const argument = this.#parseValue(depth);
+    this.#skipWhitespace();
+
+    // 引数の後ろのカンマは許す
+    if (this.#peekOrEmpty() === ",") {
+      this.#position += 1;
+    }
+
     this.#expect(")");
+    this.#functionDepth -= 1;
 
     if (name === "bool") {
-      // 0以外を真とする
-      if (this.#toIntegral(argument) !== 0n) {
-        return new NbtByte(1);
-      }
-
-      return new NbtByte(0);
+      return this.#toBoolean(argument);
     }
 
     return this.#uuidToIntArray(argument);
   }
 
+  /**
+   * `bool()`の結果を作る
+   * 0以外の数値は1、NaNも1になる
+   */
+  #toBoolean(argument: NbtTag): NbtByte {
+    let isZero: boolean;
+
+    if (argument.type === TagType.Long) {
+      isZero = argument.value === 0n;
+    } else if (
+      argument.type === TagType.Byte ||
+      argument.type === TagType.Short ||
+      argument.type === TagType.Int ||
+      argument.type === TagType.Float ||
+      argument.type === TagType.Double
+    ) {
+      isZero = argument.value === 0;
+    } else {
+      throw this.#malformed(`bool()の引数が数値でない: ${tagTypeAsString(argument.type)}`);
+    }
+
+    if (isZero) {
+      return new NbtByte(0);
+    }
+
+    return new NbtByte(1);
+  }
+
+  /**
+   * `uuid()`の引数をIntArrayへ変換する
+   * Minecraftと同じく、5つの16進数字の並びを`-`でつないだ36文字以下の文字列を受け取る
+   */
   #uuidToIntArray(argument: NbtTag): NbtIntArray {
     if (argument.type !== TagType.String) {
       throw this.#malformed("uuid() の引数は文字列でなければならない");
     }
 
-    const hex = argument.value.replaceAll("-", "");
+    const source = argument.value;
+    const parts = source.split("-");
 
-    if (hex.length !== 32 || !/^[0-9a-fA-F]+$/.test(hex)) {
-      throw this.#malformed(`UUID として解釈できない: ${argument.value}`);
+    if (source.length > 36 || parts.length !== 5) {
+      throw this.#malformed(`UUID として解釈できない: ${source}`);
     }
 
-    const result = new Int32Array(4);
+    // 各部分は短くても長くてもよく、下位の桁だけを使う
+    const groups = parts.map((part) => this.#parseUuidGroup(part, source));
+    const most = ((groups[0] & 0xffffffffn) << 32n) | ((groups[1] & 0xffffn) << 16n) | (groups[2] & 0xffffn);
+    const least = ((groups[3] & 0xffffn) << 48n) | (groups[4] & 0xffffffffffffn);
 
     // UUIDを上位から32bitずつ4要素のIntArrayへ写す
-    for (let index = 0; index < 4; index++) {
-      result[index] = Number.parseInt(hex.slice(index * 8, (index + 1) * 8), 16) | 0;
-    }
-
-    return new NbtIntArray(result);
+    return new NbtIntArray(
+      Int32Array.of(
+        Number(BigInt.asIntN(32, most >> 32n)),
+        Number(BigInt.asIntN(32, most)),
+        Number(BigInt.asIntN(32, least >> 32n)),
+        Number(BigInt.asIntN(32, least)),
+      ),
+    );
   }
 
   /**
-   * 数値トークンを解釈する
-   * 数値として読めなければundefinedを返す（文字列として扱われる）
+   * UUIDの1つの部分を16進数として読む
+   * 2の63乗以上は受け取らない
    */
-  #tryParseNumber(token: string): NbtTag | undefined {
-    let negative = false;
-    let start = 0;
+  #parseUuidGroup(part: string, source: string): bigint {
+    if (!HEX_PATTERN.test(part)) {
+      throw this.#malformed(`UUID として解釈できない: ${source}`);
+    }
 
+    const value = BigInt(`0x${part}`);
+
+    if (value > LONG_MAX) {
+      throw this.#malformed(`UUID として解釈できない: ${source}`);
+    }
+
+    return value;
+  }
+
+  /** 数値の文法に全体が一致すれば値を返し、一致しなければ例外にする */
+  #parseNumber(token: string, integerType: TagType): NbtTag {
+    const negative = token[0] === "-";
+    let body = token;
+
+    // 先頭の符号を外し、数字の並びから読む
     if (token[0] === "+" || token[0] === "-") {
-      negative = token[0] === "-";
-      start = 1;
+      body = token.slice(1);
     }
 
-    let body = token.slice(start);
+    const integer = INTEGER_PATTERN.exec(body);
 
-    if (body.length === 0) {
-      return undefined;
+    if (integer !== null) {
+      return this.#parseInteger(integer, negative, integerType, token);
     }
 
-    let widthSuffix = "";
-    let unsignedSuffix = false;
-
-    const hexBody = isHexBody(body);
-    const last = body[body.length - 1];
-
-    // 幅接尾辞を末尾から剥がす
-    // 16進ではb/d/fが数字と紛れるためs/lだけを認める
-    let suffixAllowed: boolean;
-    if (hexBody) {
-      suffixAllowed = last === "s" || last === "S" || last === "l" || last === "L";
-    } else {
-      suffixAllowed = WIDTH_SUFFIXES.includes(last);
+    if (!DECIMAL_PATTERN.test(body)) {
+      throw this.#malformed(`数値として解釈できない: ${token}`);
     }
 
-    if (suffixAllowed && body.length >= 2) {
-      widthSuffix = last.toLowerCase();
-      body = body.slice(0, -1);
+    return this.#parseDecimal(body, negative, token);
+  }
 
-      // 符号接尾辞u / sは幅接尾辞の手前に置かれる
-      if (body.length >= 2) {
-        const signChar = body[body.length - 1];
+  /** 整数の文法に一致した結果を、型の範囲を調べて読む */
+  #parseInteger(match: RegExpExecArray, negative: boolean, integerType: TagType, token: string): NbtTag {
+    const [, hex, binary, decimal, suffix] = match;
+    let radix = 10n;
+    let digits = decimal;
 
-        if (signChar === "u" || signChar === "U") {
-          unsignedSuffix = true;
-          body = body.slice(0, -1);
-        } else if (signChar === "s" || signChar === "S") {
-          body = body.slice(0, -1);
-        }
+    if (hex !== undefined) {
+      radix = 16n;
+      digits = hex;
+    } else if (binary !== undefined) {
+      radix = 2n;
+      digits = binary;
+    }
+
+    let sign = "";
+    let width = "";
+
+    // 接尾辞は型の1文字か、符号の印と型の2文字
+    if (suffix !== undefined) {
+      width = suffix[suffix.length - 1].toLowerCase();
+
+      if (suffix.length === 2) {
+        sign = suffix[0].toLowerCase();
       }
     }
 
-    body = body.replaceAll("_", "");
+    let type = integerType;
 
-    if (body.length === 0) {
-      return undefined;
+    // 接尾辞があれば、その型で読む
+    if (width === "b") {
+      type = TagType.Byte;
+    } else if (width === "s") {
+      type = TagType.Short;
+    } else if (width === "i") {
+      type = TagType.Int;
+    } else if (width === "l") {
+      type = TagType.Long;
     }
 
-    // 特殊な浮動小数点値
-    if (body === "Infinity") {
-      return this.#makeFloating(Number.POSITIVE_INFINITY, negative, widthSuffix);
+    // 符号の印が無いとき、10進は符号付き、16進と2進は符号なし
+    let unsigned = radix !== 10n;
+
+    if (sign !== "") {
+      unsigned = sign === "u";
     }
 
-    if (body === "NaN") {
-      return this.#makeFloating(Number.NaN, negative, widthSuffix);
-    }
-
-    if (isHexBody(body)) {
-      return this.#parseRadix(body.slice(2), 16, negative, widthSuffix, unsignedSuffix);
-    }
-
-    if (isBinaryBody(body)) {
-      return this.#parseRadix(body.slice(2), 2, negative, widthSuffix, unsignedSuffix);
-    }
-
-    const looksFloating = body.includes(".") || body.includes("e") || body.includes("E");
-
-    if (looksFloating || widthSuffix === "f" || widthSuffix === "d") {
-      const parsed = Number(body);
-
-      if (Number.isNaN(parsed) && body !== "NaN") {
-        return undefined;
-      }
-
-      return this.#makeFloating(parsed, negative, widthSuffix);
-    }
-
-    return this.#parseRadix(body, 10, negative, widthSuffix, unsignedSuffix);
+    const magnitude = this.#readMagnitude(digits, radix, token);
+    return this.#makeIntegral(magnitude, negative, unsigned, type);
   }
 
-  #makeFloating(value: number, negative: boolean, widthSuffix: string): NbtTag {
-    let signed = value;
-
-    if (negative) {
-      signed = -value;
-    }
-
-    if (widthSuffix === "f") {
-      return new NbtFloat(signed);
-    }
-
-    // 接尾辞なしの小数はDouble
-    if (widthSuffix === "" || widthSuffix === "d") {
-      return new NbtDouble(signed);
-    }
-
-    throw this.#malformed(`小数に整数の接尾辞 '${widthSuffix}' は付けられない`);
-  }
-
-  #parseRadix(
-    digits: string,
-    radix: number,
-    negative: boolean,
-    widthSuffix: string,
-    unsignedSuffix: boolean,
-  ): NbtTag | undefined {
-    if (digits.length === 0) {
-      return undefined;
-    }
-
+  /** 数字の並びを読み、64bitを超えたら例外にする */
+  #readMagnitude(digits: string, radix: bigint, token: string): bigint {
     let magnitude = 0n;
-    const radixBig = BigInt(radix);
 
-    // 桁を1つずつ積み上げる
+    // 桁を1つずつ積み上げ、64bitを超えたところで打ち切る
     for (const c of digits) {
-      const digit = hexDigitValue(c);
-
-      if (digit < 0 || digit >= radix) {
-        return undefined;
+      if (c === "_") {
+        continue;
       }
 
-      magnitude = magnitude * radixBig + BigInt(digit);
+      magnitude = magnitude * radix + BigInt(hexDigitValue(c));
 
-      // 符号なし64bitを超えたらその場で打ち切る
       if (magnitude > 0xffffffffffffffffn) {
-        throw this.#malformed(`整数が大きすぎる: ${digits}`);
+        throw this.#malformed(`整数が大きすぎる: ${token}`);
       }
     }
 
-    return this.#makeIntegral(magnitude, negative, widthSuffix, unsignedSuffix);
+    return magnitude;
   }
 
-  #makeIntegral(
-    magnitude: bigint,
-    negative: boolean,
-    widthSuffix: string,
-    unsignedSuffix: boolean,
-  ): NbtTag {
-    if (unsignedSuffix) {
-      // 符号なし指定は、その幅の符号なし最大値までを受け付けて符号付きへ読み替える
-      if (widthSuffix === "b") {
-        return new NbtByte(Number(this.#wrapUnsigned(magnitude, 0xffn, 8n)));
-      }
+  /** 絶対値と符号から、指定した型の整数タグを作る */
+  #makeIntegral(magnitude: bigint, negative: boolean, unsigned: boolean, type: TagType): NbtTag {
+    let bits = 64;
 
-      if (widthSuffix === "s") {
-        return new NbtShort(Number(this.#wrapUnsigned(magnitude, 0xffffn, 16n)));
-      }
-
-      if (widthSuffix === "l") {
-        return new NbtLong(BigInt.asIntN(64, magnitude));
-      }
-
-      return new NbtInt(Number(this.#wrapUnsigned(magnitude, 0xffffffffn, 32n)));
+    if (type === TagType.Byte) {
+      bits = 8;
+    } else if (type === TagType.Short) {
+      bits = 16;
+    } else if (type === TagType.Int) {
+      bits = 32;
     }
 
     let value = magnitude;
 
+    if (unsigned) {
+      // 符号なしの値に-は付けられない
+      if (negative) {
+        throw this.#malformed(`符号なしの整数にマイナスは付けられない: ${magnitude}`);
+      }
+
+      if (magnitude >= 1n << BigInt(bits)) {
+        throw this.#malformed(`符号なし整数が範囲外: ${magnitude}`);
+      }
+
+      // 同じビット列の符号付きの値へ読み替える
+      value = BigInt.asIntN(bits, magnitude);
+    } else {
+      if (negative) {
+        value = -magnitude;
+      }
+
+      if (value !== BigInt.asIntN(bits, value)) {
+        throw this.#malformed(`整数が範囲外: ${value}`);
+      }
+    }
+
+    if (type === TagType.Byte) {
+      return new NbtByte(Number(value));
+    }
+
+    if (type === TagType.Short) {
+      return new NbtShort(Number(value));
+    }
+
+    if (type === TagType.Int) {
+      return new NbtInt(Number(value));
+    }
+
+    return new NbtLong(value);
+  }
+
+  /** 小数の文法に一致した並びを読む */
+  #parseDecimal(body: string, negative: boolean, token: string): NbtTag {
+    let digits = body;
+    let width = "";
+    const last = body[body.length - 1];
+
+    if (last === "f" || last === "F" || last === "d" || last === "D") {
+      width = last.toLowerCase();
+      digits = body.slice(0, -1);
+    }
+
+    digits = digits.replaceAll("_", "");
+
+    let value: number;
+
+    // Floatは10進の値から直接binary32へ丸める
+    if (width === "f") {
+      value = parseFloat32(digits);
+    } else {
+      value = Number(digits);
+    }
+
+    if (!Number.isFinite(value)) {
+      throw this.#malformed(`小数が大きすぎる: ${token}`);
+    }
+
     if (negative) {
-      value = -magnitude;
+      value = -value;
     }
 
-    if (value < LONG_MIN || value > LONG_MAX) {
-      throw this.#malformed(`整数が 64bit に収まらない: ${value}`);
+    if (width === "f") {
+      return new NbtFloat(value);
     }
 
-    if (widthSuffix === "b") {
-      return new NbtByte(Number(this.#checkRange(value, -128n, 127n, "byte")));
-    }
-
-    if (widthSuffix === "s") {
-      return new NbtShort(Number(this.#checkRange(value, -32768n, 32767n, "short")));
-    }
-
-    if (widthSuffix === "l") {
-      return new NbtLong(value);
-    }
-
-    if (widthSuffix === "f") {
-      return new NbtFloat(Number(value));
-    }
-
-    if (widthSuffix === "d") {
-      return new NbtDouble(Number(value));
-    }
-
-    // 接尾辞なしの整数はInt
-    // 暗黙にLongへ格上げしない
-    return new NbtInt(Number(this.#checkRange(value, -2147483648n, 2147483647n, "int")));
-  }
-
-  #wrapUnsigned(magnitude: bigint, max: bigint, bits: bigint): bigint {
-    if (magnitude > max) {
-      throw this.#malformed(`符号なし整数が範囲外: ${magnitude} (上限 ${max})`);
-    }
-
-    return BigInt.asIntN(Number(bits), magnitude);
-  }
-
-  #checkRange(value: bigint, minimum: bigint, maximum: bigint, typeName: string): bigint {
-    if (value < minimum || value > maximum) {
-      throw this.#malformed(`${typeName} の範囲外: ${value}`);
-    }
-
-    return value;
+    return new NbtDouble(value);
   }
 
   #readBareToken(): string {
@@ -772,7 +896,7 @@ class Parser {
 
   #skipWhitespace(): void {
     // 空白・改行・タブを読み飛ばす
-    while (this.#position < this.#chars.length && /\s/.test(this.#chars[this.#position])) {
+    while (this.#position < this.#chars.length && isWhitespace(this.#chars[this.#position].charCodeAt(0))) {
       this.#position += 1;
     }
   }
@@ -816,6 +940,61 @@ class Parser {
   }
 }
 
+/**
+ * 深さが上限を超えていたら例外
+ * 再帰でスタックが尽きる前に止める
+ */
+function checkDepth(depth: number): void {
+  if (depth > MAX_DEPTH) {
+    throw SpringNbtError.limitExceeded(`SNBTのネストが深すぎる (上限 ${MAX_DEPTH})`);
+  }
+}
+
+/**
+ * バイナリNBTに書けない長さのキーは、解析の時点で弾く
+ * 文字列の値は`NbtString`が同じ検査をする
+ */
+function checkKeyLength(key: string): void {
+  // 1コード単位は最大3バイトなので、短いキーは数えなくてよい
+  if (key.length <= MAX_BYTE_LENGTH / 3) {
+    return;
+  }
+
+  if (byteLength(key) > MAX_BYTE_LENGTH) {
+    throw SpringNbtError.invalidArgument(`キーが長すぎる: MUTF-8で${MAX_BYTE_LENGTH}バイトを超える`);
+  }
+}
+
+/**
+ * `Infinity`と`NaN`を読む
+ * 特殊値の綴りでなければundefinedを返す
+ */
+function parseSpecial(token: string): NbtTag | undefined {
+  const match = SPECIAL_PATTERN.exec(token);
+
+  if (match === null) {
+    return undefined;
+  }
+
+  const [, sign, body, width] = match;
+  let value = Number.NaN;
+
+  // NaNは符号を付けず、決まったビット列のまま使う
+  if (body === "Infinity") {
+    value = Number.POSITIVE_INFINITY;
+
+    if (sign === "-") {
+      value = Number.NEGATIVE_INFINITY;
+    }
+  }
+
+  if (width === "f" || width === "F") {
+    return new NbtFloat(value);
+  }
+
+  return new NbtDouble(value);
+}
+
 /** SNBT文字列をタグへ変換する */
 export function parse(text: string): NbtTag {
   return new Parser(text).parseWhole();
@@ -836,28 +1015,37 @@ export function parseCompound(text: string): NbtCompound {
 // ライタ
 // ---------------------------------------------------------------------------
 
-/** タグを1行のSNBTへ変換する */
+/**
+ * タグを1行のSNBTへ変換する
+ *
+ * @throws SpringNbtError ネストが512段を超える場合（LIMIT_EXCEEDED）
+ */
 export function write(tag: NbtTag): string {
   const parts: string[] = [];
-  writeTag(parts, tag, -1);
+  writeTag(parts, tag, -1, 1);
   return parts.join("");
 }
 
 /**
  * タグを整形したSNBTへ変換する
  * インデントは空白4個
+ *
+ * @throws SpringNbtError ネストが512段を超える場合（LIMIT_EXCEEDED）
  */
 export function writePretty(tag: NbtTag): string {
   const parts: string[] = [];
-  writeTag(parts, tag, 0);
+  writeTag(parts, tag, 0, 1);
   return parts.join("");
 }
 
 /**
  * タグを書き出す
  * `depth`が負なら1行、0以上なら整形して出力する
+ * `level`はルートを1とする入れ子の段数で、解析と同じ上限を当てる
  */
-function writeTag(parts: string[], tag: NbtTag, depth: number): void {
+function writeTag(parts: string[], tag: NbtTag, depth: number, level: number): void {
+  checkDepth(level);
+
   switch (tag.type) {
     case TagType.Byte:
       parts.push(`${tag.value}b`);
@@ -890,17 +1078,17 @@ function writeTag(parts: string[], tag: NbtTag, depth: number): void {
       writeTypedArray(parts, "L", Array.from(tag.value), "L");
       break;
     case TagType.List:
-      writeList(parts, tag, depth);
+      writeList(parts, tag, depth, level);
       break;
     case TagType.Compound:
-      writeCompound(parts, tag, depth);
+      writeCompound(parts, tag, depth, level);
       break;
     default:
       throw SpringNbtError.unexpectedTagType("SNBT へ書けないタグ");
   }
 }
 
-function writeCompound(parts: string[], compound: NbtCompound, depth: number): void {
+function writeCompound(parts: string[], compound: NbtCompound, depth: number, level: number): void {
   if (compound.size === 0) {
     parts.push("{}");
     return;
@@ -925,14 +1113,14 @@ function writeCompound(parts: string[], compound: NbtCompound, depth: number): v
       parts.push(" ");
     }
 
-    writeTag(parts, value, nextDepth(depth));
+    writeTag(parts, value, nextDepth(depth), level + 1);
   }
 
   appendSeparator(parts, depth);
   parts.push("}");
 }
 
-function writeList(parts: string[], list: NbtList, depth: number): void {
+function writeList(parts: string[], list: NbtList, depth: number, level: number): void {
   if (list.size === 0) {
     parts.push("[]");
     return;
@@ -949,7 +1137,7 @@ function writeList(parts: string[], list: NbtList, depth: number): void {
 
     first = false;
     appendSeparator(parts, nextDepth(depth));
-    writeTag(parts, item, nextDepth(depth));
+    writeTag(parts, item, nextDepth(depth), level + 1);
   }
 
   appendSeparator(parts, depth);

@@ -7,6 +7,9 @@
  * そのままではSNBTの出力が言語間で一致しないため、書式をここで固定する
  */
 
+import { exactDecimal, parseFloat32, roundHalfEven } from "./decimal.js";
+import type { ExactDecimal } from "./decimal.js";
+
 /** 固定小数点表記を使う10進指数の下限 */
 const MIN_FIXED_EXPONENT = -4;
 
@@ -54,18 +57,27 @@ export function fromFloat(value: number): string {
 
   const target = floatBits(value);
   const negative = isNegative(value);
+  const magnitude = Math.abs(value);
+
+  // 0は有効数字が無いので、符号だけを見て書く
+  if (magnitude === 0) {
+    return compose(negative, "0", 0);
+  }
+
+  const exact = exactDecimal(magnitude);
 
   // 有効数字を1桁ずつ増やし、読み戻したときにビットが一致する最短の表記を探す
   for (let precision = 1; precision <= 9; precision++) {
-    const candidate = value.toExponential(precision - 1);
+    const candidate = roundHalfEven(exact, precision);
 
-    if (floatBits(Math.fround(Number(candidate))) === target) {
-      return formatExponential(candidate, negative);
+    // binary32の範囲を超える候補は無限大になるので、次の桁へ進む
+    if (floatBits(parseFloat32(toExponentialText(candidate))) === (target & 0x7fffffff)) {
+      return format(candidate, negative);
     }
   }
 
   // 9桁あればbinary32は必ず往復するので、ここへは来ない
-  return formatExponential(value.toExponential(8), negative);
+  return format(roundHalfEven(exact, 9), negative);
 }
 
 /** binary64を正準10進表記へ変換する */
@@ -76,27 +88,34 @@ export function fromDouble(value: number): string {
     return specialText;
   }
 
-  const target = doubleBits(value);
   const negative = isNegative(value);
+  const magnitude = Math.abs(value);
+
+  // 0は有効数字が無いので、符号だけを見て書く
+  if (magnitude === 0) {
+    return compose(negative, "0", 0);
+  }
+
+  const target = doubleBits(magnitude);
+  const exact = exactDecimal(magnitude);
 
   // 有効数字を1桁ずつ増やし、読み戻したときにビットが一致する最短の表記を探す
   for (let precision = 1; precision <= 17; precision++) {
-    const candidate = value.toExponential(precision - 1);
+    const candidate = roundHalfEven(exact, precision);
 
-    if (doubleBits(Number(candidate)) === target) {
-      return formatExponential(candidate, negative);
+    if (doubleBits(Number(toExponentialText(candidate))) === target) {
+      return format(candidate, negative);
     }
   }
 
   // 17桁あればbinary64は必ず往復するので、ここへは来ない
-  return formatExponential(value.toExponential(16), negative);
+  return format(roundHalfEven(exact, 17), negative);
 }
 
 /**
  * 符号が負かどうかを判定する
  *
  * `-0`を`< 0`では判定できないため、ビットの符号で見る
- * JavaScriptの`toExponential`は`-0`の符号を落とすので、ここで別に持っておかないと`-0.0d`が`0.0d`になり他言語と食い違う
  */
 function isNegative(value: number): boolean {
   if (value < 0) {
@@ -106,30 +125,15 @@ function isNegative(value: number): boolean {
   return Object.is(value, -0);
 }
 
-/** 指数表記の文字列（例`"7.5e-1"`）から、仕様が定める正準表記を組み立てる */
-function formatExponential(exponential: string, negative: boolean): string {
-  let index = 0;
+/** 読み戻しに使う指数表記の文字列を作る */
+function toExponentialText(decimal: ExactDecimal): string {
+  const exponent = decimal.exponent - (decimal.digits.length - 1);
+  return `${decimal.digits}e${exponent}`;
+}
 
-  if (exponential[0] === "-" || exponential[0] === "+") {
-    index = 1;
-  }
-
-  let digits = "";
-
-  // 仮数部の数字だけを集める
-  while (index < exponential.length && exponential[index] !== "e" && exponential[index] !== "E") {
-    const c = exponential[index];
-
-    if (c >= "0" && c <= "9") {
-      digits += c;
-    }
-
-    index += 1;
-  }
-
-  const exponent = Number.parseInt(exponential.slice(index + 1), 10);
-
-  return compose(negative, trimTrailingZeros(digits), exponent);
+/** 丸めた10進の値から、仕様が定める正準表記を組み立てる */
+function format(decimal: ExactDecimal, negative: boolean): string {
+  return compose(negative, trimTrailingZeros(decimal.digits), decimal.exponent);
 }
 
 /**

@@ -21,6 +21,7 @@ public sealed class NbtReadOptions
     public int MaxDepth { get; set; } = 512;
 
     /// <summary>展開後の総バイト数の上限
+    /// 圧縮されたデータを展開するときだけ調べる
     /// 負値なら無制限
     /// 既定は-1</summary>
     public long MaxDecompressedSize { get; set; } = -1;
@@ -45,4 +46,9 @@ public sealed class NbtWriteOptions
     /// <summary>圧縮方式
     /// 既定は<see cref="Compression.Gzip"/></summary>
     public Compression Compression { get; set; } = Compression.Gzip;
+
+    /// <summary>ネストの深さ上限
+    /// これより深いデータは書き出さない
+    /// 既定は512</summary>
+    public int MaxDepth { get; set; } = 512;
 }

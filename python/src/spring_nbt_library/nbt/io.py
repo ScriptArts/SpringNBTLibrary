@@ -10,7 +10,7 @@ import zlib
 from typing import Optional, List
 
 from ..errors import ErrorCode, SpringNbtError
-from . import _recursion, mutf8
+from . import _inflate, _recursion, mutf8
 from .tag import (
     NbtByte,
     NbtByteArray,
@@ -118,6 +118,7 @@ class NbtReadOptions:
         #: ネストの深さ上限
         self.max_depth = max_depth
         #: 展開後の総バイト数の上限
+        #: 圧縮されたデータを展開するときだけ調べる
         #: 負値なら無制限
         self.max_decompressed_size = max_decompressed_size
 
@@ -126,12 +127,16 @@ class NbtWriteOptions:
     """NBT書き込みのオプション"""
 
     def __init__(self, fmt: NbtFormat = NbtFormat.JAVA,
-                 compression: Compression = Compression.GZIP) -> None:
+                 compression: Compression = Compression.GZIP,
+                 max_depth: int = _recursion.DEFAULT_MAX_DEPTH) -> None:
         #: ルートタグの並び方
         self.format = fmt
         #: 圧縮方式
         #: 既定はGZip
         self.compression = compression
+        #: ネストの深さ上限
+        #: これより深いデータは書き出さない
+        self.max_depth = max_depth
 
     @staticmethod
     def uncompressed() -> "NbtWriteOptions":
@@ -408,8 +413,9 @@ class _Writer:
     Compoundは挿入順のまま、浮動小数点はビットパターンのまま書き出す
     """
 
-    def __init__(self) -> None:
+    def __init__(self, max_depth: int) -> None:
         self._buffer = bytearray()
+        self._max_depth = max_depth
 
     def write_root(self, named: NamedTag, fmt: NbtFormat) -> bytes:
         """ルートタグを1つ書き出す
@@ -421,10 +427,14 @@ class _Writer:
             # ファイル形式のルートには名前が付く
             self._write_string(named.name)
 
-        self._write_compound_payload(named.tag)
+        self._write_compound_payload(named.tag, 1)
         return bytes(self._buffer)
 
-    def _write_payload(self, tag: NbtTag) -> None:
+    def _write_payload(self, tag: NbtTag, depth: int) -> None:
+        # 読み込みと同じ数え方で、深さの上限を超えるタグは書き出さない
+        if depth > self._max_depth:
+            raise SpringNbtError.limit_exceeded("ネストが深すぎる (上限 %d)" % self._max_depth)
+
         # タグの型ごとに、決まったバイト表現で書き出す
         if isinstance(tag, NbtByte):
             self._buffer += struct.pack(">b", tag.value)
@@ -440,43 +450,42 @@ class _Writer:
         elif isinstance(tag, NbtDouble):
             self._buffer += struct.pack(">d", tag.value)
         elif isinstance(tag, NbtByteArray):
-            self._write_number_array(tag.value, ">b")
+            self._write_number_array(tag._checked_values(), "b")
         elif isinstance(tag, NbtString):
             self._write_string(tag.value)
         elif isinstance(tag, NbtList):
-            self._write_list_payload(tag)
+            self._write_list_payload(tag, depth)
         elif isinstance(tag, NbtCompound):
-            self._write_compound_payload(tag)
+            self._write_compound_payload(tag, depth)
         elif isinstance(tag, NbtIntArray):
-            self._write_number_array(tag.value, ">i")
+            self._write_number_array(tag._checked_values(), "i")
         elif isinstance(tag, NbtLongArray):
-            self._write_number_array(tag.value, ">q")
+            self._write_number_array(tag._checked_values(), "q")
         else:
             raise SpringNbtError.malformed("書き出せないタグ: %s" % tag.type.as_string())
 
-    def _write_compound_payload(self, compound: NbtCompound) -> None:
+    def _write_compound_payload(self, compound: NbtCompound, depth: int) -> None:
         # 挿入順のまま「タグID + 名前 + ペイロード」を並べる
         for key, value in compound.items():
             self._buffer.append(value.type.value)
             self._write_string(key)
-            self._write_payload(value)
+            self._write_payload(value, depth + 1)
 
         self._buffer.append(TagType.END.value)
 
-    def _write_list_payload(self, tag: NbtList) -> None:
+    def _write_list_payload(self, tag: NbtList, depth: int) -> None:
         self._buffer.append(tag.element_type.value)
         self._buffer += struct.pack(">i", len(tag))
 
         # 要素型は共通なので、ペイロードだけを並べる
         for item in tag:
-            self._write_payload(item)
+            self._write_payload(item, depth + 1)
 
-    def _write_number_array(self, values, fmt: str) -> None:
+    def _write_number_array(self, values, code: str) -> None:
         self._buffer += struct.pack(">i", len(values))
 
-        # 要素を1つずつ同じ書式で並べる
-        for value in values:
-            self._buffer += struct.pack(fmt, value)
+        # 要素をまとめて同じ書式で並べる
+        self._buffer += struct.pack(">%d%s" % (len(values), code), *values)
 
     def _write_string(self, text: str) -> None:
         encoded = mutf8.encode(text)
@@ -531,29 +540,19 @@ def _decompress(data: bytes, options: NbtReadOptions) -> bytes:
     else:
         method = options.compression
 
-    # 方式ごとに展開する
+    # 無圧縮の入力はそのまま使う
+    # 展開後のサイズ上限は圧縮されたデータにだけ当てる
     if method == Compression.NONE:
-        plain = data
-    elif method == Compression.GZIP:
-        try:
-            plain = gzip.decompress(data)
-        except (OSError, EOFError, zlib.error) as error:
-            # GZipでないデータ、途中で切れたデータ、中身の壊れたデータのどれも、仕様に反するデータとして扱う
-            raise SpringNbtError(ErrorCode.MALFORMED_DATA, "GZip データを展開できない") from error
-    elif method == Compression.ZLIB:
-        try:
-            plain = zlib.decompress(data)
-        except zlib.error as error:
-            raise SpringNbtError(ErrorCode.MALFORMED_DATA, "Zlib データを展開できない") from error
-    else:
-        raise SpringNbtError.invalid_argument("展開できない圧縮方式: %s" % method)
+        return data
 
-    # 展開後のサイズ上限を確認する
-    if options.max_decompressed_size >= 0 and len(plain) > options.max_decompressed_size:
-        raise SpringNbtError.limit_exceeded(
-            "展開後のサイズが上限 %d バイトを超えた" % options.max_decompressed_size)
+    # 方式ごとに、上限を調べながら展開する
+    if method == Compression.GZIP:
+        return _inflate.gunzip(data, options.max_decompressed_size)
 
-    return plain
+    if method == Compression.ZLIB:
+        return _inflate.unzlib(data, options.max_decompressed_size)
+
+    raise SpringNbtError.invalid_argument("展開できない圧縮方式: %s" % method)
 
 
 def _compress(plain: bytes, method: Compression) -> bytes:
@@ -694,10 +693,10 @@ def write_bytes(named: NamedTag, options: Optional[NbtWriteOptions] = None) -> b
     if effective.compression == Compression.AUTO:
         raise SpringNbtError.invalid_argument("書き込みで Compression.AUTO は指定できない")
 
-    writer = _Writer()
+    writer = _Writer(effective.max_depth)
 
     # 書き出しも同じ深さだけ再帰するため、読み込みと同じ余白を確保する
-    with _recursion.guard(_recursion.DEFAULT_MAX_DEPTH, "ネストが深すぎて書き出せない"):
+    with _recursion.guard(effective.max_depth, "ネストが深すぎて書き出せない"):
         plain = writer.write_root(named, effective.format)
 
     return _compress(plain, effective.compression)

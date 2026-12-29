@@ -23,7 +23,7 @@ public final class Snbt {
      *
      * @param text SNBT文字列
      * @return タグ
-     * @throws SpringNbtException 構文が不正な場合
+     * @throws SpringNbtException 構文が不正な場合、ネストが512段を超える場合、またはMUTF-8で65535バイトを超える文字列がある場合
      */
     public static NbtTag parse(String text) {
         Objects.requireNonNull(text, "text");
@@ -52,11 +52,12 @@ public final class Snbt {
      *
      * @param tag タグ
      * @return SNBT文字列
+     * @throws SpringNbtException ネストが512段を超える場合
      */
     public static String write(NbtTag tag) {
         Objects.requireNonNull(tag, "tag");
         StringBuilder builder = new StringBuilder();
-        writeTag(builder, tag, -1);
+        writeTag(builder, tag, -1, 1);
         return builder.toString();
     }
 
@@ -66,19 +67,23 @@ public final class Snbt {
      *
      * @param tag タグ
      * @return SNBT文字列
+     * @throws SpringNbtException ネストが512段を超える場合
      */
     public static String writePretty(NbtTag tag) {
         Objects.requireNonNull(tag, "tag");
         StringBuilder builder = new StringBuilder();
-        writeTag(builder, tag, 0);
+        writeTag(builder, tag, 0, 1);
         return builder.toString();
     }
 
     /**
      * タグを書き出す
      * {@code depth}が負なら1行、0以上なら整形して出力する
+     * {@code level}はルートを1とする入れ子の段数で、解析と同じ上限を当てる
      */
-    private static void writeTag(StringBuilder builder, NbtTag tag, int depth) {
+    private static void writeTag(StringBuilder builder, NbtTag tag, int depth, int level) {
+        SnbtParser.checkDepth(level);
+
         switch (tag) {
             case NbtByte value -> builder.append(value.value()).append('b');
             case NbtShort value -> builder.append(value.value()).append('s');
@@ -90,12 +95,12 @@ public final class Snbt {
             case NbtByteArray value -> writeByteArray(builder, value.value());
             case NbtIntArray value -> writeIntArray(builder, value.value());
             case NbtLongArray value -> writeLongArray(builder, value.value());
-            case NbtList value -> writeList(builder, value, depth);
-            case NbtCompound value -> writeCompound(builder, value, depth);
+            case NbtList value -> writeList(builder, value, depth, level);
+            case NbtCompound value -> writeCompound(builder, value, depth, level);
         }
     }
 
-    private static void writeCompound(StringBuilder builder, NbtCompound compound, int depth) {
+    private static void writeCompound(StringBuilder builder, NbtCompound compound, int depth, int level) {
         // 空のcompoundは改行もインデントも入れず{}と書く
         if (compound.size() == 0) {
             builder.append("{}");
@@ -121,14 +126,14 @@ public final class Snbt {
                 builder.append(' ');
             }
 
-            writeTag(builder, entry.getValue(), nextDepth(depth));
+            writeTag(builder, entry.getValue(), nextDepth(depth), level + 1);
         }
 
         appendSeparator(builder, depth);
         builder.append('}');
     }
 
-    private static void writeList(StringBuilder builder, NbtList list, int depth) {
+    private static void writeList(StringBuilder builder, NbtList list, int depth, int level) {
         // 空のリストは改行もインデントも入れず[]と書く
         if (list.size() == 0) {
             builder.append("[]");
@@ -146,7 +151,7 @@ public final class Snbt {
 
             first = false;
             appendSeparator(builder, nextDepth(depth));
-            writeTag(builder, item, nextDepth(depth));
+            writeTag(builder, item, nextDepth(depth), level + 1);
         }
 
         appendSeparator(builder, depth);

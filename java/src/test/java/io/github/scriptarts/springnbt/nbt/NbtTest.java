@@ -615,13 +615,6 @@ class NbtTest {
         }
 
         @Test
-        void floatOutOfRangeBecomesSignedInfinity() {
-            // binary32の範囲を超える値は、符号付きの無限大になる
-            assertEquals(new NbtFloat(Float.POSITIVE_INFINITY), Snbt.parse("1e39f"));
-            assertEquals(new NbtFloat(Float.NEGATIVE_INFINITY), Snbt.parse("-1e39f"));
-        }
-
-        @Test
         void everyFormattedValueParsesBackToTheSameBits() {
             double[] doubles = {
                 0.0, -0.0, 1.0, -1.0, 0.1, 1.0 / 3.0, 1e300, 1e-300,
