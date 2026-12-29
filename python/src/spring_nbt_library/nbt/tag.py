@@ -8,8 +8,10 @@ import math
 import struct
 from typing import Dict, Iterator, List, Optional, Tuple
 
+from .._integers import describe
 from ..errors import SpringNbtError
 from . import mutf8
+from ._float32 import to_float64
 
 __all__ = [
     "TagType",
@@ -60,7 +62,7 @@ class TagType(enum.Enum):
         """
         # 0..12の範囲外はすべて不正なタグID
         if tag_id < 0 or tag_id > TagType.LONG_ARRAY.value:
-            raise SpringNbtError.malformed("未知のタグID: %d" % tag_id)
+            raise SpringNbtError.malformed("未知のタグID: %s" % describe(tag_id))
 
         return TagType(tag_id)
 
@@ -119,7 +121,7 @@ def _check_range(value: int, minimum: int, maximum: int, type_name: str) -> int:
 
     if value < minimum or value > maximum:
         raise SpringNbtError.invalid_argument(
-            "%s の範囲外: %d (範囲 %d..%d)" % (type_name, value, minimum, maximum))
+            "%s の範囲外: %s (範囲 %d..%d)" % (type_name, describe(value), minimum, maximum))
 
     return value
 
@@ -321,7 +323,7 @@ class NbtDouble(_ScalarTag):
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             raise SpringNbtError.invalid_argument("double には数値を渡すこと: %r" % (value,))
 
-        return float(value)
+        return to_float64(value)
 
     def __eq__(self, other) -> bool:
         if type(other) is not type(self):
@@ -506,7 +508,7 @@ class NbtList(NbtTag):
         """
         # 要素型を確定させる前に位置を確かめ、失敗したときに状態を変えない
         if index < -len(self._items) or index > len(self._items):
-            raise IndexError("位置が範囲外: %d" % index)
+            raise IndexError("位置が範囲外: %s" % describe(index))
 
         self._ensure_element_type(item)
         self._items.insert(index, item)
@@ -550,7 +552,7 @@ class NbtList(NbtTag):
     def __setitem__(self, index: int, item: NbtTag) -> None:
         # 要素型を確定させる前に位置を確かめ、失敗したときに状態を変えない
         if index < -len(self._items) or index >= len(self._items):
-            raise IndexError("位置が範囲外: %d" % index)
+            raise IndexError("位置が範囲外: %s" % describe(index))
 
         self._ensure_element_type(item)
         self._items[index] = item

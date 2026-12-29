@@ -66,6 +66,14 @@ public sealed class RegionFile : IDisposable
     // 無ければ、変更が無くても書き出すときに作る
     private bool missingOnDisk;
 
+    /// <summary>ファイルがまだ無く、変更も無いか
+    /// このまま書き出すと、チャンクの無いファイルができる</summary>
+    internal bool IsUnchangedMissing => missingOnDisk && !dirty;
+
+    /// <summary>最後の書き出しに失敗したままか
+    /// <see cref="RegionFolder"/>は、こういうリージョンを閉じる順を後回しにする</summary>
+    internal bool FlushFailed { get; private set; }
+
     // まだ書き出していない.mccの変更
     // 添字ごとに、書く内容か、削除を表すnullを持つ
     private readonly SortedDictionary<int, byte[]?> pendingExternal = new SortedDictionary<int, byte[]?>();
@@ -349,13 +357,20 @@ public sealed class RegionFile : IDisposable
     public RawChunk? ReadChunkRaw(int chunkX, int chunkZ)
     {
         EnsureOpen();
-        int index = IndexOf(chunkX, chunkZ);
+        return ReadRawAt(IndexOf(chunkX, chunkZ));
+    }
 
+    /// <summary>ロケーションテーブルの添字でチャンクを圧縮されたまま取り出す
+    /// 存在しなければnull</summary>
+    /// <remarks>チャンク座標がintに収まらないリージョンでも使える</remarks>
+    private RawChunk? ReadRawAt(int index)
+    {
         if (sectorCounts[index] == 0)
         {
             return null;
         }
 
+        (long chunkX, long chunkZ) = ChunkCoordinates(index);
         int start = offsets[index] * SectorSize;
         int length = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(start, 4));
         int schemeByte = data[start + 4];
@@ -387,7 +402,7 @@ public sealed class RegionFile : IDisposable
             }
 
             // 最上位ビットが立っている場合、本体はc.X.Z.mccにある
-            byte[] payload = ReadExternalFile(chunkX, chunkZ);
+            byte[] payload = ReadExternalFile(index);
             return new RawChunk(compression, payload, external: true);
         }
 
@@ -618,9 +633,8 @@ public sealed class RegionFile : IDisposable
                 continue;
             }
 
-            int localX = index % 32;
-            int localZ = index / 32;
-            RawChunk? raw = ReadChunkRaw((RegionX * 32) + localX, (RegionZ * 32) + localZ);
+            // チャンク座標がintに収まらないリージョンもあるので、添字で読む
+            RawChunk? raw = ReadRawAt(index);
 
             // 存在するチャンクだけを集める
             if (raw is not null)
@@ -675,7 +689,8 @@ public sealed class RegionFile : IDisposable
     /// <remarks>
     /// <para>開いてから変更が無く、ファイルが既にあれば何もしない</para>
     /// <para>
-    /// 新しい内容は一時ファイルに書いて同期してから、<c>.mcc</c>、<c>.mca</c>の順に置き換え、最後に要らない<c>.mcc</c>を消す
+    /// 新しい内容は一時ファイルに書いて同期してから、<c>.mcc</c>、<c>.mca</c>の順に置き換える
+    /// 置いたフォルダを同期してから、要らない<c>.mcc</c>を消す
     /// </para>
     /// </remarks>
     /// <exception cref="SpringNbtException">
@@ -699,12 +714,14 @@ public sealed class RegionFile : IDisposable
         }
 
         WriteHeader();
-        // 読み書きで開いたフォルダがまだ無ければ、書き出す前に作る
-        EnsureDirectory();
+        bool saved = false;
 
         try
         {
+            // 読み書きで開いたフォルダがまだ無ければ、書き出す前に作る
+            EnsureDirectory();
             Save();
+            saved = true;
         }
         // ファイルの大きさの上限を超えた書き込みは、ArgumentOutOfRangeExceptionになる
         catch (Exception error) when (error is IOException || error is UnauthorizedAccessException
@@ -712,13 +729,18 @@ public sealed class RegionFile : IDisposable
         {
             throw new SpringNbtException(ErrorCode.Io, $"ファイルへ書けない: {path}", error);
         }
+        finally
+        {
+            // 書き出せたかどうかを覚えておく
+            FlushFailed = !saved;
+        }
 
         pendingExternal.Clear();
         dirty = false;
         missingOnDisk = false;
     }
 
-    /// <summary><c>.mcc</c>と<c>.mca</c>を置き換えてから、要らない<c>.mcc</c>を消す</summary>
+    /// <summary><c>.mcc</c>と<c>.mca</c>を置き換えてフォルダを同期してから、要らない<c>.mcc</c>を消す</summary>
     private void Save()
     {
         List<(string Path, byte[] Data)> writes = new List<(string, byte[])>();
@@ -727,7 +749,7 @@ public sealed class RegionFile : IDisposable
         // 何かを変える前に、置き換えるファイルと消すファイルをすべて調べる
         foreach ((int index, byte[]? payload) in pendingExternal)
         {
-            string external = ExternalPath((RegionX * 32) + (index % 32), (RegionZ * 32) + (index / 32));
+            string external = ExternalPath(index);
 
             // 削除する.mccは場所を調べて覚えておく
             if (payload is null)
@@ -797,18 +819,48 @@ public sealed class RegionFile : IDisposable
     /// <inheritdoc/>
     public void Dispose() => Close();
 
+    /// <summary>変更の無いリージョンを初めて変える前に、ファイルを置き換えられるかを確かめる</summary>
+    /// <remarks>書けないリージョンが変更を持ったまま溜まると、<see cref="RegionFolder"/>がほかのリージョンを開けなくなる</remarks>
+    /// <exception cref="SpringNbtException">置き換えられない場合（<see cref="ErrorCode.Io"/>）</exception>
+    internal void EnsureChangeable()
+    {
+        // 既に変更のあるリージョンは調べ直さず、読み取り専用は書き込みの側で弾く
+        if (dirty || mode == RegionFileMode.ReadOnly)
+        {
+            return;
+        }
+
+        try
+        {
+            // リンクなら、実際に置き換える先を調べる
+            RegionFiles.EnsureReplaceable(RegionFiles.ResolveLink(path));
+        }
+        catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
+        {
+            throw new SpringNbtException(ErrorCode.Io, $"ファイルを置き換えられない: {path}", error);
+        }
+    }
+
     /// <summary>チャンクが1つでもあるか
     /// 閉じたあとでも調べられる</summary>
     internal bool HasAnyChunk => Array.Exists(sectorCounts, count => count > 0);
 
     // -- 外部ファイル (.mcc) ------------------------------------------------
 
-    private string ExternalPath(int chunkX, int chunkZ) =>
-        Path.Combine(directory, string.Create(CultureInfo.InvariantCulture, $"c.{chunkX}.{chunkZ}.mcc"));
+    /// <summary>ロケーションテーブルの添字が指すチャンクの座標</summary>
+    /// <remarks>リージョンの座標によってはintに収まらないので、longで計算する</remarks>
+    private (long X, long Z) ChunkCoordinates(int index) =>
+        (((long)RegionX * 32) + (index % 32), ((long)RegionZ * 32) + (index / 32));
 
-    private byte[] ReadExternalFile(int chunkX, int chunkZ)
+    private string ExternalPath(int index)
     {
-        string external = ExternalPath(chunkX, chunkZ);
+        (long chunkX, long chunkZ) = ChunkCoordinates(index);
+        return Path.Combine(directory, string.Create(CultureInfo.InvariantCulture, $"c.{chunkX}.{chunkZ}.mcc"));
+    }
+
+    private byte[] ReadExternalFile(int index)
+    {
+        string external = ExternalPath(index);
 
         try
         {
@@ -835,7 +887,7 @@ public sealed class RegionFile : IDisposable
     {
         try
         {
-            System.IO.Directory.CreateDirectory(directory);
+            RegionFiles.CreateDirectory(directory);
         }
         catch (IOException error)
         {
@@ -851,8 +903,16 @@ public sealed class RegionFile : IDisposable
 /// <summary>チャンクのペイロードを圧縮方式IDに従って展開・圧縮する</summary>
 internal static class ChunkCodec
 {
-    /// <summary>圧縮済みペイロードを展開する</summary>
-    internal static byte[] Decompress(RawChunk raw)
+    /// <summary>リージョンのチャンク1つを展開した大きさの上限</summary>
+    internal const long MaxDecompressedSize = 1L << 30;
+
+    /// <summary>圧縮済みペイロードを展開する
+    /// 展開した大きさが<see cref="MaxDecompressedSize"/>を超えたら打ち切る</summary>
+    internal static byte[] Decompress(RawChunk raw) => Decompress(raw, MaxDecompressedSize);
+
+    /// <summary>上限を指定して、圧縮済みペイロードを展開する</summary>
+    /// <exception cref="SpringNbtException">展開した大きさが<paramref name="maxSize"/>を超える場合（<see cref="ErrorCode.LimitExceeded"/>）</exception>
+    internal static byte[] Decompress(RawChunk raw, long maxSize)
     {
         switch (raw.Compression)
         {
@@ -860,11 +920,11 @@ internal static class ChunkCodec
                 return raw.Data;
             // gzipとzlibはNBTの読み込みと同じ決まりで展開する
             case ChunkCompression.Gzip:
-                return Decompression.Decompress(raw.Data, gzip: true, maxSize: -1);
+                return Decompression.Decompress(raw.Data, gzip: true, maxSize);
             case ChunkCompression.Zlib:
-                return Decompression.Decompress(raw.Data, gzip: false, maxSize: -1);
+                return Decompression.Decompress(raw.Data, gzip: false, maxSize);
             case ChunkCompression.Lz4:
-                return Lz4.Decompress(raw.Data);
+                return Lz4.Decompress(raw.Data, maxSize);
             default:
                 throw SpringNbtException.UnsupportedFeature(
                     "カスタム圧縮のチャンクは扱えない。生バイトAPI (ReadChunkRaw) を使うこと");

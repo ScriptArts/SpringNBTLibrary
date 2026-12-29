@@ -5,21 +5,12 @@
  * それより前の構成も、`level.dat`のDataVersionで見分けて読み書きできる
  */
 
-import {
-  closeSync,
-  copyFileSync,
-  existsSync,
-  fsyncSync,
-  openSync,
-  readdirSync,
-  renameSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-import { discard } from "../anvil/files.js";
-import { ChunkPos, RegionFileMode, RegionFolder } from "../anvil/index.js";
+import { FileWrite, replaceFiles, resolveLink, statEntry } from "../anvil/files.js";
+import { writableRegion } from "../anvil/regionFolder.js";
+import { ChunkPos, RegionFile, RegionFileMode, RegionFolder } from "../anvil/index.js";
 import { ErrorCode, SpringNbtError } from "../errors.js";
 import { NamedTag, NbtCompound, readFile, writeBytes } from "../nbt/index.js";
 import { checkCoordinates } from "./blockPos.js";
@@ -37,13 +28,63 @@ function layoutOf(level: LevelData): WorldLayout {
 
 /**
  * 通常のファイルか
- * 調べられないものはファイルでないとみなす
+ * 権限が無くて調べられない場合はIOになる
  */
 function isFile(path: string): boolean {
+  const info = statEntry(path);
+  return info !== undefined && info.isFile();
+}
+
+/**
+ * level.datとlevel.dat_oldで、実際に置き換えるファイルのパスを返す
+ *
+ * @throws {SpringNbtError} フォルダの場合（IO）
+ */
+function levelFileTarget(path: string): string {
+  const target = resolveLink(path);
+  const info = statEntry(target);
+
+  // 中身が空のフォルダでも置き換えない
+  if (info !== undefined && info.isDirectory()) {
+    throw new SpringNbtError(ErrorCode.Io, `ディレクトリは置き換えられない: ${target}`);
+  }
+
+  return target;
+}
+
+/**
+ * 書き込み禁止のファイルも置き換えられるようにして、処理を実行する
+ * Windowsは読み取り専用の属性があるファイルを置き換えられないので、属性を外し、終わったら付け直す
+ * ほかの環境では、ファイルの権限に関係なく名前の変更で置き換えられる
+ */
+function withReplaceable(paths: readonly string[], action: () => void): void {
+  const readOnly: string[] = [];
+
+  // Nodeでは、Windowsの読み取り専用の属性は書き込みの権限が無いことで表される
+  if (process.platform === "win32") {
+    // 属性を外したファイルは、あとで付け直すので覚えておく
+    for (const path of paths) {
+      const info = statEntry(path);
+
+      // 読み取り専用の属性があるファイルだけを対象にする
+      if (info !== undefined && (info.mode & 0o200) === 0) {
+        chmodSync(path, 0o666);
+        readOnly.push(path);
+      }
+    }
+  }
+
   try {
-    return statSync(path).isFile();
-  } catch {
-    return false;
+    action();
+  } finally {
+    // 置き換えた新しいファイルにも、置き換えられなかった元のファイルにも、属性を付け直す
+    for (const path of readOnly) {
+      try {
+        chmodSync(path, 0o444);
+      } catch {
+        // 属性を戻せなくても、保存の結果は変えない
+      }
+    }
   }
 }
 
@@ -514,8 +555,9 @@ export class Dimension {
   /**
    * 変更したチャンクをすべて書き戻し、リージョンをディスクへ反映する
    *
-   * 1つのチャンクやフォルダで失敗しても残りをすべて試し、最初のエラーを投げる
-   * 書けなかったチャンクの変更の印は残る
+   * 1つのチャンクやフォルダで失敗しても残りを試し、最初のエラーを投げる
+   * リージョンを開けないか書き込めなければ、そのリージョンの残りのチャンクは飛ばす
+   * 書けなかったチャンクと飛ばしたチャンクの変更の印は残る
    */
   flush(): void {
     this.#ensureOpen();
@@ -537,11 +579,32 @@ export class Dimension {
     // 順番がばらばらだと、開いておけるリージョンの数を超えたときに同じリージョンを何度も書き出す
     targets.sort((left, right) => compareWriteOrder(left.position, right.position));
     let firstError: SpringNbtError | undefined;
+    // 開けないか書き込めないと分かったリージョン
+    // 同じリージョンのチャンクは続けて並んでいるので、直前の1つだけを覚える
+    let blockedRegion: string | undefined;
 
     // 失敗したチャンクがあっても、残りを読んだ位置へ書き戻す
     for (const { position, chunk } of targets) {
+      const regionKey = position.region.key;
+
+      // 同じリージョンの残りは何度試しても書けない
+      if (regionKey === blockedRegion) {
+        continue;
+      }
+
       firstError = attempt(firstError, () => {
-        this.regionFolder!.writeChunk(position.x, position.z, chunk.buildNbt(this.#chunkWrite));
+        // NBTにできないのはそのチャンクだけの失敗なので、リージョンを用意する前に作る
+        const nbt = chunk.buildNbt(this.#chunkWrite);
+        let file: RegionFile;
+
+        try {
+          file = writableRegion(this.regionFolder!, position.x, position.z);
+        } catch (error) {
+          blockedRegion = regionKey;
+          throw error;
+        }
+
+        file.writeChunk(position.x, position.z, nbt);
         chunk.isModified = false;
       });
     }
@@ -626,7 +689,7 @@ export class Dimension {
     const path = join(this.directory, name);
 
     // 生成されていない次元にはディレクトリ自体が無い
-    if (!existsSync(path) && !this.#writable) {
+    if (statEntry(path) === undefined && !this.#writable) {
       return undefined;
     }
 
@@ -755,7 +818,7 @@ export class MinecraftWorld {
     this.#ensureOpen();
     const path = this.#layout.playerDirectory(this.directory);
 
-    if (!existsSync(path)) {
+    if (statEntry(path) === undefined) {
       return [];
     }
 
@@ -799,9 +862,12 @@ export class MinecraftWorld {
   /**
    * `level.dat`を書き戻す
    *
-   * `level.dat`がおかしくなるとワールド全体が開けなくなるため、
-   * 一時ファイルへ書いて内容をディスクへ確実に書き出してから、既存の`level.dat`を`level.dat_old`へ退避し、最後に置き換える
-   * 失敗した場合は、書いた一時ファイルを消してからエラーを投げる
+   * `level.dat`がおかしくなるとワールド全体が開けなくなるため、リージョンファイルと同じ手順で置き換える
+   * 今の`level.dat`の内容と新しい内容を一時ファイルに書いてから、`level.dat_old`、`level.dat`の順に名前を変える
+   * どちらも、書き込み禁止のファイルでも置き換える
+   * シンボリックリンクはリンクを残し、リンク先を置き換える
+   *
+   * @throws {SpringNbtError} 書き出せない場合と、`level.dat`か`level.dat_old`がフォルダの場合（IO）
    */
   saveLevel(): void {
     this.#ensureOpen();
@@ -811,36 +877,30 @@ export class MinecraftWorld {
     }
 
     const path = join(this.directory, "level.dat");
-    const temporary = `${path}.tmp`;
-    const backup = `${path}_old`;
-
     const encoded = writeBytes(this.level.toNamedTag());
-    // このメソッドがlevel.dat.tmpを開けたか
-    let opened = false;
 
     try {
-      // 一時ファイルへ書き、置き換える前に内容をディスクへ確実に書き出す
-      const descriptor = openSync(temporary, "w");
-      opened = true;
+      // 何かを変える前に、2つとも置き換えられる場所かを確かめる
+      const target = levelFileTarget(path);
+      const backup = levelFileTarget(`${path}_old`);
+      const writes: FileWrite[] = [{ path: target, data: encoded }];
 
-      try {
-        writeFileSync(descriptor, encoded);
-        fsyncSync(descriptor);
-      } finally {
-        closeSync(descriptor);
+      // 今のlevel.datがあれば、その内容を先にlevel.dat_oldへ置く
+      if (statEntry(target) !== undefined) {
+        const write: FileWrite = { path: backup, data: readFileSync(target) };
+
+        // level.dat_oldがまだ無ければ、level.datの所有者と権限を引き継ぐ
+        if (statEntry(backup) === undefined) {
+          write.attributesFrom = target;
+        }
+
+        writes.unshift(write);
       }
 
-      // 既存のlevel.datは、置き換える前にlevel.dat_oldへ退避する
-      if (existsSync(path)) {
-        copyFileSync(path, backup);
-      }
-
-      renameSync(temporary, path);
+      withReplaceable(writes.map((write) => write.path), () => replaceFiles(writes));
     } catch (error) {
-      // 置き換えに至らなかった一時ファイルを残さない
-      // 開けなかったlevel.dat.tmpは、このメソッドが作ったものではないので消さない
-      if (opened) {
-        discard(temporary);
+      if (error instanceof SpringNbtError) {
+        throw error;
       }
 
       throw new SpringNbtError(ErrorCode.Io, `level.dat を書けない: ${path}`, { cause: error });

@@ -983,3 +983,20 @@ fn every_type_has_a_readable_string() {
         "NamedTag(\"root\", {1 要素})"
     );
 }
+
+#[test]
+fn remove_atは範囲外ならinvalid_argument() {
+    let mut list = NbtList::new();
+    assert_eq!(ErrorCode::InvalidArgument, list.remove_at(0).unwrap_err().code());
+    list.push(NbtTag::Int(1)).unwrap();
+    list.push(NbtTag::Int(2)).unwrap();
+
+    // 範囲外の位置では何も取り除かない
+    for index in [2, usize::MAX] {
+        assert_eq!(ErrorCode::InvalidArgument, list.remove_at(index).unwrap_err().code());
+    }
+
+    assert_eq!(2, list.len());
+    assert_eq!(NbtTag::Int(1), list.remove_at(0).unwrap());
+    assert_eq!(Some(&NbtTag::Int(2)), list.get(0));
+}

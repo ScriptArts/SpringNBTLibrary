@@ -27,6 +27,11 @@ public static class NbtIo
         {
             throw new SpringNbtException(ErrorCode.Io, $"ファイルを読めない: {path}", error);
         }
+        // 空のパスやNUL文字を含むパスは、ArgumentExceptionになる
+        catch (ArgumentException error)
+        {
+            throw new SpringNbtException(ErrorCode.Io, $"ファイルを読めない: {path}", error);
+        }
 
         return ReadBytes(raw, options);
     }
@@ -174,6 +179,11 @@ public static class NbtIo
             throw new SpringNbtException(ErrorCode.Io, $"ファイルへ書けない: {path}", error);
         }
         catch (UnauthorizedAccessException error)
+        {
+            throw new SpringNbtException(ErrorCode.Io, $"ファイルへ書けない: {path}", error);
+        }
+        // 空のパスやNUL文字を含むパスは、ArgumentExceptionになる
+        catch (ArgumentException error)
         {
             throw new SpringNbtException(ErrorCode.Io, $"ファイルへ書けない: {path}", error);
         }

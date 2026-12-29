@@ -4,10 +4,12 @@
 開いたリージョンファイルはキャッシュし、:meth:`RegionFolder.close`でまとめて閉じる
 チャンク座標からリージョンを解決するので、利用側はリージョンの存在を意識しなくてよい
 ファイルの無いリージョンは読むだけでは開かず、ファイルもフォルダも作らない
+開いたリージョンも、変更が無ければファイルを作らない
 
 :class:`RegionFile`はファイル全体をメモリへ載せるため、キャッシュには``max_cached_regions``件の上限がある
 上限を超えると、最も長く使われていないものから書き出して閉じる
 書き出せなかったリージョンは閉じずに残し、次に古いものを閉じる
+そのリージョンは、書き出せるようになるまで後回しにする
 1つも閉じられないときは、最初のエラーになる
 大きなワールドを端から走査してもメモリを使い切らない
 
@@ -21,6 +23,7 @@ import os
 from collections import OrderedDict
 from typing import List, Optional
 
+from .._integers import describe
 from ..errors import ErrorCode, SpringNbtError
 from ..nbt import NbtCompound
 from ._files import file_exists
@@ -65,7 +68,7 @@ class RegionFolder:
         """
         if max_cached_regions < 1:
             raise SpringNbtError.invalid_argument(
-                "max_cached_regions は 1 以上でなければならない: %d" % max_cached_regions)
+                "max_cached_regions は 1 以上でなければならない: %s" % describe(max_cached_regions))
 
         exists = file_exists(directory)
 
@@ -147,15 +150,20 @@ class RegionFolder:
         """新しく1件開けるよう、上限を下回るまで古いものを閉じる
 
         書き出せないリージョンは開いたまま変更を持たせ、次に古いものを閉じる
-        並びは変えないので、次に空きを作るときもそのリージョンを先に試す
+        前に書き出しに失敗したリージョンは、ほかを閉じても上限を下回れないときだけ試す
+        容量が足りないときなどに、別のリージョンを開くたびに同じ書き出しを試し直さないようにする
+        最近使った順の並びは変えない
 
         :raises SpringNbtError: 閉じられないリージョンがあって上限を下回れない場合（最初のエラー）
         """
         first_error = None
 
-        # いちばん長く使っていないものから順に試す
-        # 閉じたものはキャッシュから外すので、並びを写してからたどる
-        for position, file in list(self._cache.items()):
+        # 長く使っていないものから順に並べ、前に失敗したものを後ろへ回す
+        # 安定な並べ替えなので、失敗の有無で分けた中の順は変わらない
+        candidates = sorted(self._cache.items(), key=lambda item: item[1]._write_failed)
+
+        # 閉じたものはキャッシュから外すので、写した並びをたどる
+        for position, file in candidates:
             # 空きができたら終わる
             if len(self._cache) < self.max_cached_regions:
                 return
@@ -197,23 +205,27 @@ class RegionFolder:
         return file.read_chunk(chunk_x, chunk_z)
 
     def write_chunk(self, chunk_x: int, chunk_z: int, tag: NbtCompound) -> None:
-        """チャンクをNBTとして書き込む"""
-        file = self._region_for(chunk_x, chunk_z)
+        """チャンクをNBTとして書き込む
 
-        if file is None:
-            raise SpringNbtError.invalid_argument(
-                "読み取り専用のフォルダには書き込めない: %s" % self.directory)
-
-        file.write_chunk(chunk_x, chunk_z, tag)
+        :raises SpringNbtError: 変更の無いリージョンのファイルが書き込み禁止かフォルダの場合（IO）
+            メモリの内容は変えない
+        """
+        self._writable_region_for(chunk_x, chunk_z).write_chunk(chunk_x, chunk_z, tag)
 
     def delete_chunk(self, chunk_x: int, chunk_z: int) -> bool:
         """チャンクを削除する
         削除できたらTrue
+
+        :raises SpringNbtError: 消すチャンクがあり、変更の無いリージョンのファイルが書き込み禁止かフォルダの場合（IO）
         """
         file = self._existing_region_for(chunk_x, chunk_z)
 
         if file is None:
             return False
+
+        # 消すチャンクがあるときだけ、ファイルを置き換えられるかを先に確かめる
+        if self._mode == RegionFileMode.READ_WRITE and file.has_chunk(chunk_x, chunk_z):
+            _ensure_first_change_allowed(file)
 
         return file.delete_chunk(chunk_x, chunk_z)
 
@@ -234,6 +246,7 @@ class RegionFolder:
 
     def flush(self) -> None:
         """開いている全リージョンの変更を書き出す
+        ファイルが無く変更も無いリージョンは書き出さない
 
         1つ失敗しても残りをすべて試し、最初のエラーを返す
         """
@@ -242,6 +255,10 @@ class RegionFolder:
 
         # 開いているリージョンをすべて書き出す
         for file in self._cache.values():
+            # ファイルが無く変更も無いリージョンは、空のファイルを作らないよう書き出さない
+            if file._missing_on_disk and not file._dirty:
+                continue
+
             try:
                 file.flush()
             except SpringNbtError as error:
@@ -297,10 +314,33 @@ class RegionFolder:
 
         return self.region(position.x, position.z)
 
-    def _region_for(self, chunk_x: int, chunk_z: int) -> Optional[RegionFile]:
+    def _writable_region_for(self, chunk_x: int, chunk_z: int) -> RegionFile:
+        """書き込み先のリージョンを開いて返す（内部用）
+        ここで失敗した場合は、同じリージョンのほかのチャンクも書けない
+
+        :raises SpringNbtError: 開けない場合と、ファイルを置き換えられない場合
+        """
         position = ChunkPos(chunk_x, chunk_z).region()
-        return self.region(position.x, position.z)
+        file = self.region(position.x, position.z)
+
+        # 読み取り専用のフォルダでは、ファイルの権限を調べる前に引数の誤りにする
+        if self._mode == RegionFileMode.READ_ONLY:
+            raise SpringNbtError.invalid_argument(
+                "読み取り専用のフォルダには書き込めない: %s" % self.directory)
+
+        _ensure_first_change_allowed(file)
+        return file
 
     def _ensure_open(self) -> None:
         if self._closed:
             raise SpringNbtError.invalid_argument("既に閉じられたリージョンフォルダ")
+
+
+def _ensure_first_change_allowed(file: RegionFile) -> None:
+    """変更の無いリージョンを初めて変える前に、ファイルを置き換えられるかを確かめる
+
+    書けないリージョンが変更を持ったまま溜まると、ほかのリージョンを開けなくなる
+    """
+    # 変更を持つリージョンは、初めて変えたときに確かめてある
+    if not file._dirty:
+        file._ensure_target_replaceable()

@@ -9,6 +9,7 @@ import struct
 import zlib
 from typing import Optional, List
 
+from .._integers import describe
 from ..errors import ErrorCode, SpringNbtError
 from . import _inflate, _recursion, mutf8
 from .tag import (
@@ -216,7 +217,7 @@ class _Reader:
     def _read_payload(self, tag_type: TagType, depth: int) -> NbtTag:
         # 深さ上限は型を問わず、ペイロードを読む前に検査する
         if depth > self._max_depth:
-            raise SpringNbtError.limit_exceeded("ネストが深すぎる (上限 %d)" % self._max_depth)
+            raise SpringNbtError.limit_exceeded("ネストが深すぎる (上限 %s)" % describe(self._max_depth))
 
         if tag_type == TagType.BYTE:
             return NbtByte(struct.unpack(">b", self._take(1))[0])
@@ -433,7 +434,7 @@ class _Writer:
     def _write_payload(self, tag: NbtTag, depth: int) -> None:
         # 読み込みと同じ数え方で、深さの上限を超えるタグは書き出さない
         if depth > self._max_depth:
-            raise SpringNbtError.limit_exceeded("ネストが深すぎる (上限 %d)" % self._max_depth)
+            raise SpringNbtError.limit_exceeded("ネストが深すぎる (上限 %s)" % describe(self._max_depth))
 
         # タグの型ごとに、決まったバイト表現で書き出す
         if isinstance(tag, NbtByte):
@@ -604,7 +605,7 @@ def read_bytes_at(data: bytes, offset: int,
 
     if offset < 0 or offset > len(data):
         raise SpringNbtError.invalid_argument(
-            "読み始める位置が範囲外: %d (長さ %d)" % (offset, len(data)))
+            "読み始める位置が範囲外: %s (長さ %d)" % (describe(offset), len(data)))
 
     reader = _Reader(data, effective.max_depth, offset)
 
@@ -664,8 +665,9 @@ def read_file(path: str, options: Optional[NbtReadOptions] = None) -> NamedTag:
     try:
         with open(path, "rb") as handle:
             data = handle.read()
-    except OSError as error:
-        raise SpringNbtError(ErrorCode.IO, "ファイルを読めない: %s" % path) from error
+    except (OSError, ValueError) as error:
+        # NULや孤立サロゲートを含むなど、ファイル名にできないパスはValueErrorになる
+        raise SpringNbtError(ErrorCode.IO, "ファイルを読めない: %r" % (path,)) from error
 
     return read_bytes(data, options)
 
@@ -709,8 +711,9 @@ def write_file(path: str, named: NamedTag, options: Optional[NbtWriteOptions] = 
     try:
         with open(path, "wb") as handle:
             handle.write(data)
-    except OSError as error:
-        raise SpringNbtError(ErrorCode.IO, "ファイルへ書けない: %s" % path) from error
+    except (OSError, ValueError) as error:
+        # NULや孤立サロゲートを含むなど、ファイル名にできないパスはValueErrorになる
+        raise SpringNbtError(ErrorCode.IO, "ファイルへ書けない: %r" % (path,)) from error
 
 
 def write_stream(stream, named: NamedTag, options: Optional[NbtWriteOptions] = None) -> None:

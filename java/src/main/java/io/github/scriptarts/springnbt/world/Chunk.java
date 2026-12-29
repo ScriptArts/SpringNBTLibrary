@@ -814,8 +814,9 @@ public final class Chunk {
      */
     private List<BlockData> findBlockData(ChunkFormat chunkFormat, int x, int y, int z) {
         List<BlockData> found = new ArrayList<>();
-        int absoluteX = (x() * 16) + x;
-        int absoluteZ = (z() * 16) + z;
+        // xPosとzPosはデータの値なので、16倍しても桁あふれしないlongで計算する
+        long absoluteX = (x() * 16L) + x;
+        long absoluteZ = (z() * 16L) + z;
         NbtCompound body = body();
 
         // 3つのリストは形が同じなので、まとめて同じ処理をかける
@@ -842,7 +843,7 @@ public final class Chunk {
     }
 
     /** 付随データの要素が、指定の絶対座標を指しているか */
-    private static boolean matchesPosition(NbtCompound entry, int x, int y, int z) {
+    private static boolean matchesPosition(NbtCompound entry, long x, int y, long z) {
         // 座標がそろっていないか、Intでない要素は、対象かどうか判断できないので触らない
         return entry.opt("x") instanceof NbtInt entryX
                 && entry.opt("y") instanceof NbtInt entryY

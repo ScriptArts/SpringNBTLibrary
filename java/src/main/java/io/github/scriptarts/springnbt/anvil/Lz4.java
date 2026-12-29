@@ -50,22 +50,25 @@ final class Lz4 {
      * LZ4Blockの連結を展開する
      *
      * @param payload 圧縮済みペイロード
+     * @param maxSize 展開した合計の上限
      * @return 展開後のバイト列
+     * @throws SpringNbtException 壊れている、または上限を超えた場合
      */
-    static byte[] decompress(byte[] payload) {
+    static byte[] decompress(byte[] payload, long maxSize) {
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         int position = 0;
 
         // 入力を使い切るまでブロックを読み続ける
         while (position < payload.length) {
-            position = decompressBlock(payload, position, output);
+            position = decompressBlock(payload, position, output, maxSize);
         }
 
         return output.toByteArray();
     }
 
     /** ブロックを1つ展開し、次のブロックの開始位置を返す */
-    private static int decompressBlock(byte[] payload, int position, ByteArrayOutputStream output) {
+    private static int decompressBlock(
+            byte[] payload, int position, ByteArrayOutputStream output, long maxSize) {
         if (position + HEADER_LENGTH > payload.length) {
             throw SpringNbtException.malformed(
                     "LZ4: ブロックヘッダが足りない（" + (payload.length - position) + " バイト）");
@@ -88,6 +91,11 @@ final class Lz4 {
         // 足すと桁あふれする値があるので、右辺から引いて比べる
         if (compressedLength > payload.length - body) {
             throw SpringNbtException.malformed("LZ4: ブロック本体が入力からはみ出している");
+        }
+
+        // 合計が上限を超えるブロックは、展開先を確保する前に打ち切る
+        if (originalLength > maxSize - output.size()) {
+            throw SpringNbtException.limitExceeded("展開後のサイズが上限 " + maxSize + " バイトを超えた");
         }
 
         if (method == METHOD_STORED) {

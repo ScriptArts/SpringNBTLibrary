@@ -817,13 +817,68 @@ fn 書き出せないリージョンは残して次に古いリージョンを�
     assert!(work.join("r.1.0.mca").is_file());
     assert!(!work.join("r.2.0.mca").exists());
 
-    // 閉じられなかったリージョンは最近使った扱いにしないので、書けるようになれば最初に閉じる
+    // 一度書き出せなかったリージョンは後回しにするので、書けるようになっても先にほかを閉じる
     std::fs::remove_dir(&blocked).unwrap();
     folder.write_chunk_nbt(128, 0, &sample_chunk(128, 0)).unwrap();
-    assert!(blocked.is_file());
-    assert!(!work.join("r.2.0.mca").exists());
-    assert_eq!(0, read_x_pos(&open_read(&blocked), 0, 0));
+    assert!(!blocked.exists());
+    assert!(work.join("r.2.0.mca").is_file());
+
+    // 後回しにしたリージョンの変更は失われない
     folder.close().unwrap();
+    assert_eq!(0, read_x_pos(&open_read(&blocked), 0, 0));
+}
+
+#[test]
+fn 書き出しに成功したリージョンは後回しをやめる() {
+    let work = WorkDir::new("lru-recovered");
+    let blocked = work.join("r.0.0.mca");
+    let mut folder =
+        RegionFolder::open_with_limit(&work.path, RegionFileMode::ReadWrite, 3).unwrap();
+
+    // いちばん古いリージョンを書けなくして、追い出しに一度失敗させる
+    for region in 0..3i32 {
+        folder.write_chunk_nbt(region * 32, 0, &sample_chunk(region * 32, 0)).unwrap();
+    }
+
+    std::fs::create_dir(&blocked).unwrap();
+    folder.write_chunk_nbt(96, 0, &sample_chunk(96, 0)).unwrap();
+
+    // flushで書き出せたので、次の追い出しでは古い順のとおり最初に閉じる
+    std::fs::remove_dir(&blocked).unwrap();
+    folder.flush().unwrap();
+    folder.write_chunk_nbt(128, 0, &sample_chunk(128, 0)).unwrap();
+
+    // 閉じたリージョンは、ファイルを消すとチャンクが無くなる
+    std::fs::remove_file(&blocked).unwrap();
+    assert!(!folder.has_chunk(0, 0).unwrap());
+    folder.close().unwrap();
+}
+
+#[test]
+fn 後回しのリージョンしか閉じられなければそれを試す() {
+    let work = WorkDir::new("lru-only-deferred");
+    let blocked = [work.join("r.0.0.mca"), work.join("r.1.0.mca")];
+    let mut folder =
+        RegionFolder::open_with_limit(&work.path, RegionFileMode::ReadWrite, 2).unwrap();
+    folder.write_chunk_nbt(0, 0, &sample_chunk(0, 0)).unwrap();
+    folder.write_chunk_nbt(32, 0, &sample_chunk(32, 0)).unwrap();
+
+    // 両方の追い出しに失敗させて、どちらも後回しにする
+    for path in &blocked {
+        std::fs::create_dir(path).unwrap();
+    }
+
+    assert_code(folder.write_chunk_nbt(64, 0, &sample_chunk(64, 0)), ErrorCode::Io);
+
+    // 後ろの1つだけ書けるようにすると、それを閉じて空きを作る
+    std::fs::remove_dir(&blocked[1]).unwrap();
+    folder.write_chunk_nbt(64, 0, &sample_chunk(64, 0)).unwrap();
+    assert!(blocked[1].is_file());
+    assert_eq!(2, folder.cached_region_count());
+
+    std::fs::remove_dir(&blocked[0]).unwrap();
+    folder.close().unwrap();
+    assert_eq!(0, read_x_pos(&open_read(&blocked[0]), 0, 0));
 }
 
 #[test]
@@ -858,6 +913,217 @@ fn どのリージョンも閉じられなければ最初のエラーを返す()
         let file = open_read(&work.join(&format!("r.{region}.0.mca")));
         assert_eq!(region * 32, read_x_pos(&file, region * 32, 0));
     }
+}
+
+/// チャンク(0, 0)を持つ`r.0.0.mca`を作り、それを読んだだけのフォルダを返す
+fn folder_with_read_region(directory: &Path, limit: usize) -> RegionFolder {
+    let mut folder =
+        RegionFolder::open_with_limit(directory, RegionFileMode::ReadWrite, limit).unwrap();
+    folder.write_chunk_nbt(0, 0, &sample_chunk(0, 0)).unwrap();
+    folder.close().unwrap();
+
+    // 読んだだけの、変更の無いリージョンをキャッシュに置く
+    let mut folder =
+        RegionFolder::open_with_limit(directory, RegionFileMode::ReadWrite, limit).unwrap();
+    assert!(folder.has_chunk(0, 0).unwrap());
+    folder
+}
+
+/// 読んだあとのファイルを同じ名前のディレクトリに置き換えて、書けなくする
+fn block_file(path: &Path) {
+    std::fs::rename(path, path.with_extension("aside")).unwrap();
+    std::fs::create_dir(path).unwrap();
+}
+
+/// [`block_file`]で置き換えたファイルを元に戻す
+fn unblock_file(path: &Path) {
+    std::fs::remove_dir(path).unwrap();
+    std::fs::rename(path.with_extension("aside"), path).unwrap();
+}
+
+#[test]
+fn 置き換えられないリージョンは内容を変える前にioになる() {
+    let work = WorkDir::new("check-before-change");
+    let path = work.join("r.0.0.mca");
+    let mut folder = folder_with_read_region(&work.path, 8);
+    block_file(&path);
+
+    assert_code(folder.write_chunk_nbt(1, 0, &sample_chunk(1, 0)), ErrorCode::Io);
+    assert_code(folder.delete_chunk(0, 0), ErrorCode::Io);
+    // 消すチャンクが無ければ、置き換えられるかを調べない
+    assert!(!folder.delete_chunk(2, 0).unwrap());
+
+    // メモリの内容は変わらないので、書き出すものは無い
+    assert!(folder.has_chunk(0, 0).unwrap());
+    assert!(!folder.has_chunk(1, 0).unwrap());
+    folder.flush().unwrap();
+
+    // 書けるようにすれば、同じフォルダで書ける
+    unblock_file(&path);
+    folder.write_chunk_nbt(1, 0, &sample_chunk(1, 0)).unwrap();
+    assert!(folder.delete_chunk(0, 0).unwrap());
+    folder.close().unwrap();
+    let written = open_read(&path);
+    assert!(!written.has_chunk(0, 0).unwrap());
+    assert!(written.has_chunk(1, 0).unwrap());
+}
+
+#[test]
+fn 書き込み禁止のリージョンは内容を変える前にioになる() {
+    let work = WorkDir::new("check-readonly");
+    let path = work.join("r.0.0.mca");
+    let mut folder = folder_with_read_region(&work.path, 8);
+    let original = std::fs::metadata(&path).unwrap().permissions();
+    let mut read_only = original.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&path, read_only).unwrap();
+
+    // 管理者などで書き込み禁止が効かない環境では確かめられない
+    if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+        std::fs::set_permissions(&path, original).unwrap();
+        return;
+    }
+
+    assert_code(folder.write_chunk_nbt(1, 0, &sample_chunk(1, 0)), ErrorCode::Io);
+    assert_code(folder.delete_chunk(0, 0), ErrorCode::Io);
+    assert!(!folder.has_chunk(1, 0).unwrap());
+    folder.close().unwrap();
+    std::fs::set_permissions(&path, original).unwrap();
+}
+
+#[test]
+fn 置き換えられないリージョンがあっても上限を超えて別のリージョンを開ける() {
+    let work = WorkDir::new("check-no-pileup");
+    let paths = [work.join("r.0.0.mca"), work.join("r.1.0.mca")];
+    let mut folder = folder_with_read_region(&work.path, 2);
+    folder.write_chunk_nbt(32, 0, &sample_chunk(32, 0)).unwrap();
+    folder.flush().unwrap();
+
+    // 開いている2つのリージョンを、どちらも書けなくする
+    for path in &paths {
+        block_file(path);
+    }
+
+    assert_code(folder.write_chunk_nbt(1, 0, &sample_chunk(1, 0)), ErrorCode::Io);
+    assert_code(folder.write_chunk_nbt(33, 0, &sample_chunk(33, 0)), ErrorCode::Io);
+
+    // 変更が溜まっていないので、次のリージョンへ書ける
+    folder.write_chunk_nbt(64, 0, &sample_chunk(64, 0)).unwrap();
+    folder.close().unwrap();
+    assert!(work.join("r.2.0.mca").is_file());
+}
+
+#[test]
+fn フォルダはファイルも変更も無いリージョンを書き出さない() {
+    let work = WorkDir::new("no-empty-region");
+    let directory = work.join("region");
+    let mut folder =
+        RegionFolder::open_with_limit(&directory, RegionFileMode::ReadWrite, 1).unwrap();
+
+    // flushではファイルもフォルダも作らない
+    assert!(folder.region(0, 0).unwrap().is_some());
+    folder.flush().unwrap();
+    assert!(!directory.exists());
+
+    // 追い出しとcloseでも作らない
+    assert!(folder.region(1, 0).unwrap().is_some());
+    assert!(!directory.exists());
+    folder.close().unwrap();
+    assert!(!directory.exists());
+
+    // 直接開いたリージョンはflushで空のファイルを作る
+    let mut direct = open_write(&directory.join("r.2.0.mca"));
+    direct.flush().unwrap();
+    assert_eq!(vec!["r.2.0.mca"], names(&directory));
+}
+
+// ---------------------------------------------------------------------------
+// チャンク座標がi32に収まらないリージョン
+// ---------------------------------------------------------------------------
+
+#[test]
+fn i32に収まらないリージョンでもoptimizeできる() {
+    let names = [
+        "r.67108864.0.mca",
+        "r.0.67108864.mca",
+        "r.-67108865.0.mca",
+        "r.2147483647.2147483647.mca",
+        "r.-2147483648.-2147483648.mca",
+    ];
+
+    // チャンク座標がi32を超える向きをすべて確かめる
+    for name in names {
+        let work = WorkDir::new("huge-region");
+        let original = work.join("r.0.0.mca");
+        let path = work.join(name);
+        let mut region = open_write(&original);
+        region.write_chunk(31, 31, &sample_chunk(31, 31), ChunkCompression::Zlib).unwrap();
+        region.write_chunk(0, 0, &sample_chunk(0, 0), ChunkCompression::Zlib).unwrap();
+        region.close().unwrap();
+        std::fs::rename(&original, &path).unwrap();
+
+        let mut region = open_write(&path);
+        region.optimize().unwrap();
+        region.close().unwrap();
+
+        // 名前を戻すと、詰め直したあとも中身が同じだと読める
+        std::fs::rename(&path, &original).unwrap();
+        let reread = open_read(&original);
+        assert_eq!(31, read_x_pos(&reread, 31, 31), "{name}");
+        assert_eq!(0, read_x_pos(&reread, 0, 0), "{name}");
+    }
+}
+
+#[test]
+fn i32に収まらないリージョンの外部チャンクもoptimizeできる() {
+    let work = WorkDir::new("huge-region-external");
+    let original = work.join("r.0.0.mca");
+    let path = work.join("r.67108864.0.mca");
+    let mut region = open_write(&original);
+    region.write_chunk_raw(1, 0, &raw_chunk(external_bytes(6))).unwrap();
+    region.close().unwrap();
+    std::fs::rename(&original, &path).unwrap();
+    std::fs::rename(work.join("c.1.0.mcc"), work.join("c.2147483649.0.mcc")).unwrap();
+
+    let mut region = open_write(&path);
+    region.optimize().unwrap();
+    region.close().unwrap();
+    assert_eq!(vec!["c.2147483649.0.mcc", "r.67108864.0.mca"], names(&work.path));
+
+    std::fs::rename(&path, &original).unwrap();
+    std::fs::rename(work.join("c.2147483649.0.mcc"), work.join("c.1.0.mcc")).unwrap();
+    assert_eq!(external_bytes(6), read_data(&open_read(&original), 1, 0));
+}
+
+#[test]
+fn i32に収まらないリージョンのほかの操作はpanicしない() {
+    let work = WorkDir::new("huge-region-api");
+    let path = work.join("r.67108864.0.mca");
+    let mut region = open_write(&path);
+    let raw = raw_chunk(vec![1]);
+
+    // どのi32の座標も担当外になる
+    for chunk_x in [0, i32::MAX, i32::MIN] {
+        assert_code(region.has_chunk(chunk_x, 0), ErrorCode::InvalidArgument);
+        assert_code(region.timestamp(chunk_x, 0), ErrorCode::InvalidArgument);
+        assert_code(region.set_timestamp(chunk_x, 0, 1), ErrorCode::InvalidArgument);
+        assert_code(region.read_chunk_raw(chunk_x, 0), ErrorCode::InvalidArgument);
+        assert_code(region.read_chunk(chunk_x, 0), ErrorCode::InvalidArgument);
+        assert_code(region.write_chunk_raw(chunk_x, 0, &raw), ErrorCode::InvalidArgument);
+        assert_code(
+            region.write_chunk(chunk_x, 0, &sample_chunk(0, 0), ChunkCompression::Zlib),
+            ErrorCode::InvalidArgument,
+        );
+        assert_code(region.delete_chunk(chunk_x, 0), ErrorCode::InvalidArgument);
+    }
+
+    assert_eq!(67_108_864, region.region_x());
+    assert!(region.chunk_positions().unwrap().is_empty());
+    assert_eq!(2 * SECTOR_SIZE, region.to_bytes().unwrap().len());
+    region.optimize().unwrap();
+    region.flush().unwrap();
+    region.close().unwrap();
+    assert!(path.is_file());
 }
 
 // ---------------------------------------------------------------------------

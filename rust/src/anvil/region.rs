@@ -40,6 +40,10 @@ const MAX_SECTORS: usize = 255;
 /// 超えると外部ファイルへ退避する
 const MAX_INLINE_PAYLOAD: usize = (MAX_SECTORS * SECTOR_SIZE) - 5;
 
+/// 1チャンクを展開した大きさの上限
+/// 壊れたデータや悪意のあるデータで、メモリを使い切らないため
+const MAX_CHUNK_BYTES: usize = 1 << 30;
+
 /// リージョンファイル内でチャンクに使われる圧縮方式
 ///
 /// NBT層の[`Compression`]とは違うものであることに注意
@@ -241,6 +245,8 @@ pub struct RegionFile {
     data: Vec<u8>,
     dirty: bool,
     closed: bool,
+    /// 最後の書き出しに失敗したか
+    flush_failed: bool,
     /// 開いたときにファイルがまだ無かったか
     /// 無ければ、変更が無くても書き出すときに作る
     missing_on_disk: bool,
@@ -312,6 +318,7 @@ impl RegionFile {
             data,
             dirty: false,
             closed: false,
+            flush_failed: false,
             missing_on_disk: !exists,
             pending_external: BTreeMap::new(),
         };
@@ -551,7 +558,12 @@ impl RegionFile {
     pub fn read_chunk_raw(&self, chunk_x: i32, chunk_z: i32) -> Result<Option<RawChunk>> {
         self.ensure_open()?;
         let index = self.index_of(chunk_x, chunk_z)?;
+        self.read_raw_at(index)
+    }
 
+    /// 添字のチャンクを圧縮されたまま取り出す
+    /// 存在しなければ`None`
+    fn read_raw_at(&self, index: usize) -> Result<Option<RawChunk>> {
         if self.sector_counts[index] == 0 {
             return Ok(None);
         }
@@ -559,6 +571,8 @@ impl RegionFile {
         let start = self.offsets[index] * SECTOR_SIZE;
         let length = self.read_unsigned(start, 4) as u32 as i32;
         let scheme_byte = self.data[start + 4];
+
+        let (chunk_x, chunk_z) = self.coordinates_of(index);
 
         if length < 1 {
             return Err(Error::new(
@@ -586,7 +600,7 @@ impl RegionFile {
             }
 
             // 最上位ビットが立っている場合、本体はc.X.Z.mccにある
-            let payload = self.read_external_file(chunk_x, chunk_z)?;
+            let payload = self.read_external_file(index)?;
             return Ok(Some(RawChunk { compression, data: payload, external: true }));
         }
 
@@ -596,13 +610,15 @@ impl RegionFile {
 
     /// チャンクをNBTとして読む
     /// 存在しなければ`None`
+    ///
+    /// 圧縮されたチャンクは、展開した大きさが1GiBを超えると[`ErrorCode::LimitExceeded`]
     pub fn read_chunk(&self, chunk_x: i32, chunk_z: i32) -> Result<Option<NbtCompound>> {
         let raw = match self.read_chunk_raw(chunk_x, chunk_z)? {
             Some(value) => value,
             None => return Ok(None),
         };
 
-        let plain = decompress_chunk(&raw)?;
+        let plain = decompress_chunk(&raw, MAX_CHUNK_BYTES)?;
         let options =
             NbtReadOptions { compression: Compression::None, ..NbtReadOptions::default() };
         Ok(Some(read_bytes(&plain, &options)?.tag))
@@ -780,15 +796,8 @@ impl RegionFile {
                 continue;
             }
 
-            let local_x = (index % 32) as i32;
-            let local_z = (index / 32) as i32;
-            let raw = self.read_chunk_raw(
-                (self.region_x * 32) + local_x,
-                (self.region_z * 32) + local_z,
-            )?;
-
-            // 存在するチャンクだけを集める
-            if let Some(value) = raw {
+            // 座標はi32に収まらないことがあるので、添字のまま読む
+            if let Some(value) = self.read_raw_at(index)? {
                 collected.push((index, value));
             }
         }
@@ -840,6 +849,11 @@ impl RegionFile {
     /// 書き出せない場合は[`ErrorCode::Io`]を返す
     /// 変更はメモリに残るので、もう一度呼べば書き出せる
     pub fn flush(&mut self) -> Result<()> {
+        self.flush_with(&files::Disk)
+    }
+
+    /// ファイル操作を指定して書き出す
+    fn flush_with(&mut self, ops: &dyn files::FileOps) -> Result<()> {
         self.ensure_open()?;
 
         if self.mode == RegionFileMode::ReadOnly {
@@ -854,15 +868,18 @@ impl RegionFile {
 
         self.write_header();
         // 読み書きで開いたフォルダがまだ無ければ、書き出す前に作る
-        self.ensure_directory()?;
-
-        self.save().map_err(|error| {
-            Error::with_source(
-                ErrorCode::Io,
-                format!("ファイルへ書けない: {}", self.path.display()),
-                error,
-            )
-        })?;
+        let saved = self.ensure_directory(ops).and_then(|()| {
+            self.save(ops).map_err(|error| {
+                Error::with_source(
+                    ErrorCode::Io,
+                    format!("ファイルへ書けない: {}", self.path.display()),
+                    error,
+                )
+            })
+        });
+        // フォルダが追い出しの順を決められるよう、書き出せたかを覚えておく
+        self.flush_failed = saved.is_err();
+        saved?;
 
         self.pending_external.clear();
         self.dirty = false;
@@ -871,16 +888,13 @@ impl RegionFile {
     }
 
     /// `.mcc`と`.mca`を置き換えてから、要らない`.mcc`を消す
-    fn save(&self) -> Result<()> {
-        let mut writes: Vec<(PathBuf, &[u8])> = Vec::new();
+    fn save(&self, ops: &dyn files::FileOps) -> Result<()> {
+        let mut writes = Vec::new();
         let mut removals = Vec::new();
 
         // 何かを変える前に、置き換えるファイルと消すファイルをすべて調べる
         for (&index, data) in &self.pending_external {
-            let external = self.external_path(
-                (self.region_x * 32) + (index % 32) as i32,
-                (self.region_z * 32) + (index / 32) as i32,
-            );
+            let external = self.external_path(index);
 
             match data {
                 None => {
@@ -890,7 +904,7 @@ impl RegionFile {
                 Some(bytes) => {
                     let target = files::resolve_link(&external)?;
                     files::ensure_replaceable(&target)?;
-                    writes.push((target, bytes.as_slice()));
+                    writes.push(files::Replacement::new(target, bytes.as_slice()));
                 }
             }
         }
@@ -898,15 +912,47 @@ impl RegionFile {
         let region_target = files::resolve_link(&self.path)?;
         files::ensure_replaceable(&region_target)?;
         // .mccを先に置き換え、.mcaを最後にする
-        writes.push((region_target, self.data.as_slice()));
-        files::replace(&writes)?;
+        writes.push(files::Replacement::new(region_target, self.data.as_slice()));
+        files::replace(&writes, ops)?;
 
         // 新しい.mcaから参照されなくなった.mccを消す
         for external in removals {
-            files::remove_if_exists(&external)?;
+            files::remove_if_exists(&external, ops)?;
         }
 
         Ok(())
+    }
+
+    /// ファイルがまだ無く、変更も無いか
+    /// このまま書き出すと、チャンクの無いファイルができる
+    pub(super) fn is_untouched_new_file(&self) -> bool {
+        self.missing_on_disk && !self.dirty
+    }
+
+    /// 最後の書き出しに失敗したままか
+    pub(super) fn flush_failed(&self) -> bool {
+        self.flush_failed
+    }
+
+    /// 変更の無いリージョンを初めて変える前に、ファイルを置き換えられるか確かめる
+    ///
+    /// 書き出せないリージョンが変更を持つと追い出せなくなるので、フォルダはメモリを変える前にここで断る
+    pub(super) fn ensure_changeable(&self) -> Result<()> {
+        // すでに変更があるリージョンと、書き出さないリージョンは調べない
+        if self.dirty || self.mode == RegionFileMode::ReadOnly {
+            return Ok(());
+        }
+
+        // リンクなら、実際に置き換える先を調べる
+        let checked =
+            files::resolve_link(&self.path).and_then(|target| files::ensure_replaceable(&target));
+        checked.map_err(|error| {
+            Error::with_source(
+                ErrorCode::Io,
+                format!("ファイルを置き換えられない: {}", self.path.display()),
+                error,
+            )
+        })
     }
 
     /// チャンクが1つでもあるか
@@ -963,12 +1009,22 @@ impl RegionFile {
 
     // -- 外部ファイル (.mcc) ------------------------------------------------
 
-    fn external_path(&self, chunk_x: i32, chunk_z: i32) -> PathBuf {
+    /// 添字のチャンクの絶対座標
+    /// ファイル名のリージョン座標が大きいとi32に収まらないので、64ビットで返す
+    fn coordinates_of(&self, index: usize) -> (i64, i64) {
+        (
+            (i64::from(self.region_x) * 32) + (index % 32) as i64,
+            (i64::from(self.region_z) * 32) + (index / 32) as i64,
+        )
+    }
+
+    fn external_path(&self, index: usize) -> PathBuf {
+        let (chunk_x, chunk_z) = self.coordinates_of(index);
         self.directory.join(format!("c.{chunk_x}.{chunk_z}.mcc"))
     }
 
-    fn read_external_file(&self, chunk_x: i32, chunk_z: i32) -> Result<Vec<u8>> {
-        let external = self.external_path(chunk_x, chunk_z);
+    fn read_external_file(&self, index: usize) -> Result<Vec<u8>> {
+        let external = self.external_path(index);
 
         std::fs::read(&external).map_err(|error| {
             // ファイルが無いのはデータの誤り、それ以外は入出力の失敗
@@ -990,8 +1046,8 @@ impl RegionFile {
 
     /// ファイルを置くディレクトリが無ければ作る
     /// 読むだけの操作で空のディレクトリができないよう、書き出す直前にだけ呼ぶ
-    fn ensure_directory(&self) -> Result<()> {
-        std::fs::create_dir_all(&self.directory).map_err(|error| {
+    fn ensure_directory(&self, ops: &dyn files::FileOps) -> Result<()> {
+        files::create_directories(&self.directory, ops).map_err(|error| {
             Error::with_source(
                 ErrorCode::Io,
                 format!("ディレクトリを作れない: {}", self.directory.display()),
@@ -1017,14 +1073,16 @@ fn current_unix_seconds() -> i32 {
 }
 
 /// 圧縮済みペイロードを展開する
-fn decompress_chunk(raw: &RawChunk) -> Result<Vec<u8>> {
+/// 展開した大きさが`max_size`バイトを超えたら、途中で打ち切って`LIMIT_EXCEEDED`
+/// 無圧縮のチャンクは展開しないので、そのまま返す
+fn decompress_chunk(raw: &RawChunk, max_size: usize) -> Result<Vec<u8>> {
     match raw.compression {
         ChunkCompression::None => Ok(raw.data.clone()),
         // gzipとzlibはNBTの読み込みと同じ決まりで展開する
-        ChunkCompression::Gzip => inflate::gunzip(&raw.data, -1),
-        ChunkCompression::Zlib => inflate::unzlib(&raw.data, -1),
+        ChunkCompression::Gzip => inflate::gunzip(&raw.data, max_size as i64),
+        ChunkCompression::Zlib => inflate::unzlib(&raw.data, max_size as i64),
         // LZ4は読み込みのみ対応
-        ChunkCompression::Lz4 => lz4::decompress(&raw.data),
+        ChunkCompression::Lz4 => lz4::decompress(&raw.data, max_size),
         other => Err(Error::new(
             ErrorCode::UnsupportedFeature,
             format!(
@@ -1077,5 +1135,183 @@ impl fmt::Display for RawChunk {
             self.data.len(),
             self.external
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::anvil::files::recording::Recorder;
+
+    /// テストごとの一時フォルダを空にして作る
+    fn work_directory(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("springnbt-region-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    /// .mccへ退避される大きさの生データ
+    fn external() -> RawChunk {
+        RawChunk::new(ChunkCompression::None, vec![7; MAX_INLINE_PAYLOAD + 1])
+    }
+
+    /// 上限を指定して展開した結果の長さかエラーの分類を返す
+    fn decompressed_length(
+        compression: ChunkCompression,
+        data: &[u8],
+        max_size: usize,
+    ) -> std::result::Result<usize, ErrorCode> {
+        // エラーは分類だけを比べる
+        match decompress_chunk(&RawChunk::new(compression, data.to_vec()), max_size) {
+            Ok(plain) => Ok(plain.len()),
+            Err(error) => Err(error.code()),
+        }
+    }
+
+    /// LZ4Blockのブロックを1つ組み立てる
+    fn lz4_block(method: u8, original: i32, body: &[u8]) -> Vec<u8> {
+        let mut block = b"LZ4Block".to_vec();
+        block.push(method);
+        block.extend_from_slice(&(body.len() as i32).to_le_bytes());
+        block.extend_from_slice(&original.to_le_bytes());
+        block.extend_from_slice(&0i32.to_le_bytes());
+        block.extend_from_slice(body);
+        block
+    }
+
+    #[test]
+    fn zlibとgzipは展開した大きさが上限を超えるとlimit_exceeded() {
+        let plain = vec![0u8; 100_000];
+
+        // zlibとgzipの両方で確かめる
+        for compression in [ChunkCompression::Zlib, ChunkCompression::Gzip] {
+            let data = compress_chunk(&plain, compression).unwrap();
+            assert_eq!(Ok(100_000), decompressed_length(compression, &data, 100_000));
+            assert_eq!(
+                Err(ErrorCode::LimitExceeded),
+                decompressed_length(compression, &data, 99_999)
+            );
+        }
+    }
+
+    #[test]
+    fn gzipは後ろに続くメンバーも上限に数える() {
+        let member = compress_chunk(&[0u8; 100], ChunkCompression::Gzip).unwrap();
+        let data = [member.clone(), member].concat();
+
+        assert_eq!(Ok(200), decompressed_length(ChunkCompression::Gzip, &data, 200));
+        assert_eq!(
+            Err(ErrorCode::LimitExceeded),
+            decompressed_length(ChunkCompression::Gzip, &data, 199)
+        );
+    }
+
+    #[test]
+    fn lz4は全ブロックの合計が上限を超えるとlimit_exceeded() {
+        // 無圧縮の100バイトのブロックと、1つのマッチで100バイトになる圧縮ブロック
+        let stored = lz4_block(0x10, 100, &[1; 100]);
+        let packed = lz4_block(0x20, 100, &[0x1F, 0x41, 0x01, 0x00, 80]);
+        let data = [stored, packed].concat();
+
+        assert_eq!(Ok(200), decompressed_length(ChunkCompression::Lz4, &data, 200));
+        assert_eq!(
+            Err(ErrorCode::LimitExceeded),
+            decompressed_length(ChunkCompression::Lz4, &data, 199)
+        );
+        assert_eq!(
+            Err(ErrorCode::LimitExceeded),
+            decompressed_length(ChunkCompression::Lz4, &data, 99)
+        );
+    }
+
+    #[test]
+    fn lz4は宣言だけが上限を超えるブロックも展開しない() {
+        // 本体は1バイトしか無いが、宣言は上限を超える
+        let data = lz4_block(0x20, 200, &[0]);
+
+        assert_eq!(
+            Err(ErrorCode::LimitExceeded),
+            decompressed_length(ChunkCompression::Lz4, &data, 100)
+        );
+        // 上限に収まる宣言なら、壊れたデータとして扱う
+        assert_eq!(
+            Err(ErrorCode::MalformedData),
+            decompressed_length(ChunkCompression::Lz4, &data, 200)
+        );
+    }
+
+    #[test]
+    fn 名前の変更をすべて終えてからフォルダを同期し_そのあと要らないmccを消す() {
+        let work = work_directory("sync-order");
+        let path = work.join("r.0.0.mca");
+        let mut region = RegionFile::open(&path, RegionFileMode::ReadWrite).unwrap();
+        region.write_chunk_raw(0, 0, &external()).unwrap();
+        region.flush().unwrap();
+
+        // (0, 0)の.mccは要らなくなり、(1, 0)の.mccは新しく置く
+        let small = RawChunk::new(ChunkCompression::None, vec![1]);
+        region.write_chunk_raw(0, 0, &small).unwrap();
+        region.write_chunk_raw(1, 0, &external()).unwrap();
+        let recorder = Recorder::new(&work);
+        region.flush_with(&recorder).unwrap();
+
+        assert_eq!(
+            vec!["rename c.1.0.mcc", "rename r.0.0.mca", "sync ", "remove c.0.0.mcc"],
+            *recorder.events.borrow()
+        );
+        drop(region);
+        std::fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn 作ったフォルダの親を同期する() {
+        let work = work_directory("sync-created");
+        let path = work.join("new/region/r.0.0.mca");
+        let mut region = RegionFile::open(&path, RegionFileMode::ReadWrite).unwrap();
+        region.write_chunk_raw(0, 0, &RawChunk::new(ChunkCompression::None, vec![1])).unwrap();
+        let recorder = Recorder::new(&work);
+        region.flush_with(&recorder).unwrap();
+
+        // newの親、regionの親、ファイルを置いたregionの順
+        assert_eq!(
+            vec![
+                "sync ",
+                "sync new",
+                "rename new/region/r.0.0.mca",
+                "sync new/region",
+                "remove new/region/c.0.0.mcc",
+            ],
+            *recorder.events.borrow()
+        );
+        drop(region);
+        std::fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn リンクの先のフォルダを同期する() {
+        // リンクを作れない環境では確かめない
+        #[cfg(unix)]
+        {
+            let work = work_directory("sync-link");
+            std::fs::create_dir(work.join("real")).unwrap();
+            std::fs::create_dir(work.join("region")).unwrap();
+            std::os::unix::fs::symlink(work.join("real/r.0.0.mca"), work.join("region/r.0.0.mca"))
+                .unwrap();
+            let mut region =
+                RegionFile::open(work.join("region/r.0.0.mca"), RegionFileMode::ReadWrite).unwrap();
+            region.write_chunk_raw(0, 0, &RawChunk::new(ChunkCompression::None, vec![1])).unwrap();
+            let recorder = Recorder::new(&work);
+            region.flush_with(&recorder).unwrap();
+
+            // リンクを置いたフォルダから、要らない.mccを消す
+            assert_eq!(
+                vec!["rename real/r.0.0.mca", "sync real", "remove region/c.0.0.mcc"],
+                *recorder.events.borrow()
+            );
+            drop(region);
+            std::fs::remove_dir_all(&work).unwrap();
+        }
     }
 }

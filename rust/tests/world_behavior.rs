@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use spring_nbt_library::anvil::{RegionFile, RegionFileMode, ChunkCompression};
 use spring_nbt_library::error::{ErrorCode, Result};
 use spring_nbt_library::nbt::tag::{NbtCompound, NbtList, NbtString, NbtTag, TagType};
-use spring_nbt_library::nbt::{write_file, NamedTag, NbtWriteOptions};
+use spring_nbt_library::nbt::{read_file, write_file, NamedTag, NbtReadOptions, NbtWriteOptions};
 use spring_nbt_library::world::{
     BitStorage, BlockState, Chunk, ChunkReadOptions, ChunkWriteOptions, Cuboid, Dimension,
     MinecraftWorld, PalettedContainer, VersionMismatchAction, WorldOpenOptions,
@@ -976,64 +976,234 @@ fn ワールドのcloseは1つの次元で失敗しても残りの次元を閉�
 }
 
 // ------------------------------------------------------------------
-// save_levelの後始末
+// save_levelの置き換え
 // ------------------------------------------------------------------
 
+/// `LevelName`で内容を見分けられるlevel.datを書く
+fn write_named_level(directory: &Path, name: &str) {
+    write_level(directory, 5023, |data| data.set_string("LevelName", name));
+}
+
+fn level_name_of(path: &Path) -> String {
+    let named = read_file(path, &NbtReadOptions::default()).unwrap();
+    named.tag.get_compound("Data").unwrap().get_string("LevelName").unwrap().to_string()
+}
+
+/// `opened`を読んで開いたワールドと、そのあと`disk`に書き換わったlevel.datを用意する
+/// 保存すると、level.datは`opened`、level.dat_oldは`disk`になる
+fn make_named_world(name: &str) -> (PathBuf, MinecraftWorld) {
+    let work = make_world(name, &[]);
+    write_named_level(&work, "opened");
+    let world = open_writable(&work);
+    write_named_level(&work, "disk");
+    (work, world)
+}
+
+/// フォルダの直下にある、`.tmp`で終わる名前
+fn temporary_files(directory: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+
+    // 直下の名前を調べる
+    for entry in std::fs::read_dir(directory).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+
+        // 一時ファイルの名前は.tmpで終わる
+        if name.ends_with(".tmp") {
+            found.push(name);
+        }
+    }
+
+    found.sort();
+    found
+}
+
+fn set_read_only(path: &Path) {
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
 #[test]
-fn save_levelが置き換えに失敗したら一時ファイルを残さない() {
-    let work = make_world("level-cleanup", &[]);
-    let temporary = work.join("level.dat.tmp");
+fn save_levelは前の内容をlevel_dat_oldに残す() {
+    let (work, mut world) = make_named_world("level-backup");
+
+    world.save_level().unwrap();
+
+    assert_eq!("opened", level_name_of(&work.join("level.dat")));
+    assert_eq!("disk", level_name_of(&work.join("level.dat_old")));
+    assert!(temporary_files(&work).is_empty());
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn save_levelは書き込み禁止のファイルでも何度でも保存できる() {
+    let (work, mut world) = make_named_world("level-read-only");
+    let level = work.join("level.dat");
     let backup = work.join("level.dat_old");
-    // 退避先をディレクトリにすると、一時ファイルを書いたあとの複製が失敗する
-    std::fs::create_dir(&backup).unwrap();
+    let writable = std::fs::metadata(&level).unwrap().permissions();
+    set_read_only(&level);
 
-    {
-        let mut world = open_writable(&work);
-        assert_eq!(ErrorCode::Io, code_of(world.save_level()));
-        assert!(!temporary.exists());
+    world.save_level().unwrap();
+    assert_eq!("opened", level_name_of(&level));
+    assert_eq!("disk", level_name_of(&backup));
 
-        std::fs::remove_dir(&backup).unwrap();
+    // 2つとも書き込み禁止にして、続けて2回保存する
+    set_read_only(&level);
+    set_read_only(&backup);
+    world.save_level().unwrap();
+    world.save_level().unwrap();
+
+    assert_eq!("opened", level_name_of(&level));
+    assert_eq!("opened", level_name_of(&backup));
+    assert!(temporary_files(&work).is_empty());
+
+    // Windowsは読み取り専用のファイルを消せないので、戻してから片付ける
+    std::fs::set_permissions(&level, writable.clone()).unwrap();
+    std::fs::set_permissions(&backup, writable).unwrap();
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn save_levelは置き換え先が空のフォルダでもioになり何も変えない() {
+    // どちらがフォルダでも、もう一方は変えない
+    for (folder, other) in [("level.dat", "level.dat_old"), ("level.dat_old", "level.dat")] {
+        let (work, mut world) = make_named_world("level-directory");
         world.save_level().unwrap();
-        assert!(backup.is_file());
-        assert!(!temporary.exists());
-    }
+        std::fs::remove_file(work.join(folder)).unwrap();
+        std::fs::create_dir(work.join(folder)).unwrap();
+        let before = std::fs::read(work.join(other)).unwrap();
 
+        assert_eq!(ErrorCode::Io, code_of(world.save_level()), "{folder}");
+
+        assert!(work.join(folder).is_dir(), "{folder}");
+        assert_eq!(0, std::fs::read_dir(work.join(folder)).unwrap().count(), "{folder}");
+        assert_eq!(before, std::fs::read(work.join(other)).unwrap(), "{folder}");
+        assert!(temporary_files(&work).is_empty(), "{folder}");
+        std::fs::remove_dir_all(&work).unwrap();
+    }
+}
+
+#[test]
+fn save_levelはlevel_datが無くてもlevel_dat_oldがフォルダならioになる() {
+    let (work, mut world) = make_named_world("level-backup-directory");
+    std::fs::remove_file(work.join("level.dat")).unwrap();
+    std::fs::create_dir(work.join("level.dat_old")).unwrap();
+
+    assert_eq!(ErrorCode::Io, code_of(world.save_level()));
+
+    assert!(!work.join("level.dat").exists());
+    assert!(work.join("level.dat_old").is_dir());
+    assert!(temporary_files(&work).is_empty());
     std::fs::remove_dir_all(&work).unwrap();
 }
 
 #[test]
-fn save_levelは同じ名前のディレクトリを消さない() {
-    let work = make_world("level-tmp-directory", &[]);
-    let temporary = work.join("level.dat.tmp");
-    std::fs::create_dir(&temporary).unwrap();
+fn save_levelはlevel_dat_tmpという名前のものに触らない() {
+    // ファイル、書き込み禁止のファイル、フォルダ
+    for kind in 0..3 {
+        let (work, mut world) = make_named_world("level-leftover");
+        let leftover = work.join("level.dat.tmp");
 
-    {
-        let mut world = open_writable(&work);
-        assert_eq!(ErrorCode::Io, code_of(world.save_level()));
-        assert!(temporary.is_dir());
+        // 種類に合わせて、残っていたものを作る
+        if kind == 2 {
+            std::fs::create_dir(&leftover).unwrap();
+        } else {
+            std::fs::write(&leftover, b"keep").unwrap();
+        }
+
+        let writable = std::fs::metadata(&leftover).unwrap().permissions();
+
+        // 2番目は書き込み禁止のファイルにする
+        if kind == 1 {
+            set_read_only(&leftover);
+        }
+
+        world.save_level().unwrap();
+
+        assert_eq!("opened", level_name_of(&work.join("level.dat")), "{kind}");
+        assert_eq!(vec!["level.dat.tmp"], temporary_files(&work), "{kind}");
+
+        // 残っていたものはそのまま残る
+        if kind == 2 {
+            assert!(leftover.is_dir());
+        } else {
+            assert_eq!(b"keep".to_vec(), std::fs::read(&leftover).unwrap(), "{kind}");
+        }
+
+        std::fs::set_permissions(&leftover, writable).unwrap();
+        std::fs::remove_dir_all(&work).unwrap();
     }
+}
 
-    std::fs::remove_dir_all(&work).unwrap();
+/// ファイルへのリンクを作る
+/// 作れない環境では偽を返す
+fn link_file(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, link).is_ok();
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(target, link).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let made = {
+        let _ = (target, link);
+        false
+    };
+    made
+}
+
+fn is_link(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).unwrap().file_type().is_symlink()
 }
 
 #[test]
-fn save_levelは書き込めずに残っていた一時ファイルを消さない() {
-    let work = make_world("level-tmp-readonly", &[]);
-    let temporary = work.join("level.dat.tmp");
-    std::fs::write(&temporary, b"keep").unwrap();
-    let original = std::fs::metadata(&temporary).unwrap().permissions();
-    let mut read_only = original.clone();
-    read_only.set_readonly(true);
-    std::fs::set_permissions(&temporary, read_only).unwrap();
+fn save_levelはリンクを残してリンク先を置き換える() {
+    let (work, mut world) = make_named_world("level-link");
+    let real = temp_world("level-link-real");
+    std::fs::rename(work.join("level.dat"), real.join("level.dat")).unwrap();
+    std::fs::write(real.join("backup"), b"old").unwrap();
+    // level.dat_oldは相対パスのリンクにする
+    let relative = Path::new("..").join(real.file_name().unwrap()).join("backup");
 
-    // 権限による制限が効かない環境では確かめられない
-    if std::fs::OpenOptions::new().write(true).open(&temporary).is_err() {
-        let mut world = open_writable(&work);
-        assert_eq!(ErrorCode::Io, code_of(world.save_level()));
-        assert_eq!(b"keep".to_vec(), std::fs::read(&temporary).unwrap());
+    let level_linked = link_file(&real.join("level.dat"), &work.join("level.dat"));
+    let backup_linked = link_file(&relative, &work.join("level.dat_old"));
+
+    // 2つともリンクを作れた環境でだけ確かめる
+    if level_linked && backup_linked {
+        world.save_level().unwrap();
+
+        assert!(is_link(&work.join("level.dat")));
+        assert!(is_link(&work.join("level.dat_old")));
+        assert_eq!("opened", level_name_of(&real.join("level.dat")));
+        assert_eq!("disk", level_name_of(&real.join("backup")));
+        assert!(temporary_files(&work).is_empty());
+        assert!(temporary_files(&real).is_empty());
     }
 
-    std::fs::set_permissions(&temporary, original).unwrap();
+    std::fs::remove_dir_all(&work).unwrap();
+    std::fs::remove_dir_all(&real).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn save_levelは権限を引き継ぐ() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode_of = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let (work, mut world) = make_named_world("level-mode");
+    let level = work.join("level.dat");
+    let backup = work.join("level.dat_old");
+    set_mode(&level, 0o600);
+
+    // 新しく作るlevel.dat_oldは、写し元のlevel.datの権限にする
+    world.save_level().unwrap();
+    assert_eq!(0o600, mode_of(&level));
+    assert_eq!(0o600, mode_of(&backup));
+
+    // 両方あれば、それぞれの権限のままにする
+    set_mode(&level, 0o640);
+    set_mode(&backup, 0o604);
+    world.save_level().unwrap();
+    assert_eq!(0o640, mode_of(&level));
+    assert_eq!(0o604, mode_of(&backup));
     std::fs::remove_dir_all(&work).unwrap();
 }
 
@@ -1355,22 +1525,61 @@ fn 寛容モードは添字がパレットに収まる幅を選ぶ() {
     }
 }
 
-#[test]
-fn 寛容モードで幅が1つに決まらなければmalformed_data() {
+/// 4つのバイオームをパレットに持ち、`data`を指定したコンテナのNBT
+fn four_biomes(data: Vec<i64>) -> NbtCompound {
     let mut nbt = NbtCompound::new();
-    nbt.set_long_array("data", vec![0; 4]);
+    nbt.set_long_array("data", data);
     nbt.set(
         "palette",
         string_list(&["minecraft:plains", "minecraft:desert", "minecraft:forest", "minecraft:swamp"]),
     );
+    nbt
+}
 
-    assert_eq!(ErrorCode::MalformedData, code_of(PalettedContainer::from_nbt(&nbt, 64, 1, true)));
+#[test]
+fn 寛容モードで幅によって中身が変わればmalformed_data() {
+    // ビット4だけが立つと、添字1の値が3bitでは2、4bitでは1になる
+    let longs = vec![0x10, 0, 0, 0];
 
-    // BitStorageだけで読むときは、長さに合う幅が3と4の2つあるので決まらない
-    assert_eq!(ErrorCode::MalformedData, code_of(BitStorage::from_longs(vec![0; 4], 2, 64, true)));
+    let container = PalettedContainer::from_nbt(&four_biomes(longs.clone()), 64, 1, true);
+    assert_eq!(ErrorCode::MalformedData, code_of(container));
+
+    // BitStorageだけで読むときも、長さに合う3と4で中身が違うので読まない
+    let storage = BitStorage::from_longs(longs.clone(), 2, 64, true);
+    assert_eq!(ErrorCode::MalformedData, code_of(storage));
 
     // 長さが指定の幅と合っていれば、その幅で読む
-    assert_eq!(4, BitStorage::from_longs(vec![0; 4], 4, 64, true).unwrap().bits_per_entry());
+    assert_eq!(1, BitStorage::from_longs(longs, 4, 64, true).unwrap().get(1).unwrap());
+}
+
+#[test]
+fn 寛容モードは幅が違っても中身が同じなら読む() {
+    // 最下位のビットは、3bitでも4bitでも添字0の値になる
+    for (first, expected) in [(0, "minecraft:plains"), (1, "minecraft:desert")] {
+        let longs = vec![first, 0, 0, 0];
+
+        let container =
+            PalettedContainer::from_nbt(&four_biomes(longs.clone()), 64, 1, true).unwrap();
+        assert_eq!(2, container.bits_per_entry(), "{first}");
+        assert_eq!(&text(expected), container.get(0).unwrap());
+        assert_eq!(&text("minecraft:plains"), container.get(1).unwrap());
+
+        // BitStorageは長さに合う幅のうち小さいほうで読む
+        let storage = BitStorage::from_longs(longs, 2, 64, true).unwrap();
+        assert_eq!(3, storage.bits_per_entry(), "{first}");
+        assert_eq!(first as u32, storage.get(0).unwrap());
+        assert_eq!(0, storage.get(1).unwrap());
+    }
+}
+
+#[test]
+fn 寛容モードで長さに合う幅が無ければmalformed_data() {
+    // 64要素が5 longになる幅は無い
+    let storage = BitStorage::from_longs(vec![0; 5], 4, 64, true);
+    assert_eq!(ErrorCode::MalformedData, code_of(storage));
+
+    let container = PalettedContainer::from_nbt(&four_biomes(vec![0; 5]), 64, 1, true);
+    assert_eq!(ErrorCode::MalformedData, code_of(container));
 }
 
 #[test]
@@ -1430,4 +1639,277 @@ fn positionsは座標の上限で終わる() {
     let found: Vec<i32> = box_.positions().take(5).map(|position| position.x).collect();
 
     assert_eq!(vec![i32::MAX - 1, i32::MAX], found);
+}
+
+// ------------------------------------------------------------------
+// 次元の列挙と、IDで開くときの判定
+// ------------------------------------------------------------------
+
+/// フォルダへのリンクを作る
+/// 作れない環境では偽を返す
+fn link_directory(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, link).is_ok();
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_dir(target, link).is_ok();
+    #[cfg(not(any(unix, windows)))]
+    let made = {
+        let _ = (target, link);
+        false
+    };
+    made
+}
+
+/// 上の階層を指すリンクと、ほかの場所を指すリンクを持つワールドを作る
+/// 戻り値は片付けるフォルダとワールド
+/// リンクを作れない環境では`None`
+fn make_linked_world(name: &str) -> Option<(PathBuf, PathBuf)> {
+    let base = temp_world(name);
+    let world = base.join("world");
+    let spaces = world.join("dimensions");
+    let space = spaces.join("mod");
+    std::fs::create_dir_all(spaces.join("minecraft/overworld/region")).unwrap();
+    std::fs::create_dir_all(space.join("real/region")).unwrap();
+    std::fs::create_dir_all(base.join("outside/region")).unwrap();
+    write_level(&world, 5023, |_| {});
+
+    let links = [
+        (world.clone(), spaces.join("up")),
+        (base.clone(), spaces.join("above")),
+        (space.clone(), space.join("real/back")),
+        (space.clone(), space.join("self")),
+        (space.join("real"), space.join("alias")),
+        (base.join("outside"), space.join("outside")),
+    ];
+
+    // リンクを順に作る
+    for (target, link) in links {
+        // 1つでも作れなければ確かめられない
+        if !link_directory(&target, &link) {
+            std::fs::remove_dir_all(&base).unwrap();
+            return None;
+        }
+    }
+
+    Some((base, world))
+}
+
+#[test]
+fn dimension_idsが返すidはすべて開ける() {
+    let Some((base, work)) = make_linked_world("linked-listed") else {
+        return;
+    };
+
+    {
+        let mut world = open_readonly(&work);
+        let ids = world.dimension_ids().unwrap();
+        assert_eq!(vec!["minecraft:overworld", "mod:alias", "mod:outside", "mod:real"], ids);
+
+        // 列挙した順に開く
+        for id in ids {
+            assert!(world.dimension(&id).unwrap().is_some(), "{id}");
+        }
+    }
+
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn 上の階層を指すリンクを通るidは無いものとする() {
+    let Some((base, work)) = make_linked_world("linked-up") else {
+        return;
+    };
+
+    {
+        let mut world = open_readonly(&work);
+        let ids = [
+            "up:dimensions/minecraft/overworld",
+            "above:world/dimensions/minecraft/overworld",
+            "mod:self/real",
+            "mod:real/back/real",
+            "mod:alias/back/real",
+        ];
+
+        // どのIDも上の階層を指すリンクを途中で通る
+        for id in ids {
+            assert!(world.dimension(id).unwrap().is_none(), "{id}");
+        }
+    }
+
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn dimension_idsに無い書き方のidは開けない() {
+    let Some((base, work)) = make_linked_world("linked-spelling") else {
+        return;
+    };
+
+    {
+        let mut world = open_readonly(&work);
+        // 大文字小文字を区別しないファイルシステムでも、一覧にある書き方だけを認める
+        let ids =
+            ["Minecraft:overworld", "minecraft:Overworld", "mod:REAL", "mod:real/", "mod:/real"];
+
+        // どのIDも、フォルダの名前と書き方が違う
+        for id in ids {
+            assert!(world.dimension(id).unwrap().is_none(), "{id}");
+        }
+    }
+
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn 名前にコロンを含む名前空間のフォルダは数えない() {
+    let work = temp_world("colon-namespace");
+    write_level(&work, 5023, |_| {});
+
+    // Windowsなど、コロンを含む名前を作れない環境では確かめない
+    if std::fs::create_dir_all(work.join("dimensions").join("a:b").join("c/region")).is_ok() {
+        let world = open_readonly(&work);
+        assert!(world.dimension_ids().unwrap().is_empty());
+    }
+
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+// ------------------------------------------------------------------
+// 権限が無くて調べられないフォルダ
+// ------------------------------------------------------------------
+
+/// 次元、データファイル、プレイヤーを持つ26.3のワールドを作る
+#[cfg(unix)]
+fn make_data_world(name: &str) -> PathBuf {
+    let work = make_world(name, &[(0, 0)]);
+    let named = NamedTag::new("", chunk_nbt(0, 0));
+
+    // 付随データとプレイヤーのファイルを置く
+    for file in
+        ["data/minecraft/a.dat", "players/data/u.dat", "dimensions/minecraft/overworld/data/minecraft/b.dat"]
+    {
+        let path = work.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write_file(&path, &named, &NbtWriteOptions::default()).unwrap();
+    }
+
+    work
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// フォルダの権限を変える
+/// 管理者など、権限による制限が効かない環境では元に戻して偽を返す
+#[cfg(unix)]
+fn deny(path: &Path, mode: u32) -> bool {
+    set_mode(path, mode);
+
+    // 無いファイルを調べて、権限の制限が効くかを見る
+    match std::fs::metadata(path.join("missing")) {
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => true,
+        _ => {
+            set_mode(path, 0o755);
+            false
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn 調べられないフォルダは無いものとせずioになる() {
+    type Action = fn(&mut MinecraftWorld) -> Result<()>;
+    let dimension: Action = |world| world.dimension("minecraft:overworld").map(drop);
+    let ids: Action = |world| world.dimension_ids().map(drop);
+    let data: Action = |world| world.data_file("a").map(drop);
+    let player_ids: Action = |world| world.player_ids().map(drop);
+    let player: Action = |world| world.player("u").map(drop);
+    let cases: [(&str, u32, Action); 12] = [
+        ("dimensions/minecraft", 0o000, dimension),
+        ("dimensions/minecraft", 0o000, ids),
+        ("dimensions/minecraft/overworld", 0o000, dimension),
+        ("dimensions/minecraft/overworld", 0o000, ids),
+        ("dimensions", 0o000, dimension),
+        ("data", 0o000, data),
+        ("data/minecraft", 0o000, data),
+        ("players", 0o000, player_ids),
+        ("players", 0o000, player),
+        ("players/data", 0o000, player_ids),
+        ("players/data", 0o000, player),
+        // 一覧は読めても、中のファイルを調べられない
+        ("players/data", 0o444, player_ids),
+    ];
+    let work = make_data_world("no-permission");
+
+    // 権限を1か所ずつ外して確かめる
+    for (folder, mode, action) in cases {
+        let mut world = open_readonly(&work);
+        let path = work.join(folder);
+
+        // 権限の制限が効かない環境では確かめない
+        if !deny(&path, mode) {
+            break;
+        }
+
+        let result = action(&mut world);
+        set_mode(&path, 0o755);
+        assert_eq!(ErrorCode::Io, code_of(result), "{folder} {mode:o}");
+    }
+
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn 調べられない次元の中のフォルダはioになる() {
+    type Action = fn(&mut Dimension) -> Result<()>;
+    let actions: [(&str, Action); 6] = [
+        ("region_folder", |dimension| dimension.region_folder().map(drop)),
+        ("entity_folder", |dimension| dimension.entity_folder().map(drop)),
+        ("poi_folder", |dimension| dimension.poi_folder().map(drop)),
+        ("chunk", |dimension| dimension.chunk(0, 0).map(drop)),
+        ("chunk_positions", |dimension| dimension.chunk_positions().map(drop)),
+        ("data_file", |dimension| dimension.data_file("b").map(drop)),
+    ];
+    let work = make_data_world("no-permission-dimension");
+    let folder = work.join("dimensions/minecraft/overworld");
+
+    // 次元を開いたあとで権限を外す
+    for (name, action) in actions {
+        let mut world = open_readonly(&work);
+        let dimension = world.dimension("minecraft:overworld").unwrap().unwrap();
+
+        // 権限の制限が効かない環境では確かめない
+        if !deny(&folder, 0o000) {
+            break;
+        }
+
+        let result = action(dimension);
+        set_mode(&folder, 0o755);
+        assert_eq!(ErrorCode::Io, code_of(result), "{name}");
+    }
+
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn 無いファイルや途中がファイルのパスは無いものとする() {
+    let work = make_world("missing-things", &[(0, 0)]);
+    std::fs::write(work.join("dimensions/plain"), b"x").unwrap();
+    std::fs::write(work.join("data"), b"x").unwrap();
+
+    {
+        let mut world = open_readonly(&work);
+        assert!(world.dimension("plain:a").unwrap().is_none());
+        assert!(world.data_file("a").unwrap().is_none());
+        assert!(world.player("nobody").unwrap().is_none());
+        assert!(world.player_ids().unwrap().is_empty());
+        assert_eq!(vec!["minecraft:overworld"], world.dimension_ids().unwrap());
+    }
+
+    std::fs::remove_dir_all(&work).unwrap();
 }

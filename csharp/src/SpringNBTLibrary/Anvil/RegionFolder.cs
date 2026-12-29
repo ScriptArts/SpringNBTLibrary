@@ -11,11 +11,14 @@ namespace SpringNBTLibrary.Anvil;
 /// 開いたリージョンファイルはキャッシュし、<see cref="Close"/>でまとめて閉じる
 /// チャンク座標からリージョンを解決するので、利用側はリージョンの存在を意識しなくてよい
 /// ファイルの無いリージョンは読むだけでは開かず、ファイルもフォルダも作らない
+/// 開いただけで変更の無いリージョンも、ファイルを作らない
+/// 変更の無いリージョンを初めて変えるときは、ファイルを置き換えられなければ何も変えずにIOエラーにする
 /// </para>
 /// <para>
 /// <see cref="RegionFile"/>はファイル全体をメモリへ載せるため、キャッシュには<see cref="MaxCachedRegions"/>件の上限がある
 /// 上限を超えると、最も長く使われていないものから書き出して閉じる
 /// 書き出せなかったリージョンは閉じずに残して次に古いものを閉じ、1つも閉じられなければIOエラーになる
+/// 書き出しに失敗したリージョンは、成功するまで閉じる順を後回しにする
 /// 大きなワールドを端から走査してもメモリを使い切らない
 /// </para>
 /// <para>
@@ -216,37 +219,45 @@ public sealed class RegionFolder : IDisposable
     /// <summary>新しく1件開けるよう、上限を下回るまで古いものを閉じる</summary>
     /// <remarks>
     /// 閉じられないリージョンは開いたまま残し、次に古いものを閉じる
+    /// 前に書き出しに失敗したリージョンは、ほかに閉じられるものが無いときだけ試し直す
+    /// 別のリージョンを開くたびに、同じ書き出しを繰り返さないため
     /// 1つも閉じられない場合は、最初のエラーを返す
     /// </remarks>
     private void EvictUntilBelowLimit()
     {
-        SpringNbtException? firstError = null;
-        LinkedListNode<RegionPos>? node = recentlyUsed.First;
-
-        // 上限に達している間、いちばん長く使っていないものから閉じる
-        while (cache.Count >= MaxCachedRegions && node is not null)
+        // 上限に達していなければ何もしない
+        if (cache.Count < MaxCachedRegions)
         {
-            RegionPos position = node.Value;
-            // 列から外すと次の要素をたどれなくなるので、先に覚える
-            node = node.Next;
+            return;
+        }
+
+        SpringNbtException? firstError = null;
+        // 安定な並べ替えなので、失敗していないものも失敗したものも、それぞれ長く使っていない順に並ぶ
+        List<RegionPos> candidates = recentlyUsed.OrderBy(position => cache[position].FlushFailed).ToList();
+
+        // 上限を下回るまで、候補の順に閉じる
+        foreach (RegionPos position in candidates)
+        {
+            // 空きができたら終える
+            if (cache.Count < MaxCachedRegions)
+            {
+                break;
+            }
 
             // 閉じる前に必ず書き出す
-            if (cache.TryGetValue(position, out RegionFile? file))
+            try
             {
-                try
+                cache[position].Close();
+            }
+            catch (SpringNbtException error)
+            {
+                // 書き出せないリージョンは並びを変えずに残す
+                if (firstError is null)
                 {
-                    file.Close();
+                    firstError = error;
                 }
-                catch (SpringNbtException error)
-                {
-                    // 書き出せないリージョンは並びを変えずに残す
-                    if (firstError is null)
-                    {
-                        firstError = error;
-                    }
 
-                    continue;
-                }
+                continue;
             }
 
             Forget(position);
@@ -299,7 +310,14 @@ public sealed class RegionFolder : IDisposable
     }
 
     /// <summary>チャンクをNBTとして書き込む</summary>
+    /// <remarks>変更の無いリージョンのファイルが置き換えられない場合は、何も変えずにIOエラーにする</remarks>
     public void WriteChunk(int chunkX, int chunkZ, NbtCompound tag)
+    {
+        ChangeableRegion(chunkX, chunkZ).WriteChunk(chunkX, chunkZ, tag);
+    }
+
+    /// <summary>チャンクを書き込むリージョンを開き、変えられることを確かめて返す</summary>
+    internal RegionFile ChangeableRegion(int chunkX, int chunkZ)
     {
         RegionPos region = new ChunkPos(chunkX, chunkZ).Region;
         RegionFile? file = Region(region.X, region.Z);
@@ -310,7 +328,8 @@ public sealed class RegionFolder : IDisposable
                 $"読み取り専用のフォルダには書き込めない: {Directory}");
         }
 
-        file.WriteChunk(chunkX, chunkZ, tag);
+        file.EnsureChangeable();
+        return file;
     }
 
     /// <summary>チャンクを削除する
@@ -322,6 +341,12 @@ public sealed class RegionFolder : IDisposable
         if (file is null)
         {
             return false;
+        }
+
+        // 消すチャンクがあるときだけ、リージョンを変えられるかを確かめる
+        if (file.HasChunk(chunkX, chunkZ))
+        {
+            file.EnsureChangeable();
         }
 
         return file.DeleteChunk(chunkX, chunkZ);
@@ -349,7 +374,10 @@ public sealed class RegionFolder : IDisposable
     }
 
     /// <summary>開いている全リージョンの変更を書き出す</summary>
-    /// <remarks>1つ失敗しても残りをすべて試し、最初のエラーを返す</remarks>
+    /// <remarks>
+    /// 1つ失敗しても残りをすべて試し、最初のエラーを返す
+    /// ファイルも変更も無いリージョンは、空のファイルを作らないよう書き出さない
+    /// </remarks>
     public void Flush()
     {
         EnsureOpen();
@@ -358,9 +386,17 @@ public sealed class RegionFolder : IDisposable
         // 使われていない順に、開いているリージョンをすべて書き出す
         foreach (RegionPos position in recentlyUsed)
         {
+            RegionFile file = cache[position];
+
+            // 開いただけの新しいリージョンは書き出さない
+            if (file.IsUnchangedMissing)
+            {
+                continue;
+            }
+
             try
             {
-                cache[position].Flush();
+                file.Flush();
             }
             catch (SpringNbtException error)
             {

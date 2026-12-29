@@ -39,8 +39,16 @@ impl BlockPos {
     }
 
     /// 各軸へずらした座標を返す
-    pub fn offset(&self, dx: i32, dy: i32, dz: i32) -> BlockPos {
-        BlockPos::new(self.x + dx, self.y + dy, self.z + dz)
+    ///
+    /// ずらした先がi32に収まらなければ[`ErrorCode::InvalidArgument`]
+    pub fn offset(&self, dx: i32, dy: i32, dz: i32) -> Result<BlockPos> {
+        match (self.x.checked_add(dx), self.y.checked_add(dy), self.z.checked_add(dz)) {
+            (Some(x), Some(y), Some(z)) => Ok(BlockPos::new(x, y, z)),
+            _ => Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!("ずらした座標がi32に収まらない: {self} + ({dx}, {dy}, {dz})"),
+            )),
+        }
     }
 }
 

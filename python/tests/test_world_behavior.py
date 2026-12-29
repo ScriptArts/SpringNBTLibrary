@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import stat
 import subprocess
 import sys
 
@@ -23,6 +24,7 @@ from spring_nbt_library.nbt import (
     NbtShort,
     NbtString,
     TagType,
+    read_file,
     write_file,
 )
 from spring_nbt_library.world import (
@@ -67,6 +69,16 @@ def position_entry(entry_id: str, x: int, y: int, z: int) -> NbtCompound:
     entry.set_int("x", x)
     entry.set_int("y", y)
     entry.set_int("z", z)
+    return entry
+
+
+def id_entry(name: str, key: str, value: str) -> NbtCompound:
+    """プロパティを1つ持つパレット要素を作る"""
+    properties = NbtCompound()
+    properties.set_string(key, value)
+    entry = NbtCompound()
+    entry.set_string("id", name)
+    entry.set("properties", properties)
     return entry
 
 
@@ -681,6 +693,91 @@ class TestSaveAndCache:
 
             assert stored(0) == block("minecraft:dirt")
 
+    @pytest.mark.parametrize("broken", ["read_only", "malformed"])
+    def test_flushは開けないか書けないリージョンの残りのチャンクを飛ばす(self, tmp_path, monkeypatch, broken):
+        slots = [(0, 0), (1, 0), (2, 0), (32, 0), (33, 0)]
+        make_world(tmp_path, slots)
+        blocked = os.path.join(region_directory(tmp_path), "r.0.0.mca")
+        opened = []
+        original = RegionFolder.region
+
+        def recording(folder, region_x, region_z):
+            opened.append((region_x, region_z))
+            return original(folder, region_x, region_z)
+
+        with open_writable(tmp_path) as world:
+            dimension = world.dimension("overworld")
+            # 1件しか開かないようにして、r.0を先に閉じさせる
+            dimension.region_folder().max_cached_regions = 1
+
+            for x, z in slots:
+                dimension.set_block(x * 16, 0, z * 16, "minecraft:dirt")
+
+            # ファイルを書き込み禁止にするか、壊れた内容にする
+            with open(blocked, "rb") as handle:
+                content = handle.read()
+
+            if broken == "read_only":
+                deny_write_or_skip(blocked)
+                expected = ErrorCode.IO
+            else:
+                with open(blocked, "wb") as handle:
+                    handle.write(b"x" * 100)
+
+                expected = ErrorCode.MALFORMED_DATA
+
+            monkeypatch.setattr(RegionFolder, "region", recording)
+
+            assert error_code(dimension.flush) == expected
+
+            monkeypatch.undo()
+
+            # r.0は1回だけ試し、残りのチャンクは印を残して飛ばす
+            assert opened.count((0, 0)) == 1
+            assert [dimension.chunk(x, z).is_modified for x, z in slots] == [
+                True, True, True, False, False]
+
+            for x, z in slots[3:]:
+                saved = Chunk.from_nbt(read_slot(tmp_path, x, z))
+                assert saved.get_block(0, 0, 0) == block("minecraft:dirt")
+
+            # 直せば、飛ばしたチャンクも書ける
+            os.chmod(blocked, 0o644)
+
+            with open(blocked, "wb") as handle:
+                handle.write(content)
+
+        for x, z in slots[:3]:
+            saved = Chunk.from_nbt(read_slot(tmp_path, x, z))
+            assert saved.get_block(0, 0, 0) == block("minecraft:dirt")
+
+    def test_flushは1つのチャンクだけの失敗では同じリージョンの残りを書く(self, tmp_path):
+        make_world(tmp_path, [(0, 0), (1, 0), (2, 0)])
+
+        with open_writable(tmp_path) as world:
+            dimension = world.dimension("overworld")
+
+            for x in range(3):
+                dimension.set_block(x * 16, 0, 0, "minecraft:dirt")
+
+            # 1つ目のチャンクは、深すぎてNBTにできない
+            inner = dimension.chunk(0, 0).raw
+
+            for _ in range(600):
+                child = NbtCompound()
+                inner.set("a", child)
+                inner = child
+
+            assert error_code(dimension.flush) == ErrorCode.LIMIT_EXCEEDED
+
+            assert [dimension.chunk(x, 0).is_modified for x in range(3)] == [True, False, False]
+
+            for x in (1, 2):
+                saved = Chunk.from_nbt(read_slot(tmp_path, x, 0))
+                assert saved.get_block(0, 0, 0) == block("minecraft:dirt")
+
+            dimension.chunk(0, 0).raw.remove("a")
+
     @pytest.mark.parametrize("order", DIMENSION_ORDERS)
     def test_1つの次元に書けなくてもほかの次元は書き呼び直せば残りも書く(self, tmp_path, order):
         make_two_dimensions(tmp_path)
@@ -876,24 +973,332 @@ class TestIndependentCopy:
         assert len(chunk.raw.get_list("block_entities")) == 1
 
 
-class TestSaveLevel:
-    """save_levelに失敗したときの後始末
+class TestPaletteCopy:
+    """PalettedContainerは、渡したNBTや返したNBTと何も共有しない
     """
 
-    def test_level_dat_oldへ退避できなければlevel_dat_tmpを消す(self, tmp_path):
-        make_world(tmp_path, [(0, 0)])
-        before = (tmp_path / "level.dat").read_bytes()
-        # level.dat_oldの場所をフォルダにして、退避できなくする
-        (tmp_path / "level.dat_old").mkdir()
+    def test_from_nbtは渡したパレットの要素を複製する(self):
+        stairs = id_entry("minecraft:oak_stairs", "facing", "north")
+        wrapper = NbtCompound()
+        wrapper.set("", NbtString("minecraft:stone"))
+        nbt = NbtCompound()
+        nbt.set("palette", compound_list(wrapper, stairs))
+        nbt.set_long_array("data", [0])
+
+        container = PalettedContainer.from_nbt(nbt, 16, 4)
+
+        # 渡したNBTを書き換えても、コンテナの中身は変わらない
+        wrapper.get("").value = "minecraft:dirt"
+        stairs.get_compound("properties").set_string("facing", "south")
+
+        assert container.palette[0] == NbtString("minecraft:stone")
+        assert container.palette[1] == id_entry("minecraft:oak_stairs", "facing", "north")
+
+    @pytest.mark.parametrize("mixed", [False, True], ids=["compound", "mixed"])
+    def test_to_nbtは返すパレットの要素を複製する(self, mixed):
+        first = id_entry("minecraft:oak_stairs", "facing", "north")
+
+        # 型の混ざったパレットは、包んだ中の要素も複製する
+        if mixed:
+            second = NbtString("minecraft:stone")
+        else:
+            second = id_entry("minecraft:chest", "facing", "west")
+
+        container = PalettedContainer.filled(first, 16, 4)
+        container.set(0, second)
+        written = container.to_nbt()
+
+        # 返したNBTを書き換えても、コンテナの中身は変わらない
+        for entry in written.get_list("palette"):
+            # 包みの中の文字列と、Compoundの中のプロパティを書き換える
+            if "" in entry:
+                entry.get("").value = "minecraft:dirt"
+            else:
+                entry.get_compound("properties").set_string("facing", "south")
+
+        written.get_long_array("data")[0] = 0
+
+        assert container.get(0) == second
+        assert container.get(1) == id_entry("minecraft:oak_stairs", "facing", "north")
+
+        if not mixed:
+            assert second == id_entry("minecraft:chest", "facing", "west")
+
+    def test_Chunkの読み書きはパレットを2回複製しない(self, monkeypatch):
+        nbt = chunk_nbt(0, 0)
+        copied = []
+        original = NbtString.copy
+
+        def counting(tag):
+            copied.append(tag.value)
+            return original(tag)
+
+        monkeypatch.setattr(NbtString, "copy", counting)
+
+        chunk = Chunk.from_nbt(nbt)
+        assert copied == []
+
+        chunk.to_nbt()
+        # 生成段階と、2つのパレットの要素を1回ずつ
+        assert sorted(copied) == ["minecraft:full", "minecraft:plains", "minecraft:stone"]
+
+
+def temporary_files(directory) -> list:
+    """フォルダに残った一時ファイルの名前"""
+    return sorted(name for name in os.listdir(str(directory)) if name.endswith(".tmp"))
+
+
+def level_name_of(path) -> str:
+    """level.datの形のファイルに書かれたワールド名"""
+    return read_file(str(path)).tag.get_compound("Data").get_string("LevelName")
+
+
+def make_named_world(directory) -> None:
+    """ワールド名がbeforeのワールドを作る"""
+    write_level(directory, 5023, {"LevelName": NbtString("before")})
+
+
+def rename_and_save(world, name: str) -> None:
+    """ワールド名を変えてsave_levelする"""
+    world.level.data.set_string("LevelName", name)
+    world.save_level()
+
+
+class TestSaveLevel:
+    """save_levelの置き換え
+    """
+
+    def test_level_datを置き換えて前の内容をlevel_dat_oldに残す(self, tmp_path):
+        make_named_world(tmp_path)
 
         with open_writable(tmp_path) as world:
-            assert error_code(world.save_level) == ErrorCode.IO
+            rename_and_save(world, "first")
+            assert level_name_of(tmp_path / "level.dat") == "first"
+            assert level_name_of(tmp_path / "level.dat_old") == "before"
+            rename_and_save(world, "second")
 
-        assert not (tmp_path / "level.dat.tmp").exists()
+        assert level_name_of(tmp_path / "level.dat") == "second"
+        assert level_name_of(tmp_path / "level.dat_old") == "first"
+        assert temporary_files(tmp_path) == []
+
+    def test_level_dat_oldを作ってからlevel_datを置き換えてフォルダを同期する(self, tmp_path, monkeypatch):
+        if os.name == "nt":
+            pytest.skip("フォルダを同期できない環境")
+
+        make_named_world(tmp_path)
+        events = []
+        real_replace, real_fsync = os.replace, os.fsync
+
+        def recording_replace(source, destination):
+            # 一時ファイルの名前は、置き換え先の名前に重ならない文字列を足したもの
+            assert source != str(destination) + ".tmp" and source.endswith(".tmp")
+            events.append(os.path.basename(destination))
+            real_replace(source, destination)
+
+        def recording_fsync(descriptor):
+            if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+                events.append("sync")
+
+            real_fsync(descriptor)
+
+        with open_writable(tmp_path) as world:
+            monkeypatch.setattr(os, "replace", recording_replace)
+            monkeypatch.setattr(os, "fsync", recording_fsync)
+            rename_and_save(world, "after")
+            monkeypatch.undo()
+
+        assert events == ["level.dat_old", "level.dat", "sync"]
+
+    def test_書き込み禁止でも何度でも保存できる(self, tmp_path):
+        make_named_world(tmp_path)
+
+        with open_writable(tmp_path) as world:
+            rename_and_save(world, "first")
+            os.chmod(str(tmp_path / "level.dat"), 0o444)
+            os.chmod(str(tmp_path / "level.dat_old"), 0o444)
+            rename_and_save(world, "second")
+            rename_and_save(world, "third")
+
+        assert level_name_of(tmp_path / "level.dat") == "third"
+        assert level_name_of(tmp_path / "level.dat_old") == "second"
+        assert temporary_files(tmp_path) == []
+
+    def test_新しく作るlevel_dat_oldはlevel_datの権限を引き継ぐ(self, tmp_path):
+        if os.name == "nt":
+            pytest.skip("POSIXの権限が無い環境")
+
+        make_named_world(tmp_path)
+        os.chmod(str(tmp_path / "level.dat"), 0o600)
+
+        with open_writable(tmp_path) as world:
+            rename_and_save(world, "after")
+
+        assert stat.S_IMODE(os.stat(str(tmp_path / "level.dat_old")).st_mode) == 0o600
+
+    @pytest.mark.parametrize("fails", [False, True], ids=["saved", "failed"])
+    def test_Windowsでは読み取り専用の属性を外して置き換えたあと付け直す(self, tmp_path, monkeypatch, fails):
+        make_named_world(tmp_path)
+        changed = []
+        real_replace, real_chmod = os.replace, os.chmod
+
+        def chmod(path, mode):
+            changed.append((os.path.basename(path), mode))
+            real_chmod(path, mode)
+
+        def replace(source, destination):
+            if fails:
+                raise OSError("置き換えられない")
+
+            real_replace(source, destination)
+
+        with open_writable(tmp_path) as world:
+            rename_and_save(world, "first")
+            os.chmod(str(tmp_path / "level.dat"), 0o444)
+            os.chmod(str(tmp_path / "level.dat_old"), 0o444)
+            # Windowsとして動かし、属性の変更を記録する
+            monkeypatch.setattr(os, "name", "nt")
+            monkeypatch.setattr(os, "chmod", chmod)
+            monkeypatch.setattr(os, "replace", replace)
+
+            # 置き換えに失敗しても、属性は付け直す
+            if fails:
+                assert error_code(world.save_level) == ErrorCode.IO
+            else:
+                rename_and_save(world, "second")
+
+            monkeypatch.undo()
+
+        writable = stat.S_IREAD | stat.S_IWRITE
+        assert changed == [("level.dat_old", writable), ("level.dat", writable),
+                           ("level.dat_old", stat.S_IREAD), ("level.dat", stat.S_IREAD)]
+
+    @pytest.mark.parametrize("name", ["level.dat", "level.dat_old"])
+    def test_空のフォルダがあればIOになり何も変えない(self, tmp_path, name):
+        make_named_world(tmp_path)
+
+        with open_writable(tmp_path) as world:
+            rename_and_save(world, "first")
+            os.remove(str(tmp_path / name))
+            os.mkdir(str(tmp_path / name))
+            before = {other: (tmp_path / other).read_bytes()
+                      for other in ("level.dat", "level.dat_old") if other != name}
+
+            assert error_code(lambda: rename_and_save(world, "second")) == ErrorCode.IO
+
+        assert (tmp_path / name).is_dir()
+        assert os.listdir(str(tmp_path / name)) == []
+
+        for other, content in before.items():
+            assert (tmp_path / other).read_bytes() == content
+
+        assert temporary_files(tmp_path) == []
+
+    @pytest.mark.parametrize("kind", ["file", "read_only_file", "folder", "link"])
+    def test_level_dat_tmpという名前のものには触らない(self, tmp_path, kind):
+        make_named_world(tmp_path)
+        leftover = tmp_path / "level.dat.tmp"
+        target = tmp_path / "linked"
+
+        # 種類ごとに、level.dat.tmpを置く
+        if kind == "folder":
+            leftover.mkdir()
+        elif kind == "link":
+            target.write_bytes(b"keep")
+
+            try:
+                os.symlink(str(target), str(leftover))
+            except (OSError, NotImplementedError):
+                pytest.skip("シンボリックリンクを作れない環境")
+        else:
+            leftover.write_bytes(b"keep")
+
+            if kind == "read_only_file":
+                leftover.chmod(0o444)
+
+        with open_writable(tmp_path) as world:
+            rename_and_save(world, "after")
+
+        assert level_name_of(tmp_path / "level.dat") == "after"
+
+        if kind == "folder":
+            assert leftover.is_dir()
+        else:
+            assert leftover.read_bytes() == b"keep"
+
+        assert leftover.is_symlink() == (kind == "link")
+
+    def test_リンクはリンクを残してリンク先を置き換える(self, tmp_path):
+        world_path = tmp_path / "world"
+        real = tmp_path / "real"
+        make_named_world(world_path)
+        real.mkdir()
+        os.rename(str(world_path / "level.dat"), str(real / "level.dat"))
+        (real / "backup").write_bytes(b"old")
+
+        try:
+            os.symlink(str(real / "level.dat"), str(world_path / "level.dat"))
+            os.symlink(os.path.join("..", "real", "backup"), str(world_path / "level.dat_old"))
+        except (OSError, NotImplementedError):
+            pytest.skip("シンボリックリンクを作れない環境")
+
+        with open_writable(world_path) as world:
+            rename_and_save(world, "after")
+
+        assert (world_path / "level.dat").is_symlink()
+        assert (world_path / "level.dat_old").is_symlink()
+        assert level_name_of(real / "level.dat") == "after"
+        assert level_name_of(real / "backup") == "before"
+        assert temporary_files(world_path) == [] and temporary_files(real) == []
+
+    def test_権限を引き継ぐ(self, tmp_path):
+        if os.name == "nt":
+            pytest.skip("POSIXの権限が無い環境")
+
+        make_named_world(tmp_path)
+        os.chmod(str(tmp_path / "level.dat"), 0o640)
+        (tmp_path / "level.dat_old").write_bytes(b"old")
+        os.chmod(str(tmp_path / "level.dat_old"), 0o604)
+
+        with open_writable(tmp_path) as world:
+            rename_and_save(world, "after")
+
+        assert stat.S_IMODE(os.stat(str(tmp_path / "level.dat")).st_mode) == 0o640
+        assert stat.S_IMODE(os.stat(str(tmp_path / "level.dat_old")).st_mode) == 0o604
+
+    def test_level_datが消えていれば新しく作る(self, tmp_path):
+        make_named_world(tmp_path)
+
+        with open_writable(tmp_path) as world:
+            os.remove(str(tmp_path / "level.dat"))
+            rename_and_save(world, "after")
+
+        assert level_name_of(tmp_path / "level.dat") == "after"
+        assert not (tmp_path / "level.dat_old").exists()
+
+    @pytest.mark.parametrize("failing", ["level.dat", "level.dat_old"])
+    def test_置き換えに失敗しても一時ファイルを残さない(self, tmp_path, monkeypatch, failing):
+        make_named_world(tmp_path)
+        before = (tmp_path / "level.dat").read_bytes()
+        real_replace = os.replace
+
+        def fail_replace(source, destination):
+            if os.path.basename(destination) == failing:
+                raise OSError("置き換えられない")
+
+            real_replace(source, destination)
+
+        with open_writable(tmp_path) as world:
+            monkeypatch.setattr(os, "replace", fail_replace)
+
+            assert error_code(lambda: rename_and_save(world, "after")) == ErrorCode.IO
+
+            monkeypatch.undo()
+
         assert (tmp_path / "level.dat").read_bytes() == before
+        assert temporary_files(tmp_path) == []
 
-    def test_内容を書き出せなければlevel_dat_tmpを消す(self, tmp_path, monkeypatch):
-        make_world(tmp_path, [(0, 0)])
+    def test_内容を書き出せなければ一時ファイルを残さない(self, tmp_path, monkeypatch):
+        make_named_world(tmp_path)
 
         def fail(descriptor):
             raise OSError("同期できない")
@@ -903,34 +1308,12 @@ class TestSaveLevel:
 
             assert error_code(world.save_level) == ErrorCode.IO
 
-        assert not (tmp_path / "level.dat.tmp").exists()
+            monkeypatch.undo()
 
-    def test_同じ名前のフォルダは消さない(self, tmp_path):
-        make_world(tmp_path, [(0, 0)])
-        (tmp_path / "level.dat.tmp").mkdir()
-
-        with open_writable(tmp_path) as world:
-            assert error_code(world.save_level) == ErrorCode.IO
-
-        assert (tmp_path / "level.dat.tmp").is_dir()
-
-    def test_開けなかったlevel_dat_tmpは消さない(self, tmp_path):
-        make_world(tmp_path, [(0, 0)])
-        leftover = tmp_path / "level.dat.tmp"
-        leftover.write_bytes(b"keep")
-        leftover.chmod(0o444)
-
-        # rootなどは書き込み禁止が効かないので確かめない
-        if os.access(str(leftover), os.W_OK):
-            pytest.skip("この環境では権限による制限が効かない")
-
-        with open_writable(tmp_path) as world:
-            assert error_code(world.save_level) == ErrorCode.IO
-
-        assert leftover.read_bytes() == b"keep"
+        assert temporary_files(tmp_path) == []
 
     def test_後始末に失敗しても元のエラーを知らせる(self, tmp_path, monkeypatch):
-        make_world(tmp_path, [(0, 0)])
+        make_named_world(tmp_path)
 
         def fail_replace(source, destination):
             raise OSError("置き換えられない")
@@ -1106,6 +1489,192 @@ class TestLayout:
             assert error_code(action) == ErrorCode.INVALID_ARGUMENT
 
 
+def link_or_skip(target, link) -> None:
+    """フォルダへのリンクを作る
+    作れない環境ではテストを飛ばす
+    """
+    try:
+        os.symlink(str(target), str(link), target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("シンボリックリンクを作れない環境")
+
+
+def make_linked_dimensions(directory) -> str:
+    """上の階層を指すリンクと、ほかの場所を指すリンクを持つワールドを作り、ワールドのパスを返す"""
+    world = directory / "world"
+    write_level(world)
+    mod = world / "dimensions" / "mod"
+    os.makedirs(str(world / "dimensions" / "minecraft" / "overworld" / "region"))
+    os.makedirs(str(mod / "real" / "region"))
+    os.makedirs(str(directory / "outside" / "region"))
+    link_or_skip(world, world / "dimensions" / "up")
+    link_or_skip(directory, world / "dimensions" / "above")
+    link_or_skip(mod, mod / "real" / "back")
+    link_or_skip(mod, mod / "self")
+    link_or_skip(mod / "real", mod / "alias")
+    link_or_skip(directory / "outside", mod / "outside")
+    return str(world)
+
+
+class TestDimensionLinks:
+    """dimension_idsとdimensionが、同じ次元を同じように扱う
+    """
+
+    def test_dimension_idsが返すIDはすべて開ける(self, tmp_path):
+        with MinecraftWorld.open(make_linked_dimensions(tmp_path)) as world:
+            ids = world.dimension_ids()
+
+            assert ids == ["minecraft:overworld", "mod:alias", "mod:outside", "mod:real"]
+
+            for dimension_id in ids:
+                assert world.dimension(dimension_id) is not None
+
+    @pytest.mark.parametrize("dimension_id", [
+        "up:dimensions/minecraft/overworld",
+        "above:world/dimensions/minecraft/overworld",
+        "mod:self/real",
+        "mod:real/back/real",
+        "mod:alias/back/real",
+    ])
+    def test_上の階層を指すリンクを通るIDは無いものとする(self, tmp_path, dimension_id):
+        with MinecraftWorld.open(make_linked_dimensions(tmp_path)) as world:
+            assert world.dimension(dimension_id) is None
+
+    @pytest.mark.parametrize("dimension_id", [
+        "Minecraft:overworld", "minecraft:Overworld", "mod:REAL", "mod:real/", "mod:/real",
+    ])
+    def test_dimension_idsに無い書き方のIDは開けない(self, tmp_path, dimension_id):
+        with MinecraftWorld.open(make_linked_dimensions(tmp_path)) as world:
+            assert world.dimension(dimension_id) is None
+
+    def test_名前にコロンを含む名前空間のフォルダは数えない(self, tmp_path):
+        write_level(tmp_path)
+
+        # Windowsなど、コロンを含む名前を作れない環境では確かめない
+        try:
+            os.makedirs(str(tmp_path / "dimensions" / "a:b" / "c" / "region"))
+        except OSError:
+            pytest.skip("コロンを含む名前のフォルダを作れない環境")
+
+        with MinecraftWorld.open(str(tmp_path)) as world:
+            assert world.dimension_ids() == []
+
+
+def deny_or_skip(path, mode: int) -> None:
+    """フォルダの権限を変える
+    権限による制限が効かない環境（rootやWindowsなど）ではテストを飛ばす
+    呼び出し側で権限を戻すこと
+    """
+    os.chmod(str(path), mode)
+
+    try:
+        os.stat(os.path.join(str(path), "missing"))
+    except PermissionError:
+        return
+    except FileNotFoundError:
+        pass
+
+    os.chmod(str(path), 0o755)
+    pytest.skip("この環境では権限による制限が効かない")
+
+
+def deny_write_or_skip(path: str) -> None:
+    """ファイルを書き込み禁止にする
+    権限による制限が効かない環境（rootなど）ではテストを飛ばす
+    """
+    os.chmod(path, 0o444)
+
+    if os.access(path, os.W_OK):
+        os.chmod(path, 0o644)
+        pytest.skip("この環境では権限による制限が効かない")
+
+
+def make_data_world(directory) -> None:
+    """次元、データファイル、プレイヤーを持つ26.3のワールドを作る"""
+    make_world(directory, [(0, 0)])
+    named = NamedTag("", chunk_nbt(0, 0))
+
+    # 付随データとプレイヤーのファイルを置く
+    for parts in (("data", "minecraft", "a.dat"), ("players", "data", "u.dat"),
+                  ("dimensions", "minecraft", "overworld", "data", "minecraft", "b.dat")):
+        os.makedirs(os.path.join(str(directory), *parts[:-1]), exist_ok=True)
+        write_file(os.path.join(str(directory), *parts), named)
+
+
+class TestWithoutPermission:
+    """権限が無くて調べられないフォルダは、無いものとしない
+    """
+
+    @pytest.mark.parametrize("folder, action", [
+        ("dimensions/minecraft", lambda world: world.dimension("minecraft:overworld")),
+        ("dimensions/minecraft", lambda world: world.dimension_ids()),
+        ("dimensions/minecraft/overworld", lambda world: world.dimension("minecraft:overworld")),
+        ("dimensions/minecraft/overworld", lambda world: world.dimension_ids()),
+        ("dimensions", lambda world: world.dimension("minecraft:overworld")),
+        ("data", lambda world: world.data_file("a")),
+        ("data/minecraft", lambda world: world.data_file("a")),
+        ("players", lambda world: world.player_ids()),
+        ("players", lambda world: world.player("u")),
+        ("players/data", lambda world: world.player_ids()),
+        ("players/data", lambda world: world.player("u")),
+    ])
+    def test_調べられないフォルダはIOになる(self, tmp_path, folder, action):
+        make_data_world(tmp_path)
+
+        with MinecraftWorld.open(str(tmp_path)) as world:
+            deny_or_skip(tmp_path / folder, 0o000)
+
+            try:
+                assert error_code(lambda: action(world)) == ErrorCode.IO
+            finally:
+                os.chmod(str(tmp_path / folder), 0o755)
+
+    def test_一覧は読めても調べられないプレイヤーのフォルダはIOになる(self, tmp_path):
+        make_data_world(tmp_path)
+        folder = tmp_path / "players" / "data"
+
+        with MinecraftWorld.open(str(tmp_path)) as world:
+            deny_or_skip(folder, 0o444)
+
+            try:
+                assert error_code(world.player_ids) == ErrorCode.IO
+            finally:
+                os.chmod(str(folder), 0o755)
+
+    @pytest.mark.parametrize("action", [
+        lambda dimension: dimension.region_folder(),
+        lambda dimension: dimension.entity_folder(),
+        lambda dimension: dimension.poi_folder(),
+        lambda dimension: dimension.chunk(0, 0),
+        lambda dimension: dimension.chunk_positions(),
+        lambda dimension: dimension.data_file("b"),
+    ], ids=["region", "entities", "poi", "chunk", "chunk_positions", "data_file"])
+    def test_調べられない次元の中のフォルダはIOになる(self, tmp_path, action):
+        make_data_world(tmp_path)
+        folder = tmp_path / "dimensions" / "minecraft" / "overworld"
+
+        with MinecraftWorld.open(str(tmp_path)) as world:
+            dimension = world.dimension("minecraft:overworld")
+            deny_or_skip(folder, 0o000)
+
+            try:
+                assert error_code(lambda: action(dimension)) == ErrorCode.IO
+            finally:
+                os.chmod(str(folder), 0o755)
+
+    def test_無いファイルや途中がファイルのパスは今までどおり無いものとする(self, tmp_path):
+        make_data_world(tmp_path)
+        (tmp_path / "dimensions" / "plain").write_bytes(b"x")
+
+        with MinecraftWorld.open(str(tmp_path)) as world:
+            assert world.data_file("missing") is None
+            assert world.data_file("a.dat/b") is None
+            assert world.data_file("x" * 1000) is None
+            assert world.data_file("a\0b") is None
+            assert world.player("\ud800") is None
+            assert world.dimension("plain:x") is None
+
+
 class TestBitWidth:
     """ビット幅と寛容な読み方
     """
@@ -1127,6 +1696,42 @@ class TestBitWidth:
 
         for action in actions:
             assert error_code(action) == ErrorCode.INVALID_ARGUMENT
+
+    @pytest.mark.parametrize("bits, entry_count", [
+        (0, 16),
+        (-1, 16),
+        (32, 16),
+        (64, 16),
+        (4, -1),
+        (1, sys.maxsize * 64 + 1),
+        (31, 10 ** 30),
+        (4, 10 ** 5000),
+    ], ids=["zero", "negative", "32", "64", "negative-count", "just-too-long", "huge", "5001-digits"])
+    def test_long_countは求められない引数をINVALID_ARGUMENTにする(self, bits, entry_count):
+        assert error_code(lambda: BitStorage.long_count(bits, entry_count)) == ErrorCode.INVALID_ARGUMENT
+
+    def test_long_countは収まる最大の長さまで返す(self):
+        assert BitStorage.long_count(1, sys.maxsize * 64) == sys.maxsize
+        assert BitStorage.long_count(4, 0) == 0
+        assert BitStorage.long_count(31, 3) == 2
+
+    @pytest.mark.parametrize("action", [
+        lambda: BitStorage.create(4, -1),
+        lambda: BitStorage.create(4, -100),
+        lambda: BitStorage.from_longs([], 4, -1),
+        lambda: BitStorage.from_longs([], 4, -1, True),
+        lambda: BitStorage.create(1, 10 ** 30),
+        lambda: BitStorage.from_longs([0], 1, 10 ** 30),
+    ], ids=["create", "create-100", "from_longs", "lenient", "create-huge", "from_longs-huge"])
+    def test_要素数が扱えなければINVALID_ARGUMENT(self, action):
+        assert error_code(action) == ErrorCode.INVALID_ARGUMENT
+
+    def test_確保できない大きさはINVALID_ARGUMENT(self):
+        container = PalettedContainer.filled(NbtString("minecraft:air"), 2 ** 63, 4)
+
+        assert error_code(lambda: BitStorage.create(4, 2 ** 63)) == ErrorCode.INVALID_ARGUMENT
+        # パレットを2要素にすると、記憶域を確保することになる
+        assert error_code(lambda: container.set(0, NbtString("minecraft:stone"))) == ErrorCode.INVALID_ARGUMENT
 
     def test_幅31を読み書きできる(self):
         storage = BitStorage.create(31, 4)
@@ -1175,21 +1780,55 @@ class TestBitWidth:
         assert container.get(0) == NbtString("minecraft:plains")
         assert container.get(1) == NbtString(expected)
 
-    def test_寛容モードで幅が1つに決まらなければMALFORMED_DATA(self):
+    def test_寛容モードで幅によって中身が変わればMALFORMED_DATA(self):
+        # ビット4だけが立つと、添字1の値が3bitでは2、4bitでは1になる
+        longs = [0x10, 0, 0, 0]
         nbt = NbtCompound()
-        nbt.set_long_array("data", [0] * 4)
+        nbt.set_long_array("data", longs)
         nbt.set("palette", string_list(
             "minecraft:plains", "minecraft:desert", "minecraft:forest", "minecraft:swamp"))
 
         code = error_code(lambda: PalettedContainer.from_nbt(nbt, 64, 1, True))
         assert code == ErrorCode.MALFORMED_DATA
 
-        # BitStorageだけで読むときは、長さに合う幅が3と4の2つあるので決まらない
-        code = error_code(lambda: BitStorage.from_longs([0] * 4, 2, 64, True))
+        # BitStorageだけで読むときも、長さに合う3と4で中身が違うので読まない
+        code = error_code(lambda: BitStorage.from_longs(longs, 2, 64, True))
         assert code == ErrorCode.MALFORMED_DATA
 
         # 長さが指定の幅と合っていれば、その幅で読む
-        assert BitStorage.from_longs([0] * 4, 4, 64, True).bits_per_entry == 4
+        assert BitStorage.from_longs(longs, 4, 64, True).get(1) == 1
+
+    @pytest.mark.parametrize("first", [0, 3])
+    def test_寛容モードはどの幅でも中身が同じなら読む(self, first):
+        # 添字0の下3bitだけなら、3bitでも4bitでも同じ中身になる
+        longs = [first, 0, 0, 0]
+
+        storage = BitStorage.from_longs(longs, 2, 64, True)
+
+        # 合う幅のうち小さいほうで持つ
+        assert storage.bits_per_entry == 3
+        assert [storage.get(index) for index in range(64)] == [first] + [0] * 63
+
+        # 4要素のパレットは本来2bitで2 longなので、4 longのdataは寛容な読み方になる
+        nbt = NbtCompound()
+        nbt.set_long_array("data", longs)
+        nbt.set("palette", string_list(*["minecraft:biome_%d" % index for index in range(4)]))
+
+        container = PalettedContainer.from_nbt(nbt, 64, 1, True)
+
+        assert container.get(0) == NbtString("minecraft:biome_%d" % first)
+        assert container.get(1) == NbtString("minecraft:biome_0")
+        assert container.get(63) == NbtString("minecraft:biome_0")
+        # 本来の幅へ詰め直して持つ
+        assert container.bits_per_entry == 2
+        assert len(container.to_nbt().get_long_array("data")) == 2
+
+    def test_寛容モードは合う幅が多くても中身が同じなら読む(self):
+        # 4096エントリが2048 longになる幅は、22から31まである
+        storage = BitStorage.from_longs([0] * 2048, 4, 4096, True)
+
+        assert storage.bits_per_entry == 22
+        assert storage.get(4095) == 0
 
     def test_パレットの要素はタグの等値で比べる(self):
         first = NbtList(TagType.INT)

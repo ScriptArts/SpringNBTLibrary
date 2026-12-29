@@ -321,9 +321,15 @@ impl NbtList {
         Ok(())
     }
 
-    /// 位置を指定して削除する
-    pub fn remove_at(&mut self, index: usize) -> NbtTag {
-        self.items.remove(index)
+    /// 位置を指定して削除し、取り除いた要素を返す
+    /// 位置が範囲外なら[`ErrorCode::InvalidArgument`]
+    pub fn remove_at(&mut self, index: usize) -> Result<NbtTag> {
+        // 範囲外の位置でVecのremoveを呼ぶと異常終了するので、先に確かめる
+        if index >= self.items.len() {
+            return Err(Error::invalid_argument(format!("位置が範囲外: {index}")));
+        }
+
+        Ok(self.items.remove(index))
     }
 
     /// 全要素を削除する

@@ -6,6 +6,7 @@ namespace SpringNBTLibrary.Anvil;
 /// <remarks>
 /// <para>
 /// 新しい内容は同じフォルダの一時ファイルに書いてディスクへ同期し、名前を本来の名前に変えて元のファイルを置き換える
+/// 名前を変えたあとは、置いたフォルダもディスクへ同期する
 /// 元のファイルを直接は書き換えないので、途中で失敗しても元の内容が残る
 /// </para>
 /// </remarks>
@@ -13,6 +14,10 @@ internal static class RegionFiles
 {
     /// <summary>シンボリックリンクをたどる回数の上限</summary>
     private const int MaxLinks = 40;
+
+    /// <summary>一時ファイルの名前を本来の名前に変える直前に、一時ファイルと置き換え先を知らせる
+    /// テストで順番を確かめたり、置き換えを失敗させたりするために使う</summary>
+    internal static event Action<string, string>? Replacing;
 
     /// <summary>
     /// ファイルやディレクトリがあるかを調べる
@@ -36,14 +41,8 @@ internal static class RegionFiles
                 return true;
             }
 
-            string? parent = Path.GetDirectoryName(path);
-
             // 親ディレクトリが無ければ途中の要素がファイルかを調べ、ファイルなら無いのと区別してIOにする
-            if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent))
-            {
-                EnsureNoFileAbove(path);
-            }
-
+            EnsureNoFileAbove(path);
             return false;
         }
         catch (Exception error) when (error is IOException || error is UnauthorizedAccessException
@@ -60,6 +59,12 @@ internal static class RegionFiles
         for (string? parent = Path.GetDirectoryName(path); !string.IsNullOrEmpty(parent);
              parent = Path.GetDirectoryName(parent))
         {
+            // フォルダがあれば、その上はすべてフォルダなので調べない
+            if (Directory.Exists(parent))
+            {
+                return;
+            }
+
             if (File.Exists(parent))
             {
                 throw new SpringNbtException(ErrorCode.Io, $"途中がディレクトリではない: {path}");
@@ -141,11 +146,35 @@ internal static class RegionFiles
         }
     }
 
+    /// <summary>フォルダを作り、新しく作ったフォルダがあれば、その親をディスクへ同期する</summary>
+    internal static void CreateDirectory(string directory)
+    {
+        List<string> missing = new List<string>();
+
+        // 無いフォルダを、深いほうからさかのぼって調べる
+        for (string? current = Path.GetFullPath(directory); current is not null && !Directory.Exists(current);
+             current = Path.GetDirectoryName(current))
+        {
+            missing.Add(current);
+        }
+
+        Directory.CreateDirectory(directory);
+
+        // 外側から順に、作ったフォルダの名前を持つ親を同期する
+        for (int index = missing.Count - 1; index >= 0; index--)
+        {
+            DirectorySync.Sync(Path.GetDirectoryName(missing[index])!);
+        }
+    }
+
     /// <summary>
-    /// すべての内容を一時ファイルに書いてから、並びの順に置き換える
+    /// すべての内容を一時ファイルに書いてから、並びの順に置き換え、置いたフォルダを同期する
     /// 失敗した場合は、残った一時ファイルを消す
     /// </summary>
-    internal static void Replace(List<(string Path, byte[] Data)> writes)
+    /// <param name="writes">置き換えるファイルのパスと内容</param>
+    /// <param name="newFileModel">新しく作るファイルが権限と所有者を引き継ぐ元のファイル
+    /// nullなら、新しく作るファイルは何も引き継がない</param>
+    internal static void Replace(List<(string Path, byte[] Data)> writes, string? newFileModel = null)
     {
         List<(string Temporary, string Path)> temporaries = new List<(string, string)>();
 
@@ -154,13 +183,21 @@ internal static class RegionFiles
             // すべて書き終えるまで、どのファイルも置き換えない
             foreach ((string path, byte[] data) in writes)
             {
-                temporaries.Add((WriteTemporary(path, data), path));
+                temporaries.Add((WriteTemporary(path, data, newFileModel), path));
             }
 
             // 書き終えた順に名前を本来の名前に変えて置き換える
             while (temporaries.Count > 0)
             {
-                File.Move(temporaries[0].Temporary, temporaries[0].Path, overwrite: true);
+                Action<string, string>? observer = Replacing;
+
+                // テストで見ている場合だけ知らせる
+                if (observer is not null)
+                {
+                    observer(temporaries[0].Temporary, temporaries[0].Path);
+                }
+
+                Rename(temporaries[0].Temporary, temporaries[0].Path);
                 temporaries.RemoveAt(0);
             }
         }
@@ -172,19 +209,67 @@ internal static class RegionFiles
                 Discard(temporary);
             }
         }
+
+        // 名前の変更をディスクへ残すため、置いたフォルダを1回ずつ同期する
+        foreach (string directory in writes
+                     .Select(write => Path.GetDirectoryName(Path.GetFullPath(write.Path))!)
+                     .Distinct(StringComparer.Ordinal))
+        {
+            DirectorySync.Sync(directory);
+        }
+    }
+
+    /// <summary>一時ファイルの名前を本来の名前に変えて、置き換える</summary>
+    /// <remarks>Windowsは読み取り専用のファイルを置き換えられないので、属性を外してから名前を変え、置き換えたファイルに付け直す</remarks>
+    private static void Rename(string temporary, string path)
+    {
+        FileAttributes? readOnly = null;
+
+        // 読み取り専用の置き換え先は、属性を覚えてから外す
+        if (OperatingSystem.IsWindows() && File.Exists(path))
+        {
+            FileAttributes attributes = File.GetAttributes(path);
+
+            // 読み取り専用でなければ、そのまま置き換えられる
+            if ((attributes & FileAttributes.ReadOnly) != 0)
+            {
+                readOnly = attributes;
+                File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
+            }
+        }
+
+        try
+        {
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally
+        {
+            // 置き換えに失敗した場合も、元の属性へ戻す
+            if (readOnly is not null)
+            {
+                File.SetAttributes(path, readOnly.Value);
+            }
+        }
     }
 
     /// <summary>置き換え先と同じフォルダの一時ファイルへ書き、ディスクへ同期する</summary>
-    private static string WriteTemporary(string path, byte[] data)
+    private static string WriteTemporary(string path, byte[] data, string? newFileModel)
     {
         UnixFileMode? original = null;
         (uint User, uint Group)? owner = null;
+        string? model = newFileModel;
 
         // 置き換える前のファイルがあれば、その所有者と権限を引き継ぐ
-        if (!OperatingSystem.IsWindows() && Exists(path))
+        if (Exists(path))
         {
-            original = File.GetUnixFileMode(path);
-            owner = FileOwner.Read(path);
+            model = path;
+        }
+
+        // 新しく作るファイルは、指定された元のファイルがあれば引き継ぐ
+        if (!OperatingSystem.IsWindows() && model is not null && Exists(model))
+        {
+            original = File.GetUnixFileMode(model);
+            owner = FileOwner.Read(model);
         }
 
         string temporary = $"{path}.{Guid.NewGuid().ToString("N")[..8]}.tmp";

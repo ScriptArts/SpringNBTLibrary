@@ -4,11 +4,11 @@
 //! それより前の構成も、`level.dat`のDataVersionで見分けて読み書きできる
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::anvil::{ChunkPos, RegionFileMode, RegionFolder};
+use crate::anvil::files::{self, is_directory, is_regular_file, Disk, FileOps, Replacement};
+use crate::anvil::{ChunkPos, RegionFileMode, RegionFolder, RegionPos};
 use crate::error::{Error, ErrorCode, Result};
 use crate::nbt::tag::NbtCompound;
 use crate::nbt::{read_file, write_bytes, NamedTag, NbtReadOptions, NbtWriteOptions};
@@ -238,7 +238,7 @@ impl Dimension {
         let path = self.layout.data_file_path(&self.directory, name);
 
         // 通常のファイルでなければ、無いものとする
-        if !path.is_file() {
+        if !is_regular_file(&path)? {
             return Ok(None);
         }
 
@@ -421,7 +421,8 @@ impl Dimension {
 
     /// 変更したチャンクをすべて書き戻し、リージョンをディスクへ反映する
     ///
-    /// 1つのチャンクやフォルダで失敗しても残りをすべて試し、最初のエラーを返す
+    /// 1つのチャンクやフォルダで失敗しても残りを試し、最初のエラーを返す
+    /// 開けないか書き込めないリージョンは、残りのチャンクを飛ばして次のリージョンへ進む
     /// 書けなかったチャンクの変更の印は残る
     pub fn flush(&mut self) -> Result<()> {
         self.ensure_open()?;
@@ -451,22 +452,9 @@ impl Dimension {
             (region.z, region.x, key.1, key.0)
         });
 
-        // 並べた順に、読んだ位置へ書き戻す
-        for (key, chunk) in modified {
-            // フォルダを開けなかった場合は書き戻せないので、印を残す
-            if let Some(folder) = self.regions.as_mut() {
-                let written = chunk
-                    .to_nbt(&write_options)
-                    .and_then(|nbt| folder.write_chunk_nbt(key.0, key.1, &nbt));
-
-                // 印は、書けたあとに下ろす
-                // 失敗したら次のflushでもう一度書く
-                if written.is_ok() {
-                    chunk.set_is_modified(false);
-                }
-
-                keep_first_error(&mut first_error, written);
-            }
+        // フォルダを開けなかった場合は書き戻せないので、印を残す
+        if let Some(folder) = self.regions.as_mut() {
+            write_back(modified, folder, &write_options, &mut first_error);
         }
 
         // 開いているフォルダは、失敗があってもすべて書き出す
@@ -531,7 +519,7 @@ impl Dimension {
         let path = self.directory.join(name);
 
         // 生成されていない次元にはディレクトリ自体が無い
-        if !path.is_dir() && !self.writable {
+        if !is_directory(&path)? && !self.writable {
             return Ok(None);
         }
 
@@ -561,6 +549,78 @@ impl Dimension {
         }
 
         Ok(())
+    }
+}
+
+/// チャンクの書き戻し先
+/// テストでは呼ばれた順を記録するものへ差し替える
+trait ChunkSink {
+    /// リージョンを開き、内容を変えられる状態にする
+    fn prepare(&mut self, position: RegionPos) -> Result<()>;
+
+    /// チャンクを書き込む
+    fn write(&mut self, chunk_x: i32, chunk_z: i32, nbt: &NbtCompound) -> Result<()>;
+}
+
+impl ChunkSink for RegionFolder {
+    fn prepare(&mut self, position: RegionPos) -> Result<()> {
+        self.changeable_region(position).map(drop)
+    }
+
+    fn write(&mut self, chunk_x: i32, chunk_z: i32, nbt: &NbtCompound) -> Result<()> {
+        self.write_chunk_nbt(chunk_x, chunk_z, nbt)
+    }
+}
+
+/// リージョンごとにまとめて並べたチャンクを、順に書き戻す
+/// 書けたチャンクは変更の印を下ろし、書けなかったチャンクの印は残す
+///
+/// リージョンを開けないか書き込めないと分かったら、そのリージョンの残りのチャンクは試さない
+/// 同じ失敗を、チャンクの数だけ繰り返さないため
+fn write_back(
+    modified: Vec<(&(i32, i32), &mut Chunk)>,
+    sink: &mut dyn ChunkSink,
+    options: &ChunkWriteOptions,
+    first_error: &mut Option<Error>,
+) {
+    // 開けないか書き込めないと分かったリージョン
+    // 同じリージョンのチャンクは続けて並んでいるので、1つ覚えれば足りる
+    let mut unwritable = None;
+
+    // 並べた順に、読んだ位置へ書き戻す
+    for (key, chunk) in modified {
+        let position = ChunkPos::new(key.0, key.1).region();
+
+        // 書けないリージョンのチャンクは、印を残して飛ばす
+        if unwritable == Some(position) {
+            continue;
+        }
+
+        // このチャンクだけの失敗なら、同じリージョンの残りを続ける
+        let nbt = match chunk.to_nbt(options) {
+            Ok(nbt) => nbt,
+            Err(error) => {
+                keep_first_error(first_error, Err(error));
+                continue;
+            }
+        };
+
+        // リージョンの失敗なら、残りのチャンクも書けない
+        if let Err(error) = sink.prepare(position) {
+            keep_first_error(first_error, Err(error));
+            unwritable = Some(position);
+            continue;
+        }
+
+        let written = sink.write(key.0, key.1, &nbt);
+
+        // 印は書けたあとに下ろす
+        // 失敗したら次のflushでもう一度書く
+        if written.is_ok() {
+            chunk.set_is_modified(false);
+        }
+
+        keep_first_error(first_error, written);
     }
 }
 
@@ -668,7 +728,7 @@ impl MinecraftWorld {
         let path = self.layout.data_file_path(&self.directory, name);
 
         // 通常のファイルでなければ、無いものとする
-        if !path.is_file() {
+        if !is_regular_file(&path)? {
             return Ok(None);
         }
 
@@ -692,7 +752,7 @@ impl MinecraftWorld {
 
         if !reusable {
             // 存在しない次元は`None`のまま
-            if !self.layout.has_dimension(&self.directory, &normalized) {
+            if !self.layout.has_dimension(&self.directory, &normalized)? {
                 return Ok(None);
             }
 
@@ -716,7 +776,8 @@ impl MinecraftWorld {
         let path = self.layout.player_directory(&self.directory);
         let mut found = Vec::new();
 
-        if !path.is_dir() {
+        // フォルダが無ければ、プレイヤーはいない
+        if !is_directory(&path)? {
             return Ok(found);
         }
 
@@ -728,7 +789,7 @@ impl MinecraftWorld {
             // 拡張子は小文字の.datだけを対象にし、同じ名前のフォルダなどは除く
             if let Some(stripped) = name.strip_suffix(".dat") {
                 // 通常のファイルだけを数える
-                if entry.path().is_file() {
+                if is_regular_file(&entry.path())? {
                     found.push(stripped.to_string());
                 }
             }
@@ -745,7 +806,7 @@ impl MinecraftWorld {
         let path = self.layout.player_directory(&self.directory).join(format!("{uuid}.dat"));
 
         // 通常のファイルでなければ、無いものとする
-        if !path.is_file() {
+        if !is_regular_file(&path)? {
             return Ok(None);
         }
 
@@ -754,10 +815,19 @@ impl MinecraftWorld {
 
     /// `level.dat`を書き戻す
     ///
-    /// `level.dat`がおかしくなるとワールド全体が開けなくなるため、
-    /// 一時ファイルへ書いて内容をディスクへ確実に書き出してから、既存の`level.dat`を`level.dat_old`へ退避し、最後に置き換える
-    /// 失敗した場合は、作った一時ファイル`level.dat.tmp`を消してからエラーを返す
+    /// `level.dat`がおかしくなるとワールド全体が開けなくなるため、リージョンファイルと同じ手順で置き換える
+    /// 今の`level.dat`の内容と新しい内容を一時ファイルに書いてから、`level.dat_old`、`level.dat`の順に名前を変える
+    /// 書き込み禁止のファイルでも、2つとも置き換える
+    /// シンボリックリンクはリンクを残し、リンク先を置き換える
+    ///
+    /// 書き出せない場合と、`level.dat`か`level.dat_old`がフォルダの場合は[`ErrorCode::Io`]を返す
+    /// 失敗した場合は、作った一時ファイルを消す
     pub fn save_level(&mut self) -> Result<()> {
+        self.save_level_with(&Disk)
+    }
+
+    /// ファイル操作を指定して`level.dat`を書き戻す
+    fn save_level_with(&mut self, ops: &dyn FileOps) -> Result<()> {
         self.ensure_open()?;
 
         if !self.options.writable {
@@ -768,35 +838,15 @@ impl MinecraftWorld {
         }
 
         let path = self.directory.join("level.dat");
-        let temporary = self.directory.join("level.dat.tmp");
-        let backup = self.directory.join("level.dat_old");
-
         let encoded = write_bytes(&self.level.to_named_tag(), &NbtWriteOptions::default())?;
 
-        // 作れなかった場合は、同じ名前のものがあっても自分で作っていないので消さない
-        let mut file = std::fs::File::create(&temporary)?;
-        // 置き換える前に、内容をディスクへ確実に書き出す
-        let written = file.write_all(&encoded).and_then(|()| file.sync_all());
-        // 名前を変えたり消したりする前に閉じる
-        drop(file);
-
-        let replaced = written.and_then(|()| {
-            // 既存のlevel.datは、置き換える前にlevel.dat_oldへ退避する
-            if path.exists() {
-                std::fs::copy(&path, &backup)?;
-            }
-
-            std::fs::rename(&temporary, &path)
-        });
-
-        // 置き換えに至らなければ、作った一時ファイルを消す
-        if let Err(error) = replaced {
-            // 後始末の失敗で、元のエラーを隠さない
-            let _ = std::fs::remove_file(&temporary);
-            return Err(error.into());
-        }
-
-        Ok(())
+        replace_level_files(&self.directory, &path, &encoded, ops).map_err(|error| {
+            Error::with_source(
+                ErrorCode::Io,
+                format!("level.dat を書けない: {}", path.display()),
+                error,
+            )
+        })
     }
 
     /// 開いている次元をすべて閉じる
@@ -835,6 +885,53 @@ impl MinecraftWorld {
     }
 }
 
+/// 今の`level.dat`を`level.dat_old`へ写し、`level.dat`を新しい内容へ置き換える
+fn replace_level_files(
+    directory: &Path,
+    path: &Path,
+    encoded: &[u8],
+    ops: &dyn FileOps,
+) -> Result<()> {
+    // 何かを変える前に、2つとも置き換えられる場所かを確かめる
+    let target = level_file_target(path)?;
+    let backup = level_file_target(&directory.join("level.dat_old"))?;
+    let mut previous = None;
+
+    // 今のlevel.datがあれば、その内容を読んでおく
+    if files::exists(&target)? {
+        previous = Some(std::fs::read(&target)?);
+    }
+
+    let mut writes = Vec::new();
+
+    // level.dat_oldを先に置き換える
+    if let Some(data) = &previous {
+        // 新しく作るlevel.dat_oldが、写し元より緩い権限にならないようにする
+        let attributes_from = Some(target.clone());
+        writes.push(Replacement { path: backup, data, attributes_from });
+    }
+
+    writes.push(Replacement::new(target, encoded));
+    files::replace(&writes, ops)
+}
+
+/// `level.dat`と`level.dat_old`で、実際に置き換えるファイルのパスを返す
+/// リンクはたどる
+/// フォルダは空でも置き換えない
+fn level_file_target(path: &Path) -> Result<PathBuf> {
+    let target = files::resolve_link(path)?;
+
+    // level.dat_oldを書き換えない場合でもフォルダなら保存しないので、ここで断る
+    if is_directory(&target)? {
+        return Err(Error::new(
+            ErrorCode::Io,
+            format!("ディレクトリは置き換えられない: {}", target.display()),
+        ));
+    }
+
+    Ok(target)
+}
+
 /// 名前空間が省略されていたら`minecraft:`を補う
 fn normalize_dimension_id(dimension_id: &str) -> String {
     if dimension_id.contains(':') {
@@ -842,4 +939,229 @@ fn normalize_dimension_id(dimension_id: &str) -> String {
     }
 
     format!("minecraft:{dimension_id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::anvil::files::recording::Recorder;
+    use crate::nbt::tag::NbtTag;
+    use crate::nbt::write_file;
+
+    /// level.datだけを持つワールドを、テストごとの一時フォルダに作る
+    fn make_world(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("springnbt-level-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let mut data = NbtCompound::new();
+        data.set_int("DataVersion", 5023);
+        let mut root = NbtCompound::new();
+        root.set("Data", NbtTag::Compound(data));
+        let named = NamedTag::new("", root);
+        write_file(path.join("level.dat"), &named, &NbtWriteOptions::default()).unwrap();
+        path
+    }
+
+    fn open_writable(directory: &Path) -> MinecraftWorld {
+        let options = WorldOpenOptions { writable: true, ..WorldOpenOptions::default() };
+        MinecraftWorld::open(directory, options).unwrap()
+    }
+
+    /// `level.dat`への最後の置き換えを失敗させ、指定すれば一時ファイルの削除も失敗させる
+    struct FailingOps {
+        remove_fails: bool,
+    }
+
+    impl FileOps for FailingOps {
+        fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+            // level.dat_oldの置き換えは成功させる
+            if to.file_name() == Some("level.dat".as_ref()) {
+                return Err(std::io::Error::other("置き換えに失敗させる"));
+            }
+
+            Disk.rename(from, to)
+        }
+
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            // 指定されたときだけ、後始末を失敗させる
+            if self.remove_fails {
+                return Err(std::io::Error::other("削除に失敗させる"));
+            }
+
+            Disk.remove_file(path)
+        }
+    }
+
+    /// フォルダの直下にある名前の一覧
+    fn names(directory: &Path) -> Vec<String> {
+        let mut found: Vec<String> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// エラーの文と、その原因の文をつなぐ
+    fn with_causes(error: &Error) -> String {
+        let mut text = error.to_string();
+        let mut source = std::error::Error::source(error);
+
+        // 原因が無くなるまでたどる
+        while let Some(inner) = source {
+            text.push_str(&format!(" / {inner}"));
+            source = inner.source();
+        }
+
+        text
+    }
+
+    #[test]
+    fn 最後の置き換えに失敗しても一時ファイルを残さない() {
+        let work = make_world("last-rename");
+        let mut world = open_writable(&work);
+        let before = std::fs::read(work.join("level.dat")).unwrap();
+
+        let error = world.save_level_with(&FailingOps { remove_fails: false }).unwrap_err();
+
+        assert_eq!(ErrorCode::Io, error.code());
+        assert_eq!(vec!["level.dat", "level.dat_old"], names(&work));
+        assert_eq!(before, std::fs::read(work.join("level.dat")).unwrap());
+
+        // 原因が無くなれば、同じワールドから保存できる
+        world.save_level().unwrap();
+        assert_eq!(vec!["level.dat", "level.dat_old"], names(&work));
+        std::fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn 後始末に失敗しても元のエラーを返す() {
+        let work = make_world("cleanup-failure");
+        let mut world = open_writable(&work);
+
+        let error = world.save_level_with(&FailingOps { remove_fails: true }).unwrap_err();
+
+        assert_eq!(ErrorCode::Io, error.code());
+        let text = with_causes(&error);
+        assert!(text.contains("置き換えに失敗させる"), "{text}");
+        assert!(!text.contains("削除に失敗させる"), "{text}");
+        // 消せなかった一時ファイルが1つ残る
+        assert_eq!(3, names(&work).len());
+        std::fs::remove_dir_all(&work).unwrap();
+    }
+
+    /// 呼ばれた順を記録し、指定したリージョンと指定したチャンクで失敗する書き戻し先
+    struct FakeSink {
+        broken_region: RegionPos,
+        broken_chunk: (i32, i32),
+        calls: Vec<String>,
+    }
+
+    impl ChunkSink for FakeSink {
+        fn prepare(&mut self, position: RegionPos) -> Result<()> {
+            self.calls.push(format!("prepare {} {}", position.x, position.z));
+
+            // 指定したリージョンは開けないことにする
+            if position == self.broken_region {
+                return Err(Error::new(ErrorCode::Io, "開けないリージョン"));
+            }
+
+            Ok(())
+        }
+
+        fn write(&mut self, chunk_x: i32, chunk_z: i32, _nbt: &NbtCompound) -> Result<()> {
+            self.calls.push(format!("write {chunk_x} {chunk_z}"));
+
+            // 指定したチャンクは書けないことにする
+            if (chunk_x, chunk_z) == self.broken_chunk {
+                return Err(Error::new(ErrorCode::LimitExceeded, "書けないチャンク"));
+            }
+
+            Ok(())
+        }
+    }
+
+    /// 変更の印が立った、中身の無いチャンク
+    fn modified_chunk(data_version: i32) -> Chunk {
+        let mut nbt = NbtCompound::new();
+        nbt.set_int("DataVersion", data_version);
+        let options = ChunkReadOptions {
+            on_version_mismatch: crate::world::VersionMismatchAction::Ignore,
+            ..ChunkReadOptions::default()
+        };
+        let mut chunk = Chunk::from_nbt(nbt, &options).unwrap();
+        chunk.set_is_modified(true);
+        chunk
+    }
+
+    #[test]
+    fn 書けないリージョンの残りは飛ばし_1つのチャンクの失敗では同じリージョンを続ける() {
+        // リージョン(0, 0)は開けず、(1, 0)では真ん中のチャンクだけが書けない
+        let keys = [(0, 0), (1, 0), (32, 0), (33, 0), (34, 0)];
+        let mut chunks: Vec<Chunk> = keys.iter().map(|_| modified_chunk(5023)).collect();
+        let mut sink = FakeSink {
+            broken_region: RegionPos::new(0, 0),
+            broken_chunk: (33, 0),
+            calls: Vec::new(),
+        };
+        let mut first_error = None;
+        let modified = keys.iter().zip(chunks.iter_mut()).collect();
+
+        write_back(modified, &mut sink, &ChunkWriteOptions::default(), &mut first_error);
+
+        assert_eq!(
+            vec![
+                "prepare 0 0",
+                "prepare 1 0",
+                "write 32 0",
+                "prepare 1 0",
+                "write 33 0",
+                "prepare 1 0",
+                "write 34 0",
+            ],
+            sink.calls
+        );
+        // 飛ばしたチャンクと書けなかったチャンクは、印が残る
+        let marks: Vec<bool> = chunks.iter().map(Chunk::is_modified).collect();
+        assert_eq!(vec![true, true, false, true, false], marks);
+        assert_eq!(Some(ErrorCode::Io), first_error.map(|error| error.code()));
+    }
+
+    #[test]
+    fn nbtにできないチャンクはリージョンを開かずに同じリージョンを続ける() {
+        // 1.13より前のチャンクは書き戻せない
+        let keys = [(0, 0), (1, 0)];
+        let mut chunks = [modified_chunk(1400), modified_chunk(5023)];
+        let mut sink = FakeSink {
+            broken_region: RegionPos::new(9, 9),
+            broken_chunk: (9, 9),
+            calls: Vec::new(),
+        };
+        let mut first_error = None;
+        let modified = keys.iter().zip(chunks.iter_mut()).collect();
+
+        write_back(modified, &mut sink, &ChunkWriteOptions::default(), &mut first_error);
+
+        assert_eq!(vec!["prepare 0 0", "write 1 0"], sink.calls);
+        assert!(chunks[0].is_modified());
+        assert!(!chunks[1].is_modified());
+        let code = first_error.map(|error| error.code());
+        assert_eq!(Some(ErrorCode::UnsupportedDataVersion), code);
+    }
+
+    #[test]
+    fn level_dat_oldを作ってからlevel_datを置き換えてフォルダを同期する() {
+        let work = make_world("order");
+        let mut world = open_writable(&work);
+        let recorder = Recorder::new(&work);
+
+        world.save_level_with(&recorder).unwrap();
+
+        assert_eq!(
+            vec!["rename level.dat_old", "rename level.dat", "sync "],
+            *recorder.events.borrow()
+        );
+        std::fs::remove_dir_all(&work).unwrap();
+    }
 }

@@ -16,9 +16,15 @@ export const MAX_BYTE_LENGTH = 65535;
 /**
  * MUTF-8バイト列を文字列へ復号する
  *
- * @throws {SpringNbtError} バイト列がMUTF-8として不正な場合
+ * @throws {SpringNbtError} バイト列がMUTF-8として不正な場合（MALFORMED_DATA）、
+ *   `offset`と`length`がバイト列の範囲を指していない場合（INVALID_ARGUMENT）
  */
 export function decode(data: Uint8Array, offset = 0, length = data.length - offset): string {
+  // 範囲の外を読むと、存在しないバイトを文字にしてしまう
+  if (!Number.isInteger(offset) || !Number.isInteger(length) || offset < 0 || length < 0 || offset + length > data.length) {
+    throw SpringNbtError.invalidArgument(`読む範囲がバイト列の外: ${offset}, ${length}（長さ${data.length}）`);
+  }
+
   const units: number[] = [];
   let index = offset;
   const end = offset + length;

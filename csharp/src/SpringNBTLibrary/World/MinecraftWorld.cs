@@ -101,7 +101,8 @@ public sealed class MinecraftWorld : IDisposable
 
         string levelPath = Path.Combine(directory, "level.dat");
 
-        if (!File.Exists(levelPath))
+        // FIFOなどは開くと止まるので、通常のファイルだけを読む
+        if (!WorldLayout.IsRegularFile(levelPath))
         {
             throw new SpringNbtException(ErrorCode.Io, $"level.dat が無い: {levelPath}");
         }
@@ -161,6 +162,7 @@ public sealed class MinecraftWorld : IDisposable
     public NbtCompound? DataFile(string name)
     {
         EnsureOpen();
+        ArgumentNullException.ThrowIfNull(name);
         string path = layout.DataFilePath(Directory, name);
 
         // 通常のファイルでなければ、無いものとする
@@ -224,7 +226,7 @@ public sealed class MinecraftWorld : IDisposable
         List<string> found = new List<string>();
 
         // プレイヤーのフォルダが無ければプレイヤーは1人もいない
-        if (!System.IO.Directory.Exists(directory))
+        if (!WorldLayout.IsDirectory(directory))
         {
             return found;
         }
@@ -274,9 +276,18 @@ public sealed class MinecraftWorld : IDisposable
     /// <c>level.dat</c>を書き戻す
     /// </summary>
     /// <remarks>
-    /// <c>level.dat</c>がおかしくなるとワールド全体が開けなくなるため、
-    /// 一時ファイルへ書いて内容をディスクへ確実に書き出してから、既存の<c>level.dat</c>を<c>level.dat_old</c>へ退避し、最後に置き換える
+    /// <para>
+    /// <c>level.dat</c>がおかしくなるとワールド全体が開けなくなるため、リージョンと同じく一時ファイルに書いてから置き換える
+    /// 既存の<c>level.dat</c>は<c>level.dat_old</c>へ退避し、<c>level.dat_old</c>、<c>level.dat</c>の順に置き換える
+    /// </para>
+    /// <para>
+    /// シンボリックリンクはリンク先を置き換え、権限と所有者は引き継ぐ
+    /// 書き込み禁止のファイルも置き換える
+    /// </para>
     /// </remarks>
+    /// <exception cref="SpringNbtException">
+    /// 書き込めない場合と、<c>level.dat</c>か<c>level.dat_old</c>がフォルダの場合（<see cref="ErrorCode.Io"/>）
+    /// </exception>
     public void SaveLevel()
     {
         EnsureOpen();
@@ -287,44 +298,35 @@ public sealed class MinecraftWorld : IDisposable
         }
 
         string path = Path.Combine(Directory, "level.dat");
-        string temporary = path + ".tmp";
-        string backup = path + "_old";
-        // このメソッドで作った一時ファイルが、まだ残っているか
-        bool pending = false;
 
         try
         {
             byte[] encoded = NbtIo.WriteBytes(Level.ToNamedTag());
+            string target = RegionFiles.ResolveLink(path);
+            string backup = RegionFiles.ResolveLink(path + "_old");
 
-            // 一時ファイルへ書き、置き換える前に内容をディスクへ確実に書き出す
-            using (FileStream stream = new FileStream(temporary, FileMode.Create, FileAccess.Write))
+            // フォルダは置き換えられないので、何も変える前に調べる
+            if (System.IO.Directory.Exists(target) || System.IO.Directory.Exists(backup))
             {
-                pending = true;
-                stream.Write(encoded);
-                stream.Flush(flushToDisk: true);
+                throw new SpringNbtException(ErrorCode.Io, $"level.datかlevel.dat_oldがフォルダ: {path}");
             }
+
+            List<(string Path, byte[] Data)> writes = new List<(string, byte[])>();
 
             // 既存のlevel.datは、置き換える前にlevel.dat_oldへ退避する
-            if (File.Exists(path))
+            if (WorldLayout.IsRegularFile(target))
             {
-                File.Copy(path, backup, overwrite: true);
+                writes.Add((backup, File.ReadAllBytes(target)));
             }
 
-            File.Move(temporary, path, overwrite: true);
-            pending = false;
+            writes.Add((target, encoded));
+            // 新しく作るlevel.dat_oldは、level.datの権限と所有者を引き継ぐ
+            RegionFiles.Replace(writes, newFileModel: target);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        // ファイルの大きさの上限を超えた書き込みは、ArgumentOutOfRangeExceptionになる
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException)
         {
             throw new SpringNbtException(ErrorCode.Io, $"level.dat を書けない: {path}", error);
-        }
-        finally
-        {
-            // 置き換えに至らなかった一時ファイルを消す
-            // 開けなかったもの（同じ名前のフォルダなど）は自分で作っていないので消さない
-            if (pending)
-            {
-                RegionFiles.Discard(temporary);
-            }
         }
     }
 

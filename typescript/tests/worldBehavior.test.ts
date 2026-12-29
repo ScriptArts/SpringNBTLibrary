@@ -9,10 +9,12 @@ import {
   chmodSync,
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
   readFileSync,
+  readdirSync,
   rmSync,
   rmdirSync,
   statSync,
@@ -20,6 +22,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -37,6 +40,7 @@ import {
   VersionMismatchAction,
   biomeIndex,
   blockIndex,
+  ceilLog2,
 } from "../src/world/index.js";
 import type { NbtTag } from "../src/nbt/index.js";
 import {
@@ -48,9 +52,12 @@ import {
   NbtList,
   NbtString,
   TagType,
+  readFile,
   writeFile,
+  mutf8,
 } from "../src/nbt/index.js";
 import { RegionFile, RegionFileMode } from "../src/anvil/index.js";
+import { canSyncDirectory, recordReplacements, withPatchedFs } from "./fsCalls.js";
 
 const INT_MAX = 2147483647;
 const INT_MIN = -2147483648;
@@ -529,6 +536,48 @@ test("save_chunkしたチャンクは、書いた位置とそのときのxPosと
   });
 });
 
+test("save_chunkの書き込みに失敗したら、キャッシュも渡したチャンクも変えない", () => {
+  withTempWorld((work) => {
+    makeWorld(work, [[0, 0], [1, 0]]);
+    const world = openWritable(work);
+    const dimension = world.dimension("overworld")!;
+    const own = dimension.chunk(0, 0)!;
+    own.setBlock(0, 0, 0, "minecraft:dirt");
+    const cached = dimension.chunk(1, 0)!;
+    // 書いた位置に別のチャンクがキャッシュされていて、渡すチャンクはこの次元が読んだものでない
+    const copy = Chunk.fromNbt(chunkNbt(1, 0));
+    copy.isModified = true;
+    // xPosを書き換えて、別の位置へ移すチャンク
+    const moved = dimension.chunk(1, 0)!;
+
+    // 読んだあとで書けなくする
+    const blocked = regionPath(work, 0, 0);
+    const original = readFileSync(blocked);
+    rmSync(blocked);
+    mkdirSync(blocked);
+
+    for (const chunk of [own, copy]) {
+      assert.equal(codeOf(() => dimension.saveChunk(chunk)), ErrorCode.Io);
+      assert.equal(chunk.isModified, true);
+    }
+
+    moved.raw.setInt("xPos", 2);
+    assert.equal(codeOf(() => dimension.saveChunk(moved)), ErrorCode.Io);
+    assert.equal(moved.isModified, false);
+    // 読んだ位置も、覚えた座標も変わらない
+    assert.deepEqual([moved.readPosition!.x, moved.saveTarget().x], [1, 2]);
+
+    // キャッシュは元のまま
+    assert.equal(dimension.chunk(0, 0), own);
+    assert.equal(dimension.chunk(1, 0), cached);
+
+    rmdirSync(blocked);
+    writeFileSync(blocked, original);
+    world.close();
+    assert.equal(Chunk.fromNbt(readSlot(work, 0, 0)).getBlock(0, 0, 0)!.toString(), "minecraft:dirt");
+  });
+});
+
 test("flushに失敗しても変更は残りやり直せば書ける", () => {
   withTempWorld((work) => {
     const slots: [number, number][] = [];
@@ -615,6 +664,110 @@ test("flushは1つのチャンクで失敗しても残りを書き戻す", () =>
     assert.equal(Chunk.fromNbt(readSlot(work, 0, 0)).getBlock(1, 0, 1)!.toString(), "minecraft:dirt");
 
     old.isModified = false;
+    world.close();
+  });
+});
+
+/** 次元のチャンクをNBTにした順を、書き戻しの呼び出しを記録して返す */
+function recordBuilds(dimension: Dimension, slots: [number, number][]): string[] {
+  const built: string[] = [];
+
+  // 読んだチャンクに変更の印を立て、NBTにする呼び出しを記録する
+  for (const [x, z] of slots) {
+    const chunk = dimension.chunk(x, z)!;
+    chunk.isModified = true;
+    const build = chunk.buildNbt.bind(chunk);
+    chunk.buildNbt = (options) => {
+      built.push(`${x},${z}`);
+      return build(options);
+    };
+  }
+
+  return built;
+}
+
+test("flushは書き込めないリージョンの残りのチャンクを飛ばす", () => {
+  withTempWorld((work) => {
+    const slots: [number, number][] = [[0, 0], [1, 0], [2, 0], [32, 0]];
+    makeWorld(work, slots);
+    const blocked = regionPath(work, 0, 0);
+    const world = openWritable(work);
+    const dimension = world.dimension("overworld")!;
+    const built = recordBuilds(dimension, slots);
+
+    // 読んだあとで書けなくする
+    rmSync(blocked);
+    mkdirSync(blocked);
+    assert.equal(codeOf(() => dimension.flush()), ErrorCode.Io);
+
+    // 書けないことは1つ目で分かるので、同じリージョンの残りはNBTにしない
+    assert.deepEqual(built, ["0,0", "32,0"]);
+    assert.deepEqual(slots.map(([x, z]) => dimension.chunk(x, z)!.isModified), [true, true, true, false]);
+
+    rmdirSync(blocked);
+    world.close();
+    assert.equal(readSlot(work, 2, 0).getInt("xPos"), 2);
+  });
+});
+
+test("flushは開けないリージョンの残りのチャンクを飛ばす", () => {
+  withTempWorld((work) => {
+    const slots: [number, number][] = [[0, 0], [1, 0]];
+
+    // 開いておける数を超えるリージョンを用意する
+    for (let region = 1; region <= 8; region++) {
+      slots.push([region * 32, 0]);
+    }
+
+    makeWorld(work, slots);
+    const broken = regionPath(work, 0, 0);
+    const original = readFileSync(broken);
+    const world = openWritable(work);
+    const dimension = world.dimension("overworld")!;
+    // 読んだ順に追い出されるので、r.0.0は閉じられる
+    const built = recordBuilds(dimension, slots);
+
+    writeFileSync(broken, "broken");
+    assert.equal(codeOf(() => dimension.flush()), ErrorCode.MalformedData);
+    assert.equal(built.filter((key) => key === "1,0").length, 0);
+    assert.equal(dimension.chunk(1, 0)!.isModified, true);
+    assert.equal(dimension.chunk(32, 0)!.isModified, false);
+
+    writeFileSync(broken, original);
+    world.close();
+  });
+});
+
+test("flushは1つのチャンクの失敗では、同じリージョンの残りを続ける", () => {
+  withTempWorld((work) => {
+    makeWorld(work, [[1, 0], [2, 0]]);
+    // 1.13より前のチャンクは書き戻せない
+    writeChunk(work, 0, 0, chunkNbt(0, 0, 1400));
+    const world = openWritable(work);
+    const dimension = world.dimension("overworld")!;
+    const old = dimension.chunk(0, 0)!;
+    old.isModified = true;
+    // 深すぎるタグを持つチャンクは、NBTの書き出しで失敗する
+    const deep = dimension.chunk(1, 0)!;
+    let list = new NbtList(TagType.Int);
+
+    // 書き出せる深さを超えるまで重ねる
+    for (let depth = 0; depth < 600; depth++) {
+      const outer = new NbtList(TagType.List);
+      outer.add(list);
+      list = outer;
+    }
+
+    deep.raw.set("deep", list);
+    deep.isModified = true;
+    dimension.setBlock(32, 0, 0, "minecraft:dirt");
+
+    assert.equal(codeOf(() => dimension.flush()), ErrorCode.UnsupportedDataVersion);
+    assert.equal(old.isModified, true);
+    assert.equal(deep.isModified, true);
+    assert.equal(dimension.chunk(2, 0)!.isModified, false);
+    old.isModified = false;
+    deep.isModified = false;
     world.close();
   });
 });
@@ -735,7 +888,8 @@ test("flushは開いておける数を超えるリージョンがあっても、
       dimension.setBlock(chunkX * 16, 0, 0, "minecraft:dirt");
     }
 
-    // 書き戻すあいだにいちばん古くなるr.0.0を書けなくする
+    // 書き戻すあいだにいちばん古くなるr.0.0に変更を持たせてから、書けなくする
+    dimension.regionFolder!.writeChunk(1, 0, chunkNbt(1, 0));
     rmSync(blocked);
     mkdirSync(blocked);
     assert.equal(codeOf(() => dimension.flush()), ErrorCode.Io);
@@ -959,6 +1113,29 @@ test("to_nbtから作ったコンテナは元と独立している", () => {
   assert.ok(original.get(5).equals(new NbtString("minecraft:air")));
 });
 
+test("コンテナのfrom_nbtとto_nbtは、パレットの要素を共有しない", () => {
+  const stairs = new NbtCompound();
+  stairs.setString("Name", "minecraft:oak_stairs");
+  const source = new NbtCompound();
+  source.set("palette", compoundList(stairs));
+  const names = new NbtCompound();
+  names.set("palette", stringList("minecraft:plains"));
+  const blocks = PalettedContainer.fromNbt(source, 4096, 4);
+  const biomes = PalettedContainer.fromNbt(names, 64, 1);
+
+  // 渡したNBTの要素を書き換えても、コンテナは変わらない
+  stairs.setString("Name", "minecraft:stone");
+  (names.getList("palette").get(0) as NbtString).value = "minecraft:desert";
+  assert.equal((blocks.get(0) as NbtCompound).getString("Name"), "minecraft:oak_stairs");
+  assert.equal((biomes.get(0) as NbtString).value, "minecraft:plains");
+
+  // 返したNBTの要素を書き換えても、コンテナは変わらない
+  firstOf(blocks.toNbt().getList("palette")).setString("Name", "minecraft:dirt");
+  (biomes.toNbt().getList("palette").get(0) as NbtString).value = "minecraft:swamp";
+  assert.equal((blocks.get(0) as NbtCompound).getString("Name"), "minecraft:oak_stairs");
+  assert.equal((biomes.get(0) as NbtString).value, "minecraft:plains");
+});
+
 test("from_nbtに渡した配列を書き換えてもコンテナは変わらない", () => {
   const source = PalettedContainer.filled(new NbtString("minecraft:air"), 4096, 4);
   source.set(0, new NbtString("minecraft:stone"));
@@ -1028,90 +1205,209 @@ test("一つ目の構成でもData.spawnがあればそこから読む", () => {
   });
 });
 
-test("save_levelが失敗したらlevel.dat.tmpを残さない", () => {
+/** ワールドの直下にある一時ファイルの名前 */
+function temporaryFiles(directory: string): string[] {
+  return readdirSync(directory).filter((name) => name.endsWith(".tmp") && name !== "level.dat.tmp");
+}
+
+/** level.datかlevel.dat_oldのLevelNameを読む */
+function levelNameIn(path: string): string {
+  return readFile(path).tag.getCompound("Data").getString("LevelName");
+}
+
+/** LevelNameをnameにして保存する */
+function saveNamed(world: MinecraftWorld, name: string): void {
+  world.level.data.setString("LevelName", name);
+  world.saveLevel();
+}
+
+function writeNamedLevel(directory: string, name: string): void {
+  writeLevel(directory, 5023, { LevelName: new NbtString(name) });
+}
+
+test("save_levelは一時ファイルを書いてから、level.dat_oldとlevel.datを置き換える", () => {
   withTempWorld((work) => {
-    writeLevel(work);
-    const original = readFileSync(join(work, "level.dat"));
-    // level.dat_oldが空でないフォルダなら、退避で失敗する
-    mkdirSync(join(work, "level.dat_old", "keep"), { recursive: true });
+    writeNamedLevel(work, "first");
 
     using(openWritable(work), (world) => {
-      assert.equal(codeOf(() => world.saveLevel()), ErrorCode.Io);
+      const events = recordReplacements(() => saveNamed(world, "second"));
+      const renames = events.filter((event) => event.startsWith("rename "));
+      assert.deepEqual(renames, ["rename level.dat_old", "rename level.dat"]);
+
+      // 名前をすべて変えてから、ワールドのフォルダを同期する
+      if (canSyncDirectory(work)) {
+        assert.deepEqual(events.slice(renames.length), [`sync ${work}`]);
+      }
+
+      assert.equal(levelNameIn(join(work, "level.dat")), "second");
+      assert.equal(levelNameIn(join(work, "level.dat_old")), "first");
+      saveNamed(world, "third");
     });
 
-    assert.ok(!existsSync(join(work, "level.dat.tmp")));
-    assert.deepEqual(readFileSync(join(work, "level.dat")), original);
+    assert.equal(levelNameIn(join(work, "level.dat_old")), "second");
+    assert.deepEqual(temporaryFiles(work), []);
   });
 });
 
-test("save_levelは自分で作っていないlevel.dat.tmpを消さない", (context) => {
+test("save_levelは書き込み禁止のlevel.datとlevel.dat_oldも、何度でも置き換える", () => {
   withTempWorld((work) => {
-    writeLevel(work);
+    writeNamedLevel(work, "first");
+    const level = join(work, "level.dat");
+    const backup = join(work, "level.dat_old");
+    chmodSync(level, 0o444);
+    const mode = statSync(level).mode & 0o777;
+
+    using(openWritable(work), (world) => {
+      saveNamed(world, "second");
+      // Windowsでは書き込み禁止の属性を外して置き換える
+      if (process.platform !== "win32") {
+        // level.dat_oldが無ければ、level.datの権限を引き継ぐ
+        assert.equal(statSync(level).mode & 0o777, mode);
+        assert.equal(statSync(backup).mode & 0o777, mode);
+      }
+
+      chmodSync(backup, 0o444);
+      saveNamed(world, "third");
+      saveNamed(world, "fourth");
+    });
+
+    assert.equal(levelNameIn(level), "fourth");
+    assert.equal(levelNameIn(backup), "third");
+    // 一時ディレクトリを消せるようにする
+    chmodSync(level, 0o644);
+    chmodSync(backup, 0o644);
+  });
+});
+
+test("save_levelはlevel.datかlevel.dat_oldがフォルダなら、何も変えずにIOになる", () => {
+  // フォルダにする側と、変わらないことを確かめる側を入れ替える
+  for (const [folder, kept] of [["level.dat", "level.dat_old"], ["level.dat_old", "level.dat"]]) {
+    withTempWorld((work) => {
+      writeNamedLevel(work, "first");
+
+      using(openWritable(work), (world) => {
+        saveNamed(world, "second");
+        const other = join(work, kept);
+        const before = readFileSync(other);
+        // 中身が空のフォルダでも置き換えない
+        rmSync(join(work, folder));
+        mkdirSync(join(work, folder));
+
+        // 一時ファイルも作らないうちに弾く
+        const created: string[] = [];
+        const open = fs.openSync;
+        const recordingOpen: typeof fs.openSync = (path, flags, mode) => {
+          if (String(path).endsWith(".tmp")) {
+            created.push(String(path));
+          }
+
+          return open(path, flags, mode);
+        };
+        withPatchedFs({ openSync: recordingOpen }, () => {
+          assert.equal(codeOf(() => saveNamed(world, "third")), ErrorCode.Io, folder);
+        });
+        assert.deepEqual(created, []);
+        assert.ok(statSync(join(work, folder)).isDirectory());
+        assert.deepEqual(readFileSync(other), before);
+        assert.deepEqual(temporaryFiles(work), []);
+      });
+    });
+  }
+});
+
+test("save_levelはlevel.dat.tmpという名前のものがあっても、触らずに保存する", (context) => {
+  withTempWorld((work) => {
+    writeNamedLevel(work, "first");
     const temporary = join(work, "level.dat.tmp");
 
     using(openWritable(work), (world) => {
-      // 同じ名前のフォルダがあれば、開けずに失敗する
       mkdirSync(temporary);
-      assert.equal(codeOf(() => world.saveLevel()), ErrorCode.Io);
+      saveNamed(world, "second");
       assert.ok(statSync(temporary).isDirectory());
 
       rmdirSync(temporary);
       writeFileSync(temporary, "keep");
-      const writable = (): boolean => {
-        try {
-          closeSync(openSync(temporary, "r+"));
-          return true;
-        } catch {
-          return false;
-        }
-      };
+      chmodSync(temporary, 0o444);
+      saveNamed(world, "third");
+      assert.equal(readFileSync(temporary, "utf8"), "keep");
+      chmodSync(temporary, 0o644);
+      unlinkSync(temporary);
 
-      // 権限による制限が効かない環境では、書き込み禁止のファイルは確かめられない
-      if (!restrict(temporary, 0o444, () => !writable())) {
+      // リンクを作れない環境では、ここから先は確かめられない
+      if (!canLink(work)) {
         context.skip();
         return;
       }
 
-      assert.equal(codeOf(() => world.saveLevel()), ErrorCode.Io);
-      assert.equal(readFileSync(temporary, "utf8"), "keep");
+      writeFileSync(join(work, "target"), "keep");
+      symlinkSync(join(work, "target"), temporary, "file");
+      saveNamed(world, "fourth");
+      assert.ok(lstatSync(temporary).isSymbolicLink());
+      assert.equal(readFileSync(join(work, "target"), "utf8"), "keep");
     });
+
+    assert.equal(levelNameIn(join(work, "level.dat")), "fourth");
   });
 });
 
-test("save_levelの後始末に失敗しても、元のエラーを返す", (context) => {
+test("save_levelはシンボリックリンクを残し、リンク先を置き換える", (context) => {
   withTempWorld((work) => {
-    writeLevel(work);
-    // 前から残っている一時ファイルには書けるが、フォルダが書き込み禁止なので退避も削除もできない
-    writeFileSync(join(work, "level.dat.tmp"), "");
-    const creatable = (): boolean => {
-      const probe = join(work, "probe");
+    const body = join(work, "world");
+    const real = join(work, "real");
+    mkdirSync(body);
+    writeNamedLevel(real, "first");
+    writeFileSync(join(real, "old"), "");
 
-      try {
-        closeSync(openSync(probe, "wx"));
-      } catch {
-        return false;
+    // リンクを作れない環境では確かめられない
+    if (!canLink(work)) {
+      context.skip();
+      return;
+    }
+
+    symlinkSync(join(real, "level.dat"), join(body, "level.dat"), "file");
+    symlinkSync(join(real, "old"), join(body, "level.dat_old"), "file");
+
+    using(openWritable(body), (world) => saveNamed(world, "second"));
+
+    assert.ok(lstatSync(join(body, "level.dat")).isSymbolicLink());
+    assert.ok(lstatSync(join(body, "level.dat_old")).isSymbolicLink());
+    assert.equal(levelNameIn(join(real, "level.dat")), "second");
+    assert.equal(levelNameIn(join(real, "old")), "first");
+  });
+});
+
+test("save_levelは最後の置き換えに失敗しても一時ファイルを残さず、後始末の失敗は元のエラーを隠さない", () => {
+  withTempWorld((work) => {
+    writeNamedLevel(work, "first");
+    const original = readFileSync(join(work, "level.dat"));
+    const rename = fs.renameSync;
+    const failure = new Error("置き換えられない");
+    // level.datへの名前の変更だけを失敗させる
+    const failingRename: typeof fs.renameSync = (from, to) => {
+      if (String(to).endsWith("level.dat")) {
+        throw failure;
       }
 
-      unlinkSync(probe);
-      return true;
+      rename(from, to);
     };
 
     using(openWritable(work), (world) => {
-      // 権限による制限が効かない環境では確かめられない
-      if (!restrict(work, 0o555, () => !creatable())) {
-        context.skip();
-        return;
-      }
+      withPatchedFs({ renameSync: failingRename }, () => {
+        assert.equal(codeOf(() => saveNamed(world, "second")), ErrorCode.Io);
+      });
+      assert.deepEqual(temporaryFiles(work), []);
+      assert.deepEqual(readFileSync(join(work, "level.dat")), original);
 
-      try {
+      // 一時ファイルを消せなくても、置き換えの失敗を知らせる
+      const failingUnlink: typeof fs.unlinkSync = () => {
+        throw new Error("消せない");
+      };
+      withPatchedFs({ renameSync: failingRename, unlinkSync: failingUnlink }, () => {
         assert.throws(
-          () => world.saveLevel(),
-          (error: SpringNbtError) =>
-            error.code === ErrorCode.Io && (error.cause as NodeJS.ErrnoException).syscall === "copyfile",
+          () => saveNamed(world, "third"),
+          (error: SpringNbtError) => error.code === ErrorCode.Io && error.cause === failure,
         );
-      } finally {
-        chmodSync(work, 0o755);
-      }
+      });
     });
   });
 });
@@ -1142,8 +1438,28 @@ test("次元はregionなどを持つフォルダを下までたどって探す",
   });
 });
 
-test("上の階層を指すリンクはたどらない", () => {
+/** シンボリックリンクを作れる環境か */
+function canLink(directory: string): boolean {
+  const probe = join(directory, "link-probe");
+
+  try {
+    symlinkSync(directory, probe, "dir");
+  } catch {
+    return false;
+  }
+
+  unlinkSync(probe);
+  return true;
+}
+
+test("上の階層を指すリンクはたどらない", (context) => {
   withTempWorld((work) => {
+    // リンクを作れない環境では確かめられない
+    if (!canLink(work)) {
+      context.skip();
+      return;
+    }
+
     const body = join(work, "world");
     mkdirSync(body);
     writeLevel(body);
@@ -1164,8 +1480,119 @@ test("上の階層を指すリンクはたどらない", () => {
     mkdirSync(join(body, "backup", "region"), { recursive: true });
     mkdirSync(join(work, "neighbour", "region"), { recursive: true });
 
+    // 上を指さないリンクは列挙でもたどる
+    symlinkSync(join(space, "a"), join(space, "same"), "dir");
+
     using(MinecraftWorld.open(alias), (world) => {
-      assert.deepEqual(world.dimensionIds(), ["mypack:a"]);
+      assert.deepEqual(world.dimensionIds(), ["mypack:a", "mypack:same"]);
+
+      // 列挙で返すIDは開ける
+      for (const id of world.dimensionIds()) {
+        assert.ok(world.dimension(id) !== undefined, id);
+      }
+
+      // 列挙でたどらないリンクを通るIDは開けない
+      for (const id of [
+        "mypack:a/back/a", "mypack:same/back/a", "mypack:world-link/backup",
+        "mypack:parent-link/neighbour", "self:mypack/a",
+      ]) {
+        assert.equal(world.dimension(id), undefined, id);
+      }
+    });
+  });
+});
+
+test("次元は、一覧と同じ書き方のIDだけで開ける", () => {
+  withTempWorld((work) => {
+    writeLevel(work);
+    mkdirSync(join(work, "dimensions", "mypack", "a", "region"), { recursive: true });
+
+    using(MinecraftWorld.open(work), (world) => {
+      // 大文字小文字を区別しないファイルシステムでも、違う書き方は開けない
+      for (const id of ["MyPack:a", "mypack:A", "mypack:a/", "mypack:./a", "mypack:a/../a"]) {
+        assert.equal(world.dimension(id), undefined, id);
+      }
+
+      assert.ok(world.dimension("mypack:a") !== undefined);
+    });
+  });
+});
+
+test("名前空間にコロンを含むフォルダは、次元として返さない", (context) => {
+  withTempWorld((work) => {
+    writeLevel(work);
+
+    // Windowsはコロンを含むフォルダを作れない
+    try {
+      mkdirSync(join(work, "dimensions", "a:b", "c", "region"), { recursive: true });
+    } catch {
+      context.skip();
+      return;
+    }
+
+    using(MinecraftWorld.open(work), (world) => {
+      assert.deepEqual(world.dimensionIds(), []);
+    });
+  });
+});
+
+/** ディレクトリの中身を一覧できるか */
+function canList(directory: string): boolean {
+  try {
+    readdirSync(join(directory, "."));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test("権限が無くて調べられないフォルダは、無いとみなさずIOになる", (context) => {
+  withTempWorld((work) => {
+    writeLevel(work);
+    const space = join(work, "dimensions", "mypack");
+
+    // 開いてから調べられなくする次元と、開く前に調べられなくする次元
+    for (const name of ["a", "b"]) {
+      mkdirSync(join(space, name, "region"), { recursive: true });
+      mkdirSync(join(space, name, "data", "minecraft"), { recursive: true });
+    }
+
+    mkdirSync(join(work, "players", "data"), { recursive: true });
+    mkdirSync(join(work, "data", "minecraft"), { recursive: true });
+
+    using(MinecraftWorld.open(work), (world) => {
+      const opened = world.dimension("mypack:a")!;
+      const locked = [join(space, "a"), join(space, "b"), join(work, "players"), join(work, "data")];
+
+      try {
+        // 権限による制限が効かない環境では確かめられない
+        for (const directory of locked) {
+          if (!restrict(directory, 0o000, () => !canList(directory))) {
+            context.skip();
+            return;
+          }
+        }
+
+        const actions: (() => unknown)[] = [
+          () => opened.chunk(0, 0),
+          () => opened.chunkPositions(),
+          () => opened.regionFolder,
+          () => opened.dataFile("raids"),
+          () => world.dimension("mypack:b"),
+          () => world.dimensionIds(),
+          () => world.player("a"),
+          () => world.playerIds(),
+          () => world.dataFile("weather"),
+        ];
+
+        for (const [index, action] of actions.entries()) {
+          assert.equal(codeOf(action), ErrorCode.Io, `${index}`);
+        }
+      } finally {
+        for (const directory of locked) {
+          chmodSync(directory, 0o755);
+        }
+      }
     });
   });
 });
@@ -1261,6 +1688,71 @@ test("ビット幅が1から31の外ならINVALID_ARGUMENT", () => {
   }
 });
 
+test("longCountはビット幅と要素数を確かめる", () => {
+  const actions: (() => unknown)[] = [
+    () => BitStorage.longCount(0, 4096),
+    () => BitStorage.longCount(32, 4096),
+    () => BitStorage.longCount(1.5, 4096),
+    () => BitStorage.longCount(Number.NaN, 4096),
+    () => BitStorage.longCount(4, -1),
+    () => BitStorage.longCount(4, 1.5),
+    () => BitStorage.longCount(4, Number.NaN),
+    () => BitStorage.longCount(4, Number.POSITIVE_INFINITY),
+    () => BitStorage.longCount(4, Number.MAX_SAFE_INTEGER + 1),
+    () => BitStorage.create(4, -1),
+    () => BitStorage.fromLongs(new BigInt64Array(0), 4, -1),
+    () => BitStorage.fromLongs(new BigInt64Array(1), 4, 1.5, true),
+  ];
+
+  for (const action of actions) {
+    assert.equal(codeOf(action), ErrorCode.InvalidArgument);
+  }
+
+  assert.equal(BitStorage.longCount(4, 4096), 256);
+  assert.equal(BitStorage.longCount(5, 4096), 342);
+  assert.equal(BitStorage.longCount(31, 0), 0);
+  assert.equal(BitStorage.longCount(1, Number.MAX_SAFE_INTEGER), 140737488355328);
+});
+
+test("整数でない添字と値、確保できない要素数はINVALID_ARGUMENT", () => {
+  const storage = BitStorage.create(4, 16);
+  const single = PalettedContainer.filled(new NbtString("minecraft:air"), 16, 4);
+  const mixed = PalettedContainer.filled(new NbtString("minecraft:air"), 16, 4);
+  mixed.set(1, new NbtString("minecraft:stone"));
+  const actions: (() => unknown)[] = [
+    () => storage.get(0.5),
+    () => storage.get(Number.NaN),
+    () => storage.set(1.5, 1),
+    () => storage.set(Number.NaN, 1),
+    () => storage.set(0, 1.5),
+    () => storage.set(0, Number.NaN),
+    () => single.get(0.5),
+    () => single.get(Number.NaN),
+    () => mixed.get(Number.NaN),
+    () => mixed.set(0.5, new NbtString("minecraft:stone")),
+    () => BitStorage.create(4, 2 ** 50),
+    () => BitStorage.create(31, Number.MAX_SAFE_INTEGER),
+    () => mutf8.decode(Uint8Array.of(65), 5, 1),
+    () => mutf8.decode(Uint8Array.of(65), -1, 1),
+    () => mutf8.decode(Uint8Array.of(65), 0.5, 1),
+    () => mutf8.decode(Uint8Array.of(65), 0, -1),
+    () => mutf8.decode(Uint8Array.of(65), 0, 2 ** 31),
+    () => mutf8.decode(Uint8Array.of(65), 2),
+  ];
+
+  for (const [index, action] of actions.entries()) {
+    assert.equal(codeOf(action), ErrorCode.InvalidArgument, `${index}`);
+  }
+
+  assert.equal(mutf8.decode(Uint8Array.of(65, 66), 1, 1), "B");
+  assert.equal(mutf8.decode(Uint8Array.of(65), 1), "");
+});
+
+test("ceilLog2は32ビットを超える数でも求まる", () => {
+  const counts = [0, 1, 2, 3, 4, 5, 2 ** 31, 2 ** 31 + 1, 2 ** 32 + 1, Number.NaN];
+  assert.deepEqual(counts.map((count) => ceilLog2(count)), [0, 0, 1, 2, 2, 3, 31, 32, 33, 0]);
+});
+
 test("幅31を読み書きできる", () => {
   const storage = BitStorage.create(31, 4);
   storage.set(0, INT_MAX);
@@ -1312,20 +1804,41 @@ for (const [bits, indexOne, expected] of [
   });
 }
 
-test("寛容モードで幅が1つに決まらなければMALFORMED_DATA", () => {
+test("寛容モードは、合う幅が2つあっても中身が同じなら読む", () => {
+  // 64エントリで4個の長さに合う幅は3と4
+  const zeros = new BigInt64Array(4);
+  const storage = BitStorage.fromLongs(zeros, 2, 64, true);
+  assert.equal(storage.bitsPerEntry, 3);
+  assert.equal(storage.get(63), 0);
+  const first = BitStorage.fromLongs(BigInt64Array.of(5n, 0n, 0n, 0n), 2, 64, true);
+  assert.deepEqual([first.bitsPerEntry, first.get(0), first.get(1)], [3, 5, 0]);
+
   const nbt = new NbtCompound();
   nbt.setLongArray("data", new BigInt64Array(4));
   nbt.set("palette", stringList(
     "minecraft:plains", "minecraft:desert", "minecraft:forest", "minecraft:swamp"));
-
-  assert.equal(codeOf(() => PalettedContainer.fromNbt(nbt, 64, 1, true)), ErrorCode.MalformedData);
-
-  // BitStorageだけで読むときは、長さに合う幅が3と4の2つあるので決まらない
-  assert.equal(codeOf(() => BitStorage.fromLongs(new BigInt64Array(4), 2, 64, true)),
-    ErrorCode.MalformedData);
+  const container = PalettedContainer.fromNbt(nbt, 64, 1, true);
+  assert.equal(container.bitsPerEntry, 2);
+  assert.ok(container.get(63).equals(new NbtString("minecraft:plains")));
 
   // 長さが指定の幅と合っていれば、その幅で読む
   assert.equal(BitStorage.fromLongs(new BigInt64Array(4), 4, 64, true).bitsPerEntry, 4);
+});
+
+test("寛容モードで幅によって中身が変わればMALFORMED_DATA", () => {
+  // 2個目の値の最下位ビットは、幅3なら21番目、幅4なら16番目のエントリ
+  const data = BigInt64Array.of(0n, 1n, 0n, 0n);
+  assert.equal(codeOf(() => BitStorage.fromLongs(data, 2, 64, true)), ErrorCode.MalformedData);
+
+  const nbt = new NbtCompound();
+  nbt.setLongArray("data", data);
+  nbt.set("palette", stringList(
+    "minecraft:plains", "minecraft:desert", "minecraft:forest", "minecraft:swamp"));
+  assert.equal(codeOf(() => PalettedContainer.fromNbt(nbt, 64, 1, true)), ErrorCode.MalformedData);
+
+  // 長さに合う幅が無い場合も読めない
+  assert.equal(codeOf(() => BitStorage.fromLongs(new BigInt64Array(3), 2, 64, true)),
+    ErrorCode.MalformedData);
 });
 
 test("パレットの要素はタグの等値で比べる", () => {

@@ -47,6 +47,9 @@ INTERNAL_TYPES = {
     "Parser",
     "Reader",
     "Writer",
+    "BitReader",
+    # C#の内部だけで使う、ファイルの置き換えの組
+    "Replacement",
     # Rustのtrait実装（impl Trait for TypeのTrait側を拾ってしまったもの）
     "From",
     "IntoIterator",
@@ -161,6 +164,9 @@ EXCLUDED_FILES = {
     # 圧縮の共通処理
     # Javaは別のパッケージから使うためにpublicだが、ライブラリの内部だけで使う
     "Compressions",
+    # ファイルの置き換えの共通処理
+    # Javaは別のパッケージから使うためにpublicだが、ライブラリの内部だけで使う
+    "SafeFiles",
 }
 
 #: 言語のキーワード。正規表現が制御構文を拾ってしまった場合に落とす。

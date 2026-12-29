@@ -1,4 +1,5 @@
 using System.Globalization;
+using SpringNBTLibrary.Anvil;
 using SpringNBTLibrary.Nbt;
 
 namespace SpringNBTLibrary.World;
@@ -141,53 +142,143 @@ internal sealed class WorldLayout
             worldDirectory, "dimensions", dimensionId.Substring(0, colon), dimensionId.Substring(colon + 1));
     }
 
-    /// <summary>次元が存在するか</summary>
+    /// <summary>次元が存在するか
+    /// <see cref="DimensionIds"/>が返すIDだけを、存在するものとする</summary>
     internal bool HasDimension(string worldDirectory, string dimensionId)
     {
-        string directory = DimensionDirectory(worldDirectory, dimensionId);
-
         // L1の標準の次元は、専用の場所で判断する
         if (Legacy && IsL1Standard(dimensionId))
         {
+            string standard = DimensionDirectory(worldDirectory, dimensionId);
+
             // オーバーワールドはワールド直下なので、region/の有無で判断する
             if (dimensionId == L1StandardDimensions[0].Id)
             {
-                return Directory.Exists(Path.Combine(directory, "region"));
+                return IsDirectory(Path.Combine(standard, "region"));
             }
 
-            return Directory.Exists(directory);
+            return IsDirectory(standard);
         }
 
         int colon = dimensionId.IndexOf(':', StringComparison.Ordinal);
-        string namespaceName = dimensionId.Substring(0, colon);
+        string[] parts = dimensionId.Substring(colon + 1).Split('/');
 
-        // 列挙で返さないIDは、存在しないものとする
-        if (namespaceName is "" or "." or ".." || namespaceName.Contains('/', StringComparison.Ordinal))
+        // 次元の中身のフォルダは、次元のパスにならない
+        if (parts.Any(part => DimensionContents.Contains(part)))
         {
             return false;
         }
 
-        // 次元のパスの各部分は、そのままフォルダ名になる
-        foreach (string part in dimensionId.Substring(colon + 1).Split('/'))
+        string? directory = WalkDimension(worldDirectory, parts.Prepend(dimensionId.Substring(0, colon)));
+        return directory is not null && HoldsDimension(directory);
+    }
+
+    /// <summary>
+    /// <c>dimensions/</c>の下を<paramref name="names"/>の順にたどり、着いたフォルダのパスを返す
+    /// 列挙でたどらないものがあればnull
+    /// </summary>
+    private static string? WalkDimension(string worldDirectory, IEnumerable<string> names)
+    {
+        string current = Path.Combine(worldDirectory, "dimensions");
+
+        // dimensions/が無ければ、たどるものが無い
+        if (!IsDirectory(current))
         {
-            // 次元の中身のフォルダは、次元のパスにならない
-            if (part is "" or "." or ".." || DimensionContents.Contains(part))
-            {
-                return false;
-            }
+            return null;
         }
 
-        return HoldsDimension(directory);
+        // 列挙と同じく、ワールドとdimensions/の実体から比べる
+        string real = RealPath(current);
+        List<string> chain = new List<string> { RealPath(worldDirectory), real };
+
+        // 名前を1つずつ下る
+        foreach (string name in names)
+        {
+            // 大文字小文字を区別しないファイルシステムでも、一覧にある書き方だけを認める
+            // 一覧には空の名前や.や..、区切り文字を含む名前は無い
+            if (!EntryNames(current).Contains(name, StringComparer.Ordinal))
+            {
+                return null;
+            }
+
+            current = Path.Combine(current, name);
+
+            // 途中がフォルダでなければ、次元にたどり着かない
+            if (!IsDirectory(current))
+            {
+                return null;
+            }
+
+            real = RealPath(real, name);
+
+            // 列挙と同じく、上の階層を指すリンクは通らない
+            if (LeadsUp(real, chain))
+            {
+                return null;
+            }
+
+            chain.Add(real);
+        }
+
+        return current;
+    }
+
+    /// <summary>フォルダか
+    /// リンクはたどる</summary>
+    /// <exception cref="SpringNbtException">権限が無くて調べられない場合（<see cref="ErrorCode.Io"/>）</exception>
+    internal static bool IsDirectory(string path)
+    {
+        // フォルダがあれば、権限を調べ直すまでもない
+        if (Directory.Exists(path))
+        {
+            return true;
+        }
+
+        // Directory.Existsは権限が無くても偽になるので、無いのとは区別する
+        EnsureInspectable(path);
+        return false;
+    }
+
+    /// <summary>無いと判定したパスが、権限が無くて調べられないだけではないかを確かめる</summary>
+    private static void EnsureInspectable(string path)
+    {
+        try
+        {
+            FileInfo info = new FileInfo(path);
+            // 親を調べる権限が無いと、属性の取得で例外になる
+            // 無いファイルや、途中がファイルの場合は例外にならない
+            _ = info.Attributes;
+            FileSystemInfo? target = info.ResolveLinkTarget(true);
+
+            // リンクは、たどった先を調べられるかも確かめる
+            // 権限の取得は、調べられない先を無いファイルと同じ例外にするので使わない
+            if (target is not null)
+            {
+                _ = new FileInfo(target.FullName).Attributes;
+            }
+        }
+        catch (UnauthorizedAccessException error)
+        {
+            throw new SpringNbtException(ErrorCode.Io, $"ファイルを調べられない: {path}", error);
+        }
+        // リンク先の無いリンク、長すぎる名前、NUL文字を含む名前は、無いものとする
+        catch (Exception error) when (error is IOException or ArgumentException)
+        {
+        }
     }
 
     /// <summary>通常のファイルか
     /// リンクはたどり、リンク先が無ければ偽
-    /// FIFOやソケットは.NETの公開APIで見分けられないので真になる</summary>
+    /// FIFOやソケットは偽
+    /// ただしLinuxとmacOS以外の環境など、種類を調べられない場合は真になる</summary>
+    /// <exception cref="SpringNbtException">権限が無くて調べられない場合（<see cref="ErrorCode.Io"/>）</exception>
     internal static bool IsRegularFile(string path)
     {
         // フォルダと、何も無いパスを除く
         if (!File.Exists(path))
         {
+            // File.Existsは権限が無くても偽になるので、無いのとは区別する
+            EnsureInspectable(path);
             return false;
         }
 
@@ -198,15 +289,30 @@ internal sealed class WorldLayout
             if (OperatingSystem.IsWindows())
             {
                 FileSystemInfo? target = new FileInfo(path).ResolveLinkTarget(true);
-                return target is null || File.Exists(target.FullName);
+
+                // リンクでないか、リンク先にファイルがある
+                if (target is null || File.Exists(target.FullName))
+                {
+                    return true;
+                }
+
+                EnsureInspectable(path);
+                return false;
             }
 
             // 権限の取得はリンクをたどるので、リンク先が無ければ失敗する
             File.GetUnixFileMode(path);
-            return true;
+            // FIFOやソケットは.NETの公開APIで見分けられないので、libcで種類を調べる
+            return FileOwner.IsRegularFile(path) != false;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        catch (UnauthorizedAccessException error)
         {
+            throw new SpringNbtException(ErrorCode.Io, $"ファイルを調べられない: {path}", error);
+        }
+        catch (IOException)
+        {
+            // リンク先を調べる権限が無い場合も、無いファイルと同じ例外になる
+            EnsureInspectable(path);
             return false;
         }
     }
@@ -227,7 +333,20 @@ internal sealed class WorldLayout
 
     /// <summary>次元の中身にあたるフォルダを直接持つか</summary>
     private static bool HoldsDimension(string directory) =>
-        DimensionContents.Any(name => Directory.Exists(Path.Combine(directory, name)));
+        DimensionContents.Any(name => IsDirectory(Path.Combine(directory, name)));
+
+    /// <summary>直下にあるものの名前を返す</summary>
+    private static IEnumerable<string> EntryNames(string directory)
+    {
+        try
+        {
+            return Directory.GetFileSystemEntries(directory).Select(path => Path.GetFileName(path));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            throw new SpringNbtException(ErrorCode.Io, $"dimensionsを走査できない: {directory}", error);
+        }
+    }
 
     /// <summary>直下のフォルダのパスを返す</summary>
     private static string[] ChildDirectories(string directory)
@@ -354,7 +473,7 @@ internal sealed class WorldLayout
         string root = Path.Combine(worldDirectory, "dimensions");
 
         // dimensions/が無ければ、データパックが足した次元は無い
-        if (Directory.Exists(root))
+        if (IsDirectory(root))
         {
             string realRoot = RealPath(root);
             // ワールドのフォルダやその上を指すリンクもたどらないよう、ワールドの実体から比べる
@@ -364,6 +483,13 @@ internal sealed class WorldLayout
             foreach (string namespaceDir in ChildDirectories(root))
             {
                 string namespaceName = Path.GetFileName(namespaceDir);
+
+                // コロンを含む名前は、次元のIDにすると別の名前空間として読まれる
+                if (namespaceName.Contains(':', StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
                 string real = RealPath(realRoot, namespaceName);
 
                 // 名前空間のフォルダが上の階層を指すリンクなら、たどらない

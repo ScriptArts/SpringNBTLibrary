@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from typing import Iterator
 
+from .._integers import to_block_coordinates, to_i32
 from ..anvil import ChunkPos
 from ..errors import SpringNbtError
 
@@ -20,12 +21,25 @@ class BlockPos:
     __slots__ = ("x", "y", "z")
 
     def __init__(self, x: int, y: int, z: int) -> None:
+        """
+        :raises SpringNbtError: i32に収まる整数でない値の場合（INVALID_ARGUMENT）
+        """
+        x, y, z = to_block_coordinates(x, y, z)
         #: X座標
         self.x = x
         #: Y座標
         self.y = y
         #: Z座標
         self.z = z
+
+    @classmethod
+    def _checked(cls, x: int, y: int, z: int) -> "BlockPos":
+        """確かめ済みの座標から作る（内部用）"""
+        result = cls.__new__(cls)
+        result.x = x
+        result.y = y
+        result.z = z
+        return result
 
     @property
     def chunk_pos(self) -> ChunkPos:
@@ -46,7 +60,11 @@ class BlockPos:
         return self.z & 15
 
     def offset(self, dx: int, dy: int, dz: int) -> "BlockPos":
-        """各軸へずらした座標を返す"""
+        """各軸へずらした座標を返す
+
+        :raises SpringNbtError: ずらす量か結果がi32に収まる整数でない場合（INVALID_ARGUMENT）
+        """
+        dx, dy, dz = to_i32(dx, "dx"), to_i32(dy, "dy"), to_i32(dz, "dz")
         return BlockPos(self.x + dx, self.y + dy, self.z + dz)
 
     def __eq__(self, other) -> bool:
@@ -127,7 +145,11 @@ class Cuboid:
         return result
 
     def contains(self, x: int, y: int, z: int) -> bool:
-        """その座標が範囲に含まれるか"""
+        """その座標が範囲に含まれるか
+
+        :raises SpringNbtError: i32に収まる整数でない値の場合（INVALID_ARGUMENT）
+        """
+        x, y, z = to_block_coordinates(x, y, z)
         return (self.min_x <= x <= self.max_x
                 and self.min_y <= y <= self.max_y
                 and self.min_z <= z <= self.max_z)
@@ -141,7 +163,8 @@ class Cuboid:
         for y in range(self.min_y, self.max_y + 1):
             for z in range(self.min_z, self.max_z + 1):
                 for x in range(self.min_x, self.max_x + 1):
-                    yield BlockPos(x, y, z)
+                    # 両端の間の値はi32に収まるので、確かめ直さない
+                    yield BlockPos._checked(x, y, z)
 
     def __eq__(self, other) -> bool:
         if not isinstance(other, Cuboid):

@@ -1376,6 +1376,7 @@ public class RegionFileTests : IDisposable
         string blocked = Path.Combine(workDirectory, "r.0.0.mca");
         using RegionFolder folder = RegionFolder.Open(workDirectory, RegionFileMode.ReadWrite, 3);
         folder.WriteChunk(0, 0, SampleChunk(0, 0));
+        RegionFile first = folder.Region(0, 0)!;
         // いちばん古いリージョンだけ書けなくする
         Directory.CreateDirectory(blocked);
         folder.WriteChunk(32, 0, SampleChunk(32, 0));
@@ -1386,11 +1387,18 @@ public class RegionFileTests : IDisposable
         Assert.Equal(3, folder.CachedRegionCount);
         Assert.True(File.Exists(Path.Combine(workDirectory, "r.1.0.mca")));
 
-        // 閉じられなかったリージョンは最近使った扱いにしないので、書けるようになれば最初に閉じる
+        // 閉じられなかったリージョンは後回しにするので、書けるようになっても次に古いものから閉じる
         Directory.Delete(blocked);
         folder.WriteChunk(128, 0, SampleChunk(128, 0));
         Assert.Equal(3, folder.CachedRegionCount);
-        Assert.False(File.Exists(Path.Combine(workDirectory, "r.2.0.mca")));
+        Assert.True(File.Exists(Path.Combine(workDirectory, "r.2.0.mca")));
+        Assert.False(File.Exists(blocked));
+
+        // 書き出しに成功すれば、最近使った扱いにしていないので最初に閉じる
+        folder.Flush();
+        folder.WriteChunk(160, 0, SampleChunk(160, 0));
+        Assert.Equal(3, folder.CachedRegionCount);
+        Assert.NotSame(first, folder.Region(0, 0));
         Assert.Equal(0, RegionFile.Open(blocked).ReadChunk(0, 0)!.GetInt("xPos"));
     }
 
@@ -1693,6 +1701,342 @@ public class RegionFileTests : IDisposable
         using RegionFolder folder = RegionFolder.Open(workDirectory);
         Assert.Equal(expected, file.ChunkPositions().ToList());
         Assert.Equal(expected, folder.ChunkPositions().ToList());
+    }
+
+    // -- フォルダが書けないリージョンを扱うとき ------------------------------
+
+    [Fact]
+    public void FolderRejectsTheFirstChangeToAnUnreplaceableRegion()
+    {
+        string path = MakeRegion(workDirectory);
+        byte[] original = File.ReadAllBytes(path);
+        using RegionFolder folder = RegionFolder.Open(workDirectory, RegionFileMode.ReadWrite);
+        Assert.True(folder.HasChunk(1, 0));
+
+        // 読んだあとでディレクトリに置き換えると、権限に頼らず置き換えられなくなる
+        File.Delete(path);
+        Directory.CreateDirectory(path);
+        AssertIo(() => folder.WriteChunk(2, 0, SampleChunk(2, 0)));
+        AssertIo(() => folder.DeleteChunk(1, 0));
+
+        // メモリの内容は変わらず、書き出すものも無い
+        Assert.False(folder.HasChunk(2, 0));
+        Assert.True(folder.HasChunk(1, 0));
+        // 消すチャンクが無ければ、置き換えられるかを調べない
+        Assert.False(folder.DeleteChunk(3, 0));
+        folder.Flush();
+
+        // 原因を取り除けば書ける
+        Directory.Delete(path);
+        File.WriteAllBytes(path, original);
+        folder.WriteChunk(2, 0, SampleChunk(2, 0));
+        folder.Flush();
+        using RegionFile reopened = RegionFile.Open(path);
+        Assert.True(reopened.HasChunk(2, 0));
+    }
+
+    [Fact]
+    public void FolderRejectsTheFirstChangeToAReadOnlyRegionFile()
+    {
+        string path = MakeRegion(workDirectory);
+        List<string> before = Snapshot(workDirectory);
+
+        // 権限による制限が効かない環境では確かめられない
+        if (!Restrict(path, 0b100_100_100, () => !CanWrite(path)))
+        {
+            return;
+        }
+
+        using (RegionFolder folder = RegionFolder.Open(workDirectory, RegionFileMode.ReadWrite))
+        {
+            AssertIo(() => folder.WriteChunk(2, 0, SampleChunk(2, 0)));
+            AssertIo(() => folder.DeleteChunk(1, 0));
+            Assert.False(folder.HasChunk(2, 0));
+            Assert.True(folder.HasChunk(1, 0));
+            folder.Flush();
+        }
+
+        // 読み取り専用で開いたフォルダは、今までどおり引数の誤りにする
+        using (RegionFolder folder = RegionFolder.Open(workDirectory))
+        {
+            SpringNbtException error = Assert.Throws<SpringNbtException>(
+                () => folder.WriteChunk(2, 0, SampleChunk(2, 0)));
+            Assert.Equal(ErrorCode.InvalidArgument, error.Code);
+        }
+
+        Assert.Equal(before, Snapshot(workDirectory));
+        SetMode(path, 0b110_100_100);
+    }
+
+    [Fact]
+    public void EvictionPostponesRegionsThatFailedToWrite()
+    {
+        string blocked = Path.Combine(workDirectory, "r.0.0.mca");
+        using RegionFolder folder = RegionFolder.Open(workDirectory, RegionFileMode.ReadWrite, maxCachedRegions: 2);
+        folder.WriteChunk(0, 0, SampleChunk(0, 0));
+        RegionFile first = folder.Region(0, 0)!;
+        Directory.CreateDirectory(blocked);
+        folder.WriteChunk(32, 0, SampleChunk(32, 0));
+        // いちばん古いr.0.0は書けないので、次に古いr.1.0を閉じる
+        folder.WriteChunk(64, 0, SampleChunk(64, 0));
+        Directory.Delete(blocked);
+
+        // 一度失敗したリージョンは後回しになり、ほかに閉じられるものがあれば書き直さない
+        folder.WriteChunk(96, 0, SampleChunk(96, 0));
+        Assert.False(File.Exists(blocked));
+        Assert.Same(first, folder.Region(0, 0));
+
+        // 書き出しに成功したら後回しをやめ、古い順に閉じる
+        folder.Flush();
+        Assert.True(folder.HasChunk(96, 0));
+        folder.Region(4, 0);
+        Assert.NotSame(first, folder.Region(0, 0));
+    }
+
+    [Fact]
+    public void EvictionRetriesPostponedRegionsWhenNothingElseCanClose()
+    {
+        string blocked = Path.Combine(workDirectory, "r.0.0.mca");
+        using RegionFolder folder = RegionFolder.Open(workDirectory, RegionFileMode.ReadWrite, maxCachedRegions: 1);
+        folder.WriteChunk(0, 0, SampleChunk(0, 0));
+        Directory.CreateDirectory(blocked);
+
+        // 閉じられるものが無ければ、最初のエラーを返す
+        AssertIo(() => folder.WriteChunk(32, 0, SampleChunk(32, 0)));
+        AssertIo(() => folder.WriteChunk(32, 0, SampleChunk(32, 0)));
+        Directory.Delete(blocked);
+        folder.WriteChunk(32, 0, SampleChunk(32, 0));
+
+        Assert.True(File.Exists(blocked));
+    }
+
+    [Fact]
+    public void FolderDoesNotCreateFilesForUnchangedMissingRegions()
+    {
+        string directory = Path.Combine(workDirectory, "region");
+        using (RegionFolder folder = RegionFolder.Open(directory, RegionFileMode.ReadWrite, maxCachedRegions: 2))
+        {
+            Assert.NotNull(folder.Region(0, 0));
+            folder.Flush();
+
+            // 書き込みが途中で失敗して、何も変わらなかったリージョン
+            NbtCompound broken = new NbtCompound();
+            broken.SetInt(new string('a', 70000), 1);
+            SpringNbtException error = Assert.Throws<SpringNbtException>(() => folder.WriteChunk(32, 0, broken));
+            Assert.Equal(ErrorCode.InvalidArgument, error.Code);
+            Assert.False(folder.DeleteChunk(32, 0));
+            folder.Flush();
+
+            // 追い出しとCloseでも作らない
+            folder.Region(2, 0);
+            folder.Region(3, 0);
+        }
+
+        Assert.False(Directory.Exists(directory));
+
+        // RegionFileを直接開いた場合は、今までどおり書き出すときに作る
+        string path = Path.Combine(directory, "r.0.0.mca");
+
+        using (RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite))
+        {
+            region.Flush();
+        }
+
+        Assert.True(File.Exists(path));
+    }
+
+    [Theory]
+    [InlineData(67108864, 0)]
+    [InlineData(0, -67108865)]
+    [InlineData(int.MaxValue, int.MinValue)]
+    public void RegionsOutsideTheChunkRangeCanBeOptimized(int regionX, int regionZ)
+    {
+        // 普通の位置で作ったリージョンを、チャンク座標がintに収まらない名前に変える
+        string original = MakeRegion(workDirectory);
+        string originalExternal = Path.Combine(workDirectory, "c.0.0.mcc");
+        string path = Path.Combine(workDirectory, $"r.{regionX}.{regionZ}.mca");
+        string external = Path.Combine(workDirectory, $"c.{32L * regionX}.{32L * regionZ}.mcc");
+        File.Move(original, path);
+        File.Move(originalExternal, external);
+
+        using (RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite))
+        {
+            region.Optimize();
+            region.Flush();
+
+            // どのチャンク座標もこのリージョンの外なので、引数の誤りになる
+            Action[] actions =
+            {
+                () => region.HasChunk(0, 0),
+                () => region.Timestamp(0, 0),
+                () => region.SetTimestamp(0, 0, 1),
+                () => region.ReadChunkRaw(0, 0),
+                () => region.ReadChunk(0, 0),
+                () => region.WriteChunk(0, 0, SampleChunk(0, 0)),
+                () => region.WriteChunkRaw(0, 0, Raw(new byte[1])),
+                () => region.DeleteChunk(0, 0),
+            };
+
+            foreach (Action action in actions)
+            {
+                Assert.Equal(ErrorCode.InvalidArgument, Assert.Throws<SpringNbtException>(action).Code);
+            }
+
+            Assert.Empty(region.ChunkPositions());
+            Assert.NotEmpty(region.ToBytes());
+        }
+
+        using (RegionFolder folder = RegionFolder.Open(workDirectory, RegionFileMode.ReadWrite))
+        {
+            Assert.Equal(new[] { new RegionPos(regionX, regionZ) }, folder.RegionPositions());
+            Assert.Empty(folder.ChunkPositions());
+            folder.Flush();
+        }
+
+        // 中身は元の位置の名前へ戻して確かめる
+        File.Move(path, original);
+        File.Move(external, originalExternal);
+        using RegionFile reopened = RegionFile.Open(original);
+        Assert.Equal(ExternalBytes(1), ReadData(reopened, 0, 0));
+        Assert.Equal(1, reopened.ReadChunk(1, 0)!.GetInt("xPos"));
+    }
+
+    // -- 展開後の大きさの上限 ----------------------------------------------
+
+    /// <summary>無圧縮のLZ4ブロックを2つ並べる</summary>
+    private static byte[] Lz4Stored(byte[] plain)
+    {
+        int half = plain.Length / 2;
+        byte[] first = plain[..half];
+        byte[] second = plain[half..];
+        return Lz4Block(0x10, first.Length, first.Length, first)
+            .Concat(Lz4Block(0x10, second.Length, second.Length, second))
+            .ToArray();
+    }
+
+    private static byte[] Pack(ChunkCompression compression, byte[] plain)
+    {
+        // LZ4は書き込みに対応しないので、テストで組み立てる
+        if (compression == ChunkCompression.Lz4)
+        {
+            return Lz4Stored(plain);
+        }
+
+        return ChunkCodec.Compress(plain, compression);
+    }
+
+    [Theory]
+    [InlineData(ChunkCompression.Zlib)]
+    [InlineData(ChunkCompression.Gzip)]
+    [InlineData(ChunkCompression.Lz4)]
+    public void DecompressedChunksAreLimited(ChunkCompression compression)
+    {
+        byte[] plain = Filled(100_000, 7);
+        RawChunk raw = new RawChunk(compression, Pack(compression, plain));
+
+        Assert.Equal(plain, ChunkCodec.Decompress(raw, plain.Length));
+
+        // 1バイトでも超えれば打ち切る
+        foreach (long limit in new long[] { plain.Length - 1, 1, 0 })
+        {
+            SpringNbtException error = Assert.Throws<SpringNbtException>(() => ChunkCodec.Decompress(raw, limit));
+            Assert.Equal(ErrorCode.LimitExceeded, error.Code);
+        }
+    }
+
+    [Fact]
+    public void GzipMembersAreLimitedInTotal()
+    {
+        byte[] member = ChunkCodec.Compress(Filled(1000, 7), ChunkCompression.Gzip);
+        RawChunk raw = new RawChunk(ChunkCompression.Gzip, member.Concat(member).ToArray());
+
+        Assert.Equal(2000, ChunkCodec.Decompress(raw, 2000).Length);
+        SpringNbtException error = Assert.Throws<SpringNbtException>(() => ChunkCodec.Decompress(raw, 1999));
+        Assert.Equal(ErrorCode.LimitExceeded, error.Code);
+    }
+
+    [Fact]
+    public void Lz4BlocksOverTheLimitAreRejectedBeforeDecompressing()
+    {
+        // 本体が壊れていても、宣言された長さが上限を超えれば、展開せずに打ち切る
+        RawChunk raw = new RawChunk(ChunkCompression.Lz4, Lz4Block(0x20, 1000, 200_000, Filled(1000, 0xFF)));
+
+        SpringNbtException error = Assert.Throws<SpringNbtException>(() => ChunkCodec.Decompress(raw, 100_000));
+        Assert.Equal(ErrorCode.LimitExceeded, error.Code);
+    }
+
+    [Fact]
+    public void ChunkLimitIsOneGibibyte()
+    {
+        Assert.Equal(1L << 30, ChunkCodec.MaxDecompressedSize);
+    }
+
+    // -- フォルダの同期 ----------------------------------------------------
+
+    [Fact]
+    public void FlushSyncsFoldersAfterRenamingAndBeforeRemovingExternalFiles()
+    {
+        string directory = Path.Combine(workDirectory, "dimension", "region");
+        string path = Path.Combine(directory, "r.0.0.mca");
+        string external = Path.Combine(directory, "c.0.0.mcc");
+        List<(string Folder, bool External, long Length)> synced = new List<(string, bool, long)>();
+
+        // このテストのフォルダの同期だけを、そのときのファイルの様子と一緒に記録する
+        void Record(string folder)
+        {
+            // ほかのテストの同期は数えない
+            if (folder.StartsWith(workDirectory, StringComparison.Ordinal))
+            {
+                long length = 0;
+
+                if (File.Exists(path))
+                {
+                    length = new FileInfo(path).Length;
+                }
+
+                synced.Add((folder, File.Exists(external), length));
+            }
+        }
+
+        DirectorySync.Syncing += Record;
+
+        try
+        {
+            using (RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite))
+            {
+                region.WriteChunkRaw(0, 0, Raw(ExternalBytes(1)));
+            }
+
+            // 新しく作ったフォルダの親を外側から順に同期し、置き換えたあとに置いたフォルダを同期する
+            Assert.Equal(
+                new[] { workDirectory, Path.Combine(workDirectory, "dimension"), directory },
+                synced.Select(entry => entry.Folder));
+            Assert.Equal(new FileInfo(path).Length, synced[^1].Length);
+            synced.Clear();
+
+            using (RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite))
+            {
+                region.WriteChunk(0, 0, SampleChunk(0, 0));
+            }
+
+            // 要らない.mccを消すのは、フォルダを同期したあと
+            var single = Assert.Single(synced);
+            Assert.Equal(directory, single.Folder);
+            Assert.True(single.External);
+            Assert.False(File.Exists(external));
+        }
+        finally
+        {
+            DirectorySync.Syncing -= Record;
+        }
+    }
+
+    [Fact]
+    public void DirectorySyncIgnoresFoldersThatCannotBeSynced()
+    {
+        // 対応しない環境や開けないフォルダでは、何もせずに戻る
+        Assert.False(DirectorySync.Sync(Path.Combine(workDirectory, "missing")));
+        Assert.Equal(!OperatingSystem.IsWindows(), DirectorySync.Sync(workDirectory));
     }
 
     // -- 乱数で操作を選ぶテスト ---------------------------------------------

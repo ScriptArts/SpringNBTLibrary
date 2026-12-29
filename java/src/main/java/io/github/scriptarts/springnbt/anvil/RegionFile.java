@@ -3,6 +3,7 @@ package io.github.scriptarts.springnbt.anvil;
 import io.github.scriptarts.springnbt.ErrorCode;
 import io.github.scriptarts.springnbt.SpringNbtException;
 import io.github.scriptarts.springnbt.internal.Compressions;
+import io.github.scriptarts.springnbt.internal.SafeFiles;
 import io.github.scriptarts.springnbt.nbt.Compression;
 import io.github.scriptarts.springnbt.nbt.NamedTag;
 import io.github.scriptarts.springnbt.nbt.NbtCompound;
@@ -36,6 +37,7 @@ import java.util.zip.GZIPOutputStream;
  *
  * <p>書き込みと削除は{@link #flush()}までメモリに置く
  * 書き出すファイルは一時ファイルに書いてから置き換えるので、途中で失敗しても元のファイルが残る
+ * 置き換えたあとはフォルダもディスクへ同期し、フォルダを新しく作ったときはその親も同期する
  */
 public final class RegionFile implements AutoCloseable {
 
@@ -69,6 +71,13 @@ public final class RegionFile implements AutoCloseable {
     private byte[] data;
     private boolean dirty;
     private boolean closed;
+
+    // 直前の書き出しに失敗し、そのあと成功していないか
+    private boolean writeFailed;
+
+    // ファイルの名前を変える操作とフォルダの同期
+    // テストで失敗や順番を確かめるときに差し替える
+    SafeFiles.Operations fileOperations = SafeFiles.DEFAULT_OPERATIONS;
 
     // 開いたときにファイルがまだ無かったか
     // 無ければ、変更が無くても書き出すときに作る
@@ -124,16 +133,21 @@ public final class RegionFile implements AutoCloseable {
      */
     public static RegionFile open(Path path, RegionFileMode mode) {
         Objects.requireNonNull(path, "path");
-        RegionPos position = RegionPos.fromFileName(path.getFileName().toString());
+        Path fileName = path.getFileName();
+        RegionPos position = null;
+        // ルートのようにファイル名の無いパスは、座標を読み取れない
+        if (fileName != null) {
+            position = RegionPos.fromFileName(fileName.toString());
+        }
 
         if (position == null) {
             throw SpringNbtException.invalidArgument(
-                    "リージョンファイル名として解釈できない: " + path.getFileName());
+                    "リージョンファイル名として解釈できない: " + path);
         }
 
         byte[] raw;
 
-        boolean exists = RegionFiles.exists(path);
+        boolean exists = SafeFiles.exists(path);
 
         // 既にあるファイルは読み込み、無ければ空のヘッダだけを組み立てる
         if (exists) {
@@ -303,10 +317,8 @@ public final class RegionFile implements AutoCloseable {
                 continue;
             }
 
-            int localX = index % 32;
-            int localZ = index / 32;
-            long chunkX = (regionX * 32L) + localX;
-            long chunkZ = (regionZ * 32L) + localZ;
+            long chunkX = chunkXAt(index);
+            long chunkZ = chunkZAt(index);
 
             // ファイル名のリージョン座標の絶対値が大きいと、チャンク座標がintの範囲を超える
             if (chunkX != (int) chunkX || chunkZ != (int) chunkZ) {
@@ -356,8 +368,14 @@ public final class RegionFile implements AutoCloseable {
      */
     public RawChunk readChunkRaw(int chunkX, int chunkZ) {
         ensureOpen();
-        int index = indexOf(chunkX, chunkZ);
+        return readRawAt(indexOf(chunkX, chunkZ));
+    }
 
+    /**
+     * 添字の位置のチャンクを圧縮されたまま取り出す
+     * 座標を通さないので、チャンク座標がintに収まらないリージョンでも使える
+     */
+    private RawChunk readRawAt(int index) {
         if (sectorCounts[index] == 0) {
             return null;
         }
@@ -368,13 +386,13 @@ public final class RegionFile implements AutoCloseable {
 
         if (length < 1) {
             throw SpringNbtException.malformed(
-                    "チャンク (" + chunkX + ", " + chunkZ + ") の length が不正: " + length);
+                    "チャンク " + describeChunk(index) + " の length が不正: " + length);
         }
 
         // 4を足すと桁あふれする値があるので、右辺から引いて比べる
         if (length > (sectorCounts[index] * SECTOR_SIZE) - 4) {
-            throw SpringNbtException.malformed("チャンク (" + chunkX + ", " + chunkZ
-                    + ") の length が確保セクタ数を超えている");
+            throw SpringNbtException.malformed("チャンク " + describeChunk(index)
+                    + " の length が確保セクタ数を超えている");
         }
 
         boolean external = (schemeByte & 0x80) != 0;
@@ -389,11 +407,26 @@ public final class RegionFile implements AutoCloseable {
             }
 
             // 最上位ビットが立っている場合、本体はc.X.Z.mccにある
-            return new RawChunk(compression, readExternalFile(chunkX, chunkZ), true);
+            return new RawChunk(compression, readExternalFile(index), true);
         }
 
         byte[] body = Arrays.copyOfRange(data, start + 5, start + 4 + length);
         return new RawChunk(compression, body, false);
+    }
+
+    /** 添字の位置の、絶対チャンクX座標 */
+    private long chunkXAt(int index) {
+        return (regionX * 32L) + (index % 32);
+    }
+
+    /** 添字の位置の、絶対チャンクZ座標 */
+    private long chunkZAt(int index) {
+        return (regionZ * 32L) + (index / 32);
+    }
+
+    /** エラーの文に入れるチャンク座標 */
+    private String describeChunk(int index) {
+        return "(" + chunkXAt(index) + ", " + chunkZAt(index) + ")";
     }
 
     /**
@@ -613,14 +646,9 @@ public final class RegionFile implements AutoCloseable {
                 continue;
             }
 
-            int localX = index % 32;
-            int localZ = index / 32;
-            RawChunk raw = readChunkRaw((regionX * 32) + localX, (regionZ * 32) + localZ);
-
-            if (raw != null) {
-                indices.add(new int[] { index });
-                chunks.add(raw);
-            }
+            // 座標がintに収まらないリージョンもあるので、添字のまま取り出す
+            indices.add(new int[] { index });
+            chunks.add(readRawAt(index));
         }
 
         int[] savedTimestamps = timestamps.clone();
@@ -688,13 +716,18 @@ public final class RegionFile implements AutoCloseable {
         }
 
         writeHeader();
-        // 読み書きで開いたフォルダがまだ無ければ、書き出す前に作る
-        ensureDirectory();
+        boolean written = false;
 
         try {
+            // 読み書きで開いたフォルダがまだ無ければ、書き出す前に作る
+            ensureDirectory();
             save();
+            written = true;
         } catch (IOException error) {
             throw new SpringNbtException(ErrorCode.IO, "ファイルへ書けない: " + path, error);
+        } finally {
+            // RegionFolderがこのリージョンを後回しにして閉じられるよう、書き出せなかったことを覚えておく
+            writeFailed = !written;
         }
 
         pendingExternal.clear();
@@ -704,33 +737,33 @@ public final class RegionFile implements AutoCloseable {
 
     /** {@code .mcc}と{@code .mca}を置き換えてから、要らない{@code .mcc}を消す */
     private void save() throws IOException {
-        List<RegionFiles.FileWrite> writes = new ArrayList<>();
+        List<SafeFiles.FileWrite> writes = new ArrayList<>();
         List<Path> removals = new ArrayList<>();
 
         // 何かを変える前に、置き換えるファイルと消すファイルをすべて調べる
         for (Map.Entry<Integer, byte[]> entry : pendingExternal.entrySet()) {
-            int index = entry.getKey();
-            Path external = externalPath((regionX * 32) + (index % 32), (regionZ * 32) + (index / 32));
+            Path external = externalPath(entry.getKey());
 
             // 削除する.mccは場所を調べて覚えておく
             if (entry.getValue() == null) {
-                RegionFiles.ensureRemovable(external);
+                SafeFiles.ensureRemovable(external);
                 removals.add(external);
                 continue;
             }
 
-            Path target = RegionFiles.resolveLink(external);
-            RegionFiles.ensureReplaceable(target);
-            writes.add(new RegionFiles.FileWrite(target, entry.getValue()));
+            Path target = SafeFiles.resolveLink(external);
+            SafeFiles.ensureReplaceable(target);
+            writes.add(new SafeFiles.FileWrite(target, entry.getValue()));
         }
 
-        Path regionTarget = RegionFiles.resolveLink(path);
-        RegionFiles.ensureReplaceable(regionTarget);
+        Path regionTarget = SafeFiles.resolveLink(path);
+        SafeFiles.ensureReplaceable(regionTarget);
         // .mccを先に置き換え、.mcaを最後にする
-        writes.add(new RegionFiles.FileWrite(regionTarget, data));
-        RegionFiles.replace(writes);
+        writes.add(new SafeFiles.FileWrite(regionTarget, data));
+        SafeFiles.replace(writes, fileOperations);
 
         // 新しい.mcaから参照されなくなった.mccを消す
+        // 名前の変更がディスクへ届いてから消すので、途中で電源が切れても、消した.mccを指す.mcaは残らない
         for (Path external : removals) {
             Files.deleteIfExists(external);
         }
@@ -773,6 +806,38 @@ public final class RegionFile implements AutoCloseable {
     }
 
     /**
+     * 変更の無いリージョンを初めて変える前に、ファイルを置き換えられるかを確かめる
+     * 書けないリージョンが変更を持ったまま残ると、閉じられなくなり、ほかのリージョンを開けなくなる
+     * 読み取り専用で開いたリージョンは、書き込みと削除の側でエラーになるので調べない
+     *
+     * @throws SpringNbtException 置き換えられない場合（{@link ErrorCode#IO}）
+     */
+    void ensureReplaceableBeforeChange() {
+        if (dirty || mode == RegionFileMode.READ_ONLY) {
+            return;
+        }
+
+        try {
+            SafeFiles.ensureReplaceable(SafeFiles.resolveLink(path));
+        } catch (IOException error) {
+            throw new SpringNbtException(ErrorCode.IO, "ファイルを置き換えられない: " + path, error);
+        }
+    }
+
+    /** 直前の書き出しに失敗し、そのあと成功していないか */
+    boolean writeFailed() {
+        return writeFailed;
+    }
+
+    /**
+     * ファイルがまだ無く、変更もしていないか
+     * 書き出すと、チャンクの無いファイルができる
+     */
+    boolean isUntouched() {
+        return missingOnDisk && !dirty;
+    }
+
+    /**
      * チャンクが1つでもあるか
      * 閉じたあとでも調べられる
      */
@@ -811,12 +876,13 @@ public final class RegionFile implements AutoCloseable {
 
     // -- 外部ファイル (.mcc) ------------------------------------------------
 
-    private Path externalPath(int chunkX, int chunkZ) {
-        return directory.resolve("c." + chunkX + "." + chunkZ + ".mcc");
+    /** 添字の位置のチャンクの外部ファイル */
+    private Path externalPath(int index) {
+        return directory.resolve("c." + chunkXAt(index) + "." + chunkZAt(index) + ".mcc");
     }
 
-    private byte[] readExternalFile(int chunkX, int chunkZ) {
-        Path external = externalPath(chunkX, chunkZ);
+    private byte[] readExternalFile(int index) {
+        Path external = externalPath(index);
 
         try {
             return Files.readAllBytes(external);
@@ -835,10 +901,24 @@ public final class RegionFile implements AutoCloseable {
      * <p>読むだけの操作で空のディレクトリができないよう、書き出す直前にだけ呼ぶ
      */
     private void ensureDirectory() {
+        List<Path> missing = new ArrayList<>();
+
+        // これから作るフォルダを、深いほうから覚えておく
+        for (Path current = directory.toAbsolutePath();
+                current != null && !Files.exists(current);
+                current = current.getParent()) {
+            missing.add(current);
+        }
+
         try {
             Files.createDirectories(directory);
         } catch (IOException error) {
             throw new SpringNbtException(ErrorCode.IO, "ディレクトリを作れない: " + directory, error);
+        }
+
+        // 作ったフォルダの名前もディスクへ届くよう、それぞれの親を同期する
+        for (Path created : missing) {
+            fileOperations.syncDirectory(created.getParent());
         }
     }
 }
@@ -846,18 +926,32 @@ public final class RegionFile implements AutoCloseable {
 /** チャンクのペイロードを圧縮方式IDに従って展開・圧縮する */
 final class ChunkCodec {
 
+    /**
+     * チャンク1つを展開した大きさの上限（1GiB）
+     * 小さいファイルが極端に大きく展開されても、メモリを使い切らないようにする
+     */
+    static final long MAX_DECOMPRESSED_SIZE = 1L << 30;
+
     private ChunkCodec() {
         // ユーティリティクラス
     }
 
     /** 圧縮済みペイロードを展開する */
     static byte[] decompress(RawChunk raw) {
+        return decompress(raw, MAX_DECOMPRESSED_SIZE);
+    }
+
+    /**
+     * 展開した大きさの上限を指定して、圧縮済みペイロードを展開する
+     * 無圧縮のチャンクは、すでに読み込んだ本体をそのまま返すので、上限の対象にしない
+     */
+    static byte[] decompress(RawChunk raw, long maxSize) {
         return switch (raw.compression()) {
             case NONE -> raw.data();
             // gzipとzlibはNBTの読み込みと同じ決まりで展開する
-            case GZIP -> Compressions.gunzip(raw.data(), -1);
-            case ZLIB -> Compressions.unzlib(raw.data(), -1);
-            case LZ4 -> Lz4.decompress(raw.data());
+            case GZIP -> Compressions.gunzip(raw.data(), maxSize);
+            case ZLIB -> Compressions.unzlib(raw.data(), maxSize);
+            case LZ4 -> Lz4.decompress(raw.data(), maxSize);
             case CUSTOM -> throw SpringNbtException.unsupportedFeature(
                     "カスタム圧縮のチャンクは扱えない。生バイトAPI (readChunkRaw) を使うこと");
         };

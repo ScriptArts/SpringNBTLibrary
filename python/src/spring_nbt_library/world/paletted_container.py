@@ -14,9 +14,10 @@ from __future__ import annotations
 
 from typing import List, Optional, Sequence, Tuple
 
+from .._integers import describe
 from ..errors import SpringNbtError
 from ..nbt import NbtCompound, NbtList, NbtLongArray, NbtTag, TagType
-from .bit_storage import BitStorage, _check_bits
+from .bit_storage import BitStorage, _check_bits, _same_content
 
 __all__ = ["PalettedContainer", "ceil_log2"]
 
@@ -59,8 +60,9 @@ def _recover_storage(data: List[int], bits: int, entry_count: int, spanning: boo
     """長さの合わないdataを読み、本来の幅へ詰め直した記憶域を返す
 
     長さに合う幅のうち、パレットの長さを表せて、すべての添字がパレットに収まるものを探す
+    そのような幅が2つ以上あっても、どれで読んでも中身が同じなら読む
 
-    :raises SpringNbtError: そのような幅が1つに決まらない場合（MALFORMED_DATA）
+    :raises SpringNbtError: そのような幅が無いか、幅によって中身が変わる場合（MALFORMED_DATA）
     """
     found = []
 
@@ -76,10 +78,10 @@ def _recover_storage(data: List[int], bits: int, entry_count: int, spanning: boo
         if all(storage.get(index) < palette_length for index in range(entry_count)):
             found.append(storage)
 
-    # 候補が1つでなければ、値を取り違えうるので読まない
-    if len(found) != 1:
+    # 幅によって中身が変わると値を取り違えうるので、読まない
+    if len(found) == 0 or not _same_content(found):
         raise SpringNbtError.malformed(
-            "dataの長さ%dに合うビット幅が1つに決まらない（候補%d個、パレット%d要素）"
+            "dataの長さ%dに合うビット幅が無いか、幅によって中身が変わる（候補%d個、パレット%d要素）"
             % (len(data), len(found), palette_length))
 
     return found[0].resize(bits)
@@ -161,9 +163,21 @@ class PalettedContainer:
     def from_nbt(nbt: NbtCompound, entry_count: int, min_bits: int,
                  lenient_bit_storage: bool = False) -> "PalettedContainer":
         """NBTから読み込む
+        パレットの要素は複製して持つので、渡したNBTとは何も共有しない
 
         :raises SpringNbtError: ``min_bits``が1〜31の外の場合（INVALID_ARGUMENT）、
             パレットが空、dataの長さが合わない、添字がパレット範囲外のいずれか（MALFORMED_DATA）
+        """
+        result = PalettedContainer._from_nbt_shared(
+            nbt, entry_count, min_bits, lenient_bit_storage)
+        result._palette = [entry.copy() for entry in result._palette]
+        return result
+
+    @staticmethod
+    def _from_nbt_shared(nbt: NbtCompound, entry_count: int, min_bits: int,
+                         lenient_bit_storage: bool) -> "PalettedContainer":
+        """パレットの要素を複製せずにNBTから読み込む（内部用）
+        チャンクは元のNBTを持ち続け、返すときにまとめて複製するので、ここでは複製しない
         """
         _check_bits(min_bits)
         palette_tag = nbt.opt_list("palette")
@@ -254,7 +268,15 @@ class PalettedContainer:
         return entries, None
 
     def to_nbt(self) -> NbtCompound:
-        """NBTへ変換する"""
+        """NBTへ変換する
+        返すNBTは、このコンテナと何も共有しない
+        """
+        result = self._to_nbt_shared()
+        result.set("palette", result.get("palette").copy())
+        return result
+
+    def _to_nbt_shared(self) -> NbtCompound:
+        """パレットの要素を複製せずにNBTへ変換する（内部用）"""
         result = NbtCompound()
 
         # パレットの要素は読んだときのまま書き出す
@@ -384,4 +406,4 @@ class PalettedContainer:
     def _check_index(self, index: int) -> None:
         if index < 0 or index >= self.entry_count:
             raise SpringNbtError.invalid_argument(
-                "添字が範囲外: %d (0..%d)" % (index, self.entry_count - 1))
+                "添字が範囲外: %s (0..%s)" % (describe(index), describe(self.entry_count - 1)))

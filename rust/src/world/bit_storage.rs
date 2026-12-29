@@ -53,6 +53,8 @@ impl BitStorage {
     }
 
     /// すべてゼロで初期化した記憶域を作る
+    ///
+    /// ビット幅が1〜31の外か、必要なメモリを確保できない場合は[`ErrorCode::InvalidArgument`]
     pub fn create(bits_per_entry: usize, entry_count: usize) -> Result<BitStorage> {
         Self::create_with(bits_per_entry, entry_count, false)
     }
@@ -64,22 +66,31 @@ impl BitStorage {
         spanning: bool,
     ) -> Result<BitStorage> {
         check_bits(bits_per_entry)?;
+        let length = Self::long_count_with(bits_per_entry, entry_count, spanning);
+        let mut data = Vec::new();
 
-        Ok(BitStorage {
-            data: vec![0; Self::long_count_with(bits_per_entry, entry_count, spanning)],
-            bits_per_entry,
-            entry_count,
-            spanning,
-        })
+        // 確保できない大きさは、異常終了する代わりに引数の誤りとして返す
+        data.try_reserve_exact(length).map_err(|error| {
+            Error::with_source(
+                ErrorCode::InvalidArgument,
+                format!("要素数が大きすぎて確保できない: {entry_count}"),
+                error,
+            )
+        })?;
+        data.resize(length, 0);
+
+        Ok(BitStorage { data, bits_per_entry, entry_count, spanning })
     }
 
     /// 既存の`i64`配列から作る
     ///
     /// `lenient`が`true`なら、配列長が期待値と違う場合に配列長からビット幅を逆算して読む
     /// 第三者ツールが書いたデータの救済用
+    /// 長さに合う幅が2つ以上あっても、どれで読んでも中身が同じなら、小さいほうの幅で読む
     ///
     /// ビット幅が1〜31の外なら[`ErrorCode::InvalidArgument`]、
-    /// 配列長が期待値と一致しない場合と、`lenient`でも幅が1つに決まらない場合は[`ErrorCode::MalformedData`]
+    /// 配列長が期待値と一致しない場合と、`lenient`でも長さに合う幅が無いか幅によって中身が変わる場合は
+    /// [`ErrorCode::MalformedData`]
     pub fn from_longs(
         data: Vec<i64>,
         bits_per_entry: usize,
@@ -115,18 +126,29 @@ impl BitStorage {
         }
 
         // 配列長からビット幅を逆算する
-        // 合う幅が2つ以上あると値を取り違えうるので、1つに決まるときだけ読む
-        match Self::widths_for_length(data.len(), entry_count, spanning).as_slice() {
-            [width] => Ok(BitStorage { data, bits_per_entry: *width, entry_count, spanning }),
-            widths => Err(Error::new(
+        let mut found: Vec<BitStorage> = Self::widths_for_length(data.len(), entry_count, spanning)
+            .into_iter()
+            .map(|width| BitStorage {
+                data: data.clone(),
+                bits_per_entry: width,
+                entry_count,
+                spanning,
+            })
+            .collect();
+
+        // 幅によって中身が変わると値を取り違えうるので、読まない
+        if !same_content(&found) {
+            return Err(Error::new(
                 ErrorCode::MalformedData,
                 format!(
-                    "dataの長さ{}に合うビット幅が1つに決まらない（候補{}個、エントリ数{entry_count}）",
+                    "dataの長さ{}に合うビット幅が無いか、幅によって中身が変わる（候補{}個、エントリ数{entry_count}）",
                     data.len(),
-                    widths.len()
+                    found.len()
                 ),
-            )),
+            ));
         }
+
+        Ok(found.swap_remove(0))
     }
 
     /// `i64`の個数が`length`になるビット幅を小さい順に返す
@@ -137,8 +159,11 @@ impl BitStorage {
     }
 
     /// 必要な`i64`の個数を求める
-    pub fn long_count(bits_per_entry: usize, entry_count: usize) -> usize {
-        Self::long_count_with(bits_per_entry, entry_count, false)
+    ///
+    /// ビット幅が1〜31の外なら[`ErrorCode::InvalidArgument`]
+    pub fn long_count(bits_per_entry: usize, entry_count: usize) -> Result<usize> {
+        check_bits(bits_per_entry)?;
+        Ok(Self::long_count_with(bits_per_entry, entry_count, false))
     }
 
     /// 詰め方を指定して、必要な`i64`の個数を求める
@@ -258,12 +283,24 @@ impl BitStorage {
         if index >= self.entry_count {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
-                format!("添字が範囲外: {index} (0..{})", self.entry_count - 1),
+                format!("添字が範囲外: {index} (エントリ数{})", self.entry_count),
             ));
         }
 
         Ok(())
     }
+}
+
+/// 記憶域が1つ以上あり、どれを読んでもすべての添字が同じ値になるか
+pub(crate) fn same_content(storages: &[BitStorage]) -> bool {
+    let Some((first, others)) = storages.split_first() else {
+        return false;
+    };
+
+    // 2つ目からを、1つ目と比べる
+    others.iter().all(|other| {
+        (0..first.entry_count).all(|index| other.get(index).ok() == first.get(index).ok())
+    })
 }
 
 #[cfg(test)]

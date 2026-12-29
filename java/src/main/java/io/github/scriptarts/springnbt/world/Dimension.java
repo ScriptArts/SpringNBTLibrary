@@ -1,12 +1,13 @@
 package io.github.scriptarts.springnbt.world;
 
+import io.github.scriptarts.springnbt.ErrorCode;
 import io.github.scriptarts.springnbt.SpringNbtException;
 import io.github.scriptarts.springnbt.anvil.ChunkPos;
 import io.github.scriptarts.springnbt.anvil.RegionFileMode;
 import io.github.scriptarts.springnbt.anvil.RegionFolder;
+import io.github.scriptarts.springnbt.anvil.RegionPos;
 import io.github.scriptarts.springnbt.nbt.NbtCompound;
 import io.github.scriptarts.springnbt.nbt.NbtIo;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -125,7 +126,7 @@ public final class Dimension implements AutoCloseable {
         Path path = layout.dataFilePath(directory, name);
 
         // 通常のファイルでなければ、無いものとする
-        if (!Files.isRegularFile(path)) {
+        if (path == null || !WorldLayout.isRegularFile(path)) {
             return null;
         }
 
@@ -193,7 +194,7 @@ public final class Dimension implements AutoCloseable {
      * <p>渡されたチャンクをキャッシュに加えない
      * 書いた位置にこの次元がキャッシュしているインスタンスそのものを渡した場合は、そのままキャッシュに残る
      * ほかの場合は、書いた位置のチャンクを次の{@link #chunk}がリージョンから読み直す
-     * ほかの次元やワールドで読んだチャンクは、変更の印も読んだ位置も変えない
+     * ほかの次元やワールドで読んだチャンクと、この次元のキャッシュから外れたチャンクは、変更の印も読んだ位置も変えない
      *
      * @param chunk チャンク
      * @throws SpringNbtException 同じ位置のキャッシュに別のチャンクがあり、未保存の変更を持つ場合（INVALID_ARGUMENT）
@@ -358,8 +359,9 @@ public final class Dimension implements AutoCloseable {
      * 変更したチャンクをすべて書き戻し、リージョンをディスクへ反映する
      *
      * <p>1つのチャンクやフォルダで失敗しても残りをすべて試し、最初のエラーを返す
-     * 後のエラーは最初のエラーのsuppressedに入る
-     * 書けなかったチャンクの変更の印は残る
+     * 開けないか書き込めないリージョンは、残りのチャンクを飛ばして次のリージョンへ進む
+     * チャンクのエラーは最初の1つだけを残し、フォルダの書き出しのエラーは最初のエラーのsuppressedに入る
+     * 書けなかったチャンクと飛ばしたチャンクの変更の印は残る
      */
     public void flush() {
         ensureOpen();
@@ -382,17 +384,41 @@ public final class Dimension implements AutoCloseable {
         // 順番がばらばらだと、開いておけるリージョンの数を超えたときに、同じリージョンの書き出しを繰り返す
         modified.sort(Comparator.comparing(Chunk::readPosition, REGION_ORDER));
         List<SpringNbtException> errors = new ArrayList<>();
+        RegionPos unwritable = null;
 
         // キャッシュにあるチャンクの読んだ位置は、キャッシュの位置と同じ
         for (Chunk chunk : modified) {
             ChunkPos position = chunk.readPosition();
+            RegionPos region = position.region();
+
+            // 開けないか書けないと分かったリージョンのチャンクは試さない
+            // 同じリージョンのチャンクは続けて並んでいる
+            if (region.equals(unwritable)) {
+                continue;
+            }
+
+            boolean opening = false;
 
             try {
-                regionFolder().writeChunk(position.x(), position.z(), chunk.buildNbt(options.chunkWrite()));
+                NbtCompound nbt = chunk.buildNbt(options.chunkWrite());
+                opening = true;
+                RegionFolder folder = regionFolder();
+                // 開けないリージョンは、ここでエラーになる
+                folder.region(region.x(), region.z());
+                opening = false;
+                folder.writeChunk(position.x(), position.z(), nbt);
                 chunk.setIsModified(false);
             } catch (SpringNbtException error) {
-                // 残りを書いてから知らせる
-                errors.add(error);
+                // 開くときの失敗と、書くときのIO（ファイルを置き換えられない）は、このリージョンの残りのチャンクでも起きる
+                // ほかはこのチャンクだけの失敗なので、同じリージョンの残りを続ける
+                if (opening || error.code() == ErrorCode.IO) {
+                    unwritable = region;
+                }
+
+                // 同じ原因のエラーがチャンクの数だけ並ばないよう、最初のエラーだけを残す
+                if (errors.isEmpty()) {
+                    errors.add(error);
+                }
             }
         }
 
@@ -499,7 +525,8 @@ public final class Dimension implements AutoCloseable {
         Path path = directory.resolve(name);
 
         // 生成されていない次元にはディレクトリ自体が無い
-        if (!Files.isDirectory(path) && !options.writable()) {
+        // 権限が無くて調べられない場合は、無いとせずにIOにする
+        if (!WorldLayout.isDirectory(path) && !options.writable()) {
             return null;
         }
 

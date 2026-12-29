@@ -58,16 +58,17 @@ interface Output {
 /**
  * LZ4Blockの連結を展開する
  *
- * @throws {SpringNbtError} 形式に反する入力（MALFORMED_DATA）
+ * @param maxSize 展開した合計の上限
+ * @throws {SpringNbtError} 形式に反する入力（MALFORMED_DATA）と、上限を超える入力（LIMIT_EXCEEDED）
  */
-export function decompressLz4(payload: Uint8Array): Uint8Array {
+export function decompressLz4(payload: Uint8Array, maxSize: number): Uint8Array {
   const blocks: Uint8Array[] = [];
   let position = 0;
   let total = 0;
 
   // 入力を使い切るまでブロックを読み続ける
   while (position < payload.length) {
-    const block = decompressBlock(payload, position);
+    const block = decompressBlock(payload, position, maxSize, total);
     blocks.push(block.data);
     total += block.data.length;
     position = block.next;
@@ -85,8 +86,16 @@ export function decompressLz4(payload: Uint8Array): Uint8Array {
   return output;
 }
 
-/** ブロックを1つ展開し、中身と次のブロックの開始位置を返す */
-function decompressBlock(payload: Uint8Array, position: number): { data: Uint8Array; next: number } {
+/**
+ * ブロックを1つ展開し、中身と次のブロックの開始位置を返す
+ * totalはここまでに展開した合計
+ */
+function decompressBlock(
+  payload: Uint8Array,
+  position: number,
+  maxSize: number,
+  total: number,
+): { data: Uint8Array; next: number } {
   if (position + HEADER_LENGTH > payload.length) {
     throw SpringNbtError.malformed(
       `LZ4: ブロックヘッダが足りない（${payload.length - position} バイト）`,
@@ -110,6 +119,11 @@ function decompressBlock(payload: Uint8Array, position: number): { data: Uint8Ar
 
   if (body + compressedLength > payload.length) {
     throw SpringNbtError.malformed("LZ4: ブロック本体が入力からはみ出している");
+  }
+
+  // 合計が上限を超えるブロックは、展開先を確保する前に打ち切る
+  if (originalLength > maxSize - total) {
+    throw SpringNbtError.limitExceeded(`展開後のサイズが上限 ${maxSize} バイトを超えた`);
   }
 
   if (method === METHOD_STORED) {

@@ -63,6 +63,7 @@ public sealed class ChunkSection
     public static ChunkSection FromNbt(NbtCompound nbt, ChunkReadOptions options)
     {
         ArgumentNullException.ThrowIfNull(nbt);
+        ArgumentNullException.ThrowIfNull(options);
         return FromContainers(nbt, options, Chunk.BiomesPerSection);
     }
 

@@ -43,8 +43,8 @@ const MINECRAFT_NAMESPACE: &str = "minecraft:";
 /// バイオームを決める生成段階（名前空間を外した形）
 const BIOMES_STATUS: &str = "biomes";
 
-/// 付随データの要素が、指定の絶対座標を指しているか
-fn matches_position(entry: &NbtCompound, x: i32, y: i32, z: i32) -> bool {
+/// 付随データの要素が指定の絶対座標を指しているか
+fn matches_position(entry: &NbtCompound, x: i64, y: i32, z: i64) -> bool {
     // 座標がそろっていないか、Intでない要素は、対象かどうか判断できないので触らない
     let entry_x = match entry.opt_int("x") {
         Ok(Some(value)) => value,
@@ -59,7 +59,7 @@ fn matches_position(entry: &NbtCompound, x: i32, y: i32, z: i32) -> bool {
         _ => return false,
     };
 
-    entry_x == x && entry_y == y && entry_z == z
+    i64::from(entry_x) == x && entry_y == y && i64::from(entry_z) == z
 }
 
 /// エラーや警告の文で、チャンクをDataVersionで言い表す
@@ -1074,8 +1074,9 @@ impl Chunk {
         y: i32,
         z: i32,
     ) -> Result<Vec<(&'static str, NbtList)>> {
-        let absolute_x = (self.x()? * 16) + x;
-        let absolute_z = (self.z()? * 16) + z;
+        // xPosとzPosはデータの値なので、16倍してもあふれない幅で計算する
+        let absolute_x = (i64::from(self.x()?) * 16) + i64::from(x);
+        let absolute_z = (i64::from(self.z()?) * 16) + i64::from(z);
         let mut result = Vec::new();
 
         // 3つのリストは形が同じなので、まとめて同じ処理をかける

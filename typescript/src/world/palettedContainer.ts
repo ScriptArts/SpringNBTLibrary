@@ -13,7 +13,7 @@
 
 import { SpringNbtError } from "../errors.js";
 import { NbtCompound, NbtList, NbtLongArray, NbtTag, TagType } from "../nbt/index.js";
-import { BitStorage } from "./bitStorage.js";
+import { BitStorage, hasSameContent } from "./bitStorage.js";
 
 /**
  * パレットとビットストレージの組
@@ -117,6 +117,7 @@ export class PalettedContainer {
 
   /**
    * NBTから読み込む
+   * パレットの要素とdataの配列は複製して持つので、渡したNBTとは何も共有しない
    *
    * @throws SpringNbtError `minBits`が1〜31の外の場合（INVALID_ARGUMENT）、
    * パレットが空、dataの長さが合わない、添字がパレット範囲外のいずれか（MALFORMED_DATA）
@@ -129,14 +130,20 @@ export class PalettedContainer {
   ): PalettedContainer {
     const result = PalettedContainer.fromChunkNbt(nbt, entryCount, minBits, lenientBitStorage);
 
-    // 渡されたNBTの配列を後から書き換えられても変わらないよう、複製して持つ
+    // 渡されたNBTの配列やパレットの要素を後から書き換えられても変わらないよう、複製して持つ
     result.#ownData();
+
+    // パレットの要素を1つずつ複製に置き換える
+    for (let index = 0; index < result.#palette.length; index++) {
+      result.#palette[index] = result.#palette[index].copy();
+    }
+
     return result;
   }
 
   /**
    * チャンクの読み込みで使う`fromNbt`
-   * 読み込みを速くするため、dataの配列は書き換えるまでチャンクのNBTと共有する
+   * 読み込みを速くするため、パレットの要素はチャンクのNBTと共有し、dataの配列も書き換えるまで共有する
    *
    * @internal
    */
@@ -274,15 +281,15 @@ export class PalettedContainer {
 
   /**
    * NBTへ変換する
-   * dataの配列は複製して返す
+   * パレットの要素とdataの配列は複製して返すので、コンテナとは何も共有しない
    */
   toNbt(): NbtCompound {
     return this.#buildNbt(true);
   }
 
   /**
-   * dataの配列を複製せずにNBTへ変換する
-   * 次元の書き戻しで使う
+   * パレットの要素とdataの配列を複製せずにNBTへ変換する
+   * チャンクの書き戻しで使う
    *
    * @internal
    */
@@ -290,12 +297,16 @@ export class PalettedContainer {
     return this.#buildNbt(false);
   }
 
-  #buildNbt(copyData: boolean): NbtCompound {
+  #buildNbt(detached: boolean): NbtCompound {
     const result = new NbtCompound();
 
     // パレットの要素は読んだときのまま書き出す
     // 型が混ざっていれば、Minecraftと同じく包んでCompoundのリストにする
-    const paletteTag = paletteToList(this.#palette);
+    let paletteTag = paletteToList(this.#palette);
+    // 呼び出し側へ返すときは、要素を共有しない
+    if (detached) {
+      paletteTag = paletteTag.copy();
+    }
 
     // パレットが1要素ならdataは書かない
     // Minecraftと同じ振る舞い
@@ -304,7 +315,7 @@ export class PalettedContainer {
 
       // 呼び出し側へ返すときは、記憶域の配列を共有しない
       // 複製せずに渡すときは、次に書き換える前に複製する
-      if (copyData) {
+      if (detached) {
         data = data.slice();
       } else {
         this.#sharesData = true;
@@ -471,7 +482,8 @@ export class PalettedContainer {
   }
 
   #checkIndex(index: number): void {
-    if (index < 0 || index >= this.#entryCount) {
+    // 記憶域が無いと小数の添字も読めてしまうので、整数でない値も弾く
+    if (!Number.isInteger(index) || index < 0 || index >= this.#entryCount) {
       throw SpringNbtError.invalidArgument(
         `添字が範囲外: ${index} (0..${this.#entryCount - 1})`,
       );
@@ -485,9 +497,12 @@ export class PalettedContainer {
  */
 export function ceilLog2(count: number): number {
   let bits = 0;
+  let capacity = 1;
 
-  // 1を超える分だけシフトして数える
-  while (1 << bits < count) {
+  // 表せる個数を2倍にしながら数える
+  // 32ビットのシフトは大きい数であふれ、ループが終わらなくなる
+  while (capacity < count) {
+    capacity *= 2;
     bits += 1;
   }
 
@@ -498,8 +513,9 @@ export function ceilLog2(count: number): number {
  * 長さの合わないdataを読み、本来の幅へ詰め直した記憶域を返す
  *
  * 長さに合う幅のうち、パレットの長さを表せて、すべての添字がパレットに収まるものを探す
+ * そのような幅が2つ以上あっても、どれで読んでも中身が同じなら読む
  *
- * @throws SpringNbtError そのような幅が1つに決まらない場合（MALFORMED_DATA）
+ * @throws SpringNbtError そのような幅が無いか、幅によって中身が変わる場合（MALFORMED_DATA）
  */
 function recoverStorage(
   data: BigInt64Array,
@@ -535,10 +551,10 @@ function recoverStorage(
     }
   }
 
-  // 候補が1つでなければ、値を取り違えうるので読まない
-  if (found.length !== 1) {
+  // 幅によって中身が変わると値を取り違えうるので、読まない
+  if (found.length === 0 || !hasSameContent(found)) {
     throw SpringNbtError.malformed(
-      `dataの長さ${data.length}に合うビット幅が1つに決まらない` +
+      `dataの長さ${data.length}に合うビット幅が無いか、幅によって中身が変わる` +
         `（候補${found.length}個、パレット${paletteLength}要素）`,
     );
   }

@@ -7,9 +7,10 @@
  * ワールドと`level.dat`の読み書きは表の値に従い、DataVersionによる分岐をほかの場所に書かない
  */
 
-import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { readdirSync, realpathSync } from "node:fs";
 import { join, sep } from "node:path";
 
+import { statEntry } from "../anvil/files.js";
 import { ErrorCode, SpringNbtError } from "../errors.js";
 import type { NbtCompound } from "../nbt/index.js";
 import { OLDEST_FORMAT_DATA_VERSION } from "./chunkFormat.js";
@@ -36,9 +37,13 @@ const DIMENSION_CONTENTS: readonly string[] = ["region", "entities", "poi", "dat
 /** L1の`Difficulty`の数値に対応する名前 */
 const L1_DIFFICULTIES: readonly string[] = ["peaceful", "easy", "normal", "hard"];
 
-/** ディレクトリか */
+/**
+ * ディレクトリか
+ * 権限が無くて調べられない場合はIOになる
+ */
 function isDirectory(path: string): boolean {
-  return existsSync(path) && statSync(path).isDirectory();
+  const info = statEntry(path);
+  return info !== undefined && info.isDirectory();
 }
 
 /** L1の標準の次元のIDか */
@@ -59,17 +64,18 @@ function holdsDimension(directory: string): boolean {
   return DIMENSION_CONTENTS.some((name) => isDirectory(join(directory, name)));
 }
 
-/** 直下のフォルダの名前を返す */
-function childDirectories(directory: string): string[] {
-  let names: string[];
-
+/** 直下にあるものの名前を返す */
+function entryNames(directory: string): string[] {
   try {
-    names = readdirSync(directory);
+    return readdirSync(directory);
   } catch (error) {
     throw new SpringNbtError(ErrorCode.Io, `dimensionsを走査できない: ${directory}`, { cause: error });
   }
+}
 
-  return names.filter((name) => isDirectory(join(directory, name)));
+/** 直下のフォルダの名前を返す */
+function childDirectories(directory: string): string[] {
+  return entryNames(directory).filter((name) => isDirectory(join(directory, name)));
 }
 
 /** フォルダの実体のパス */
@@ -113,6 +119,45 @@ function collectDimensions(directory: string, prefix: string, chain: string[], f
     collectDimensions(child, `${relative}/`, chain, found);
     chain.pop();
   }
+}
+
+/**
+ * dimensions/の下を名前の順にたどり、着いたフォルダのパスを返す
+ * 列挙でたどらないものがあればundefined
+ */
+function walkDimension(worldDirectory: string, names: readonly string[]): string | undefined {
+  let current = join(worldDirectory, "dimensions");
+
+  if (!isDirectory(current)) {
+    return undefined;
+  }
+
+  const chain = [realPath(worldDirectory), realPath(current)];
+
+  // 名前を1つずつ下る
+  for (const name of names) {
+    // 大文字小文字を区別しないファイルシステムでも、一覧にある書き方だけを認める
+    if (!entryNames(current).includes(name)) {
+      return undefined;
+    }
+
+    current = join(current, name);
+
+    if (!isDirectory(current)) {
+      return undefined;
+    }
+
+    const real = realPath(current);
+
+    // 列挙と同じく、上の階層を指すリンクは通らない
+    if (leadsUp(real, chain)) {
+      return undefined;
+    }
+
+    chain.push(real);
+  }
+
+  return current;
 }
 
 /** ワールドの構成の世代1つ分 */
@@ -199,12 +244,15 @@ export class WorldLayout {
     return join(worldDirectory, "dimensions", dimensionId.slice(0, colon), dimensionId.slice(colon + 1));
   }
 
-  /** 次元が存在するか */
+  /**
+   * 次元が存在するか
+   * `dimensionIds`が返すIDだけを、存在するものとする
+   */
   hasDimension(worldDirectory: string, dimensionId: string): boolean {
-    const directory = this.dimensionDirectory(worldDirectory, dimensionId);
-
     // L1の標準の次元は、専用の場所で判断する
     if (this.legacy && isL1Standard(dimensionId)) {
+      const directory = this.dimensionDirectory(worldDirectory, dimensionId);
+
       // オーバーワールドはワールド直下なので、region/の有無で判断する
       if (dimensionId === L1_STANDARD_DIMENSIONS[0]![0]) {
         return isDirectory(join(directory, "region"));
@@ -214,22 +262,15 @@ export class WorldLayout {
     }
 
     const colon = dimensionId.indexOf(":");
-    const namespaceName = dimensionId.slice(0, colon);
+    const parts = dimensionId.slice(colon + 1).split("/");
 
-    // 列挙で返さないIDは、存在しないものとする
-    if (["", ".", ".."].includes(namespaceName) || namespaceName.includes("/")) {
+    // 次元の中身のフォルダは次元のパスにならない
+    if (parts.some((part) => DIMENSION_CONTENTS.includes(part))) {
       return false;
     }
 
-    // 次元のパスの各部分は、そのままフォルダ名になる
-    for (const part of dimensionId.slice(colon + 1).split("/")) {
-      // 次元の中身のフォルダは、次元のパスにならない
-      if (["", ".", ".."].includes(part) || DIMENSION_CONTENTS.includes(part)) {
-        return false;
-      }
-    }
-
-    return holdsDimension(directory);
+    const directory = walkDimension(worldDirectory, [dimensionId.slice(0, colon), ...parts]);
+    return directory !== undefined && holdsDimension(directory);
   }
 
   /**
@@ -259,6 +300,11 @@ export class WorldLayout {
 
       // dimensions/<名前空間>/の下を、次元のパスの深さまでたどる
       for (const namespaceName of childDirectories(root)) {
+        // コロンを含む名前は次元のIDにすると別の名前空間として読まれる
+        if (namespaceName.includes(":")) {
+          continue;
+        }
+
         const namespaceDir = join(root, namespaceName);
         const real = realPath(namespaceDir);
 

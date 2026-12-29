@@ -53,6 +53,7 @@ public static class TagTypeExtensions
     /// <summary>
     /// 適合性テストで言語間比較に使う識別子を返す
     /// </summary>
+    /// <exception cref="SpringNbtException">定義に無い値の場合（<see cref="ErrorCode.InvalidArgument"/>）</exception>
     public static string AsString(this TagType type)
     {
         switch (type)
@@ -84,7 +85,7 @@ public static class TagTypeExtensions
             case TagType.LongArray:
                 return "long_array";
             default:
-                throw new ArgumentOutOfRangeException(nameof(type), type, "未知の TagType");
+                throw SpringNbtException.InvalidArgument($"未知の TagType: {(byte)type}");
         }
     }
 

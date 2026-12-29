@@ -321,6 +321,73 @@ fn corruption_after_the_limit_is_limit_exceeded() {
     }
 }
 
+/// 終わりの符号（256）が無い符号表を持つdeflate
+///
+/// 動的ハフマンのブロックで、`A`と`B`だけが1ビットの符号を持つので、本体のビットはすべてリテラルになる
+fn without_end_of_block(body_length: usize) -> Vec<u8> {
+    let mut data = hex("05e081080000000020b0bdbf54");
+    data.extend(std::iter::repeat(0xAA).take(body_length));
+    data
+}
+
+#[test]
+fn missing_end_of_block_code_is_malformed_with_or_without_a_limit() {
+    // 本体が無いものと、上限より多く出力できる長さのもの
+    for body_length in [0, 1, 2000] {
+        let body = without_end_of_block(body_length);
+        let zlibbed = concat(&[&[0x78, 0x9C], &body]);
+        let gzipped = concat(&[&hex("1f8b08000000000000ff"), &body, &[0; 8]]);
+
+        // 符号表を読んだ時点で壊れていると分かるので、上限を超える前にMALFORMED_DATAになる
+        for data in [zlibbed, gzipped] {
+            for size in [-1, 0, 1, 1000, 1 << 20] {
+                assert_code(read_bytes(&data, &limit(size)), ErrorCode::MalformedData);
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_end_of_block_code_after_other_blocks_is_found() {
+    // 固定ハフマンのブロックで3文字と7文字を出力し、終わりの符号が無いブロックを続ける
+    // ブロックの切れ目はバイトの途中になる
+    let fixed = hex("789caaa8a800a8b2b2b2b2b2b21250001e88000000000002dbfb4ba5aaaaaaaaaaaaaa0a");
+
+    // 壊れたブロックに届く前に上限を超える
+    for size in [0, 2, 3, 5, 8] {
+        assert_code(read_bytes(&fixed, &limit(size)), ErrorCode::LimitExceeded);
+    }
+
+    // 10文字を超える出力は壊れたブロックにしか無い
+    for size in [-1, 10, 11, 100] {
+        assert_code(read_bytes(&fixed, &limit(size)), ErrorCode::MalformedData);
+    }
+
+    // 符号表を持つ正しいブロックのあとに続けても同じ
+    let mut state = 1u32;
+    let text: Vec<u8> = (0..4000)
+        .map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            b'a' + (state >> 28) as u8
+        })
+        .collect();
+    let mut encoder = DeflateEncoder::new(Vec::new(), FlateLevel::default());
+    encoder.write_all(&text).unwrap();
+    // flushはブロックを閉じてバイトの切れ目にそろえる
+    encoder.flush().unwrap();
+    let written = encoder.get_ref().clone();
+    assert_eq!(2, (written[0] >> 1) & 3, "先頭が符号表を持つブロックでない");
+    let dynamic = concat(&[&[0x78, 0x9C], &written, &without_end_of_block(2000)]);
+
+    assert_code(read_bytes(&dynamic, &limit(100)), ErrorCode::LimitExceeded);
+    assert_code(read_bytes(&dynamic, &limit(3998)), ErrorCode::LimitExceeded);
+
+    // 上限が無い場合と、壊れたブロックまで出力できる上限の場合
+    for size in [-1, 4000, 4100] {
+        assert_code(read_bytes(&dynamic, &limit(size)), ErrorCode::MalformedData);
+    }
+}
+
 #[test]
 fn largest_max_decompressed_size_is_accepted() {
     let doc = document();

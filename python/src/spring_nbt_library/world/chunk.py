@@ -11,6 +11,7 @@ import enum
 from typing import Callable, Dict, List, Optional, Tuple, Union
 
 from .. import MIN_SUPPORTED_DATA_VERSION, TARGET_DATA_VERSION
+from .._integers import I32_MAX, I32_MIN, describe, to_block_coordinates
 from ..errors import ErrorCode, SpringNbtError
 from ..nbt import NbtCompound, NbtInt, NbtIntArray, NbtList, NbtString, NbtTag, TagType
 from ._chunk_format import (
@@ -260,7 +261,7 @@ class ChunkSection:
 
         # 光源専用のセクションはblock_statesを持たない
         if block_states is not None:
-            section.block_states = PalettedContainer.from_nbt(
+            section.block_states = PalettedContainer._from_nbt_shared(
                 block_states, BLOCKS_PER_SECTION, 4, options.lenient_bit_storage)
             section._container_keys["block_states"] = list(block_states.keys())
 
@@ -268,7 +269,7 @@ class ChunkSection:
 
         # 光源だけを持つセクションにはバイオームが無い
         if biomes is not None:
-            section.biomes = PalettedContainer.from_nbt(
+            section.biomes = PalettedContainer._from_nbt_shared(
                 biomes, biome_count, 1, options.lenient_bit_storage)
             section._container_keys["biomes"] = list(biomes.keys())
 
@@ -333,13 +334,13 @@ class ChunkSection:
         # 解釈したコンテナだけを書き戻す
         # 持たないキーは元のまま残す
         if self.block_states is not None:
-            _write_container(self.raw, "block_states", self.block_states.to_nbt(),
+            _write_container(self.raw, "block_states", self.block_states._to_nbt_shared(),
                              self._container_keys.get("block_states"))
 
         # 解釈したコンテナだけを書き戻す
         # 持たないキーは元のまま残す
         if self.biomes is not None:
-            _write_container(self.raw, "biomes", self.biomes.to_nbt(),
+            _write_container(self.raw, "biomes", self.biomes._to_nbt_shared(),
                              self._container_keys.get("biomes"))
 
         return self.raw
@@ -569,8 +570,8 @@ class Chunk:
         # 1.13より前の形式は、どの世代の部品でも読めない
         if override is not None and override < OLDEST_FORMAT_DATA_VERSION:
             raise SpringNbtError.invalid_argument(
-                "世代を選ぶDataVersionは%d以上でなければならない: %d"
-                % (OLDEST_FORMAT_DATA_VERSION, override))
+                "世代を選ぶDataVersionは%d以上でなければならない: %s"
+                % (OLDEST_FORMAT_DATA_VERSION, describe(override)))
 
         chunk = Chunk(nbt)
         chunk._check_data_version(effective)
@@ -600,8 +601,8 @@ class Chunk:
         # 選んだ世代と本体の包み方が食い違うなら、空のチャンクとして読み進めずにエラーにする
         if has_level != chunk._format.wrapped_in_level:
             raise SpringNbtError.malformed(
-                "DataVersion %dで選んだ形式と、ルートのLevelの有無が合わない"
-                % chunk._format_data_version)
+                "DataVersion %sで選んだ形式と、ルートのLevelの有無が合わない"
+                % describe(chunk._format_data_version))
 
         chunk._check_status_key(chunk._format)
         section_list = chunk._body().opt_list(chunk._format.sections_key)
@@ -640,8 +641,8 @@ class Chunk:
             # ほかの世代のキーがあれば、形式を取り違えている
             if body.contains_key(key):
                 raise SpringNbtError.malformed(
-                    "DataVersion %dで選んだ形式の生成段階のキーは%sだが、%sを持つ"
-                    % (self._format_data_version, chunk_format.status_key, key))
+                    "DataVersion %sで選んだ形式の生成段階のキーは%sだが、%sを持つ"
+                    % (describe(self._format_data_version), chunk_format.status_key, key))
 
     def _own_data_version(self) -> Optional[int]:
         """チャンク自身のDataVersion
@@ -784,8 +785,8 @@ class Chunk:
         # 1.17まではバイオームを数値のIDで持ち、名前では読み書きできない
         if not _has_named_biomes(chunk_format):
             raise SpringNbtError.unsupported_feature(
-                "DataVersion %dのチャンクはバイオームを数値のIDで持つ。"
-                "get_biome_id / set_biome_idを使うこと" % self._format_data_version)
+                "DataVersion %sのチャンクはバイオームを数値のIDで持つ。"
+                "get_biome_id / set_biome_idを使うこと" % describe(self._format_data_version))
 
         return chunk_format
 
@@ -800,8 +801,8 @@ class Chunk:
         # 1.18以降はバイオームを名前で持ち、数値のIDでは読み書きできない
         if _has_named_biomes(chunk_format):
             raise SpringNbtError.unsupported_feature(
-                "DataVersion %dのチャンクはバイオームを名前で持つ。"
-                "get_biome / set_biomeを使うこと" % self._format_data_version)
+                "DataVersion %sのチャンクはバイオームを名前で持つ。"
+                "get_biome / set_biomeを使うこと" % describe(self._format_data_version))
 
         return chunk_format
 
@@ -832,13 +833,31 @@ class Chunk:
         :param z: チャンク内相対Z座標 (0..15)
         :return: ブロック
         セクションが無い、またはblock_statesを持たない場合はNone
-        :raises SpringNbtError: 元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）
+        :raises SpringNbtError: 座標がi32に収まる整数でないか、XとZが0..15の外の場合（INVALID_ARGUMENT）、
+            元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）
         """
-        chunk_format = self._require_format()
-        _check_local_coordinates(x, z)
-        section = self.section(y >> 4)
+        # 何度も呼ばれるので、ふつうのintは関数を呼ばずにここで確かめる
+        if not (type(x) is int and type(y) is int and type(z) is int
+                and I32_MIN <= x <= I32_MAX and I32_MIN <= y <= I32_MAX and I32_MIN <= z <= I32_MAX):
+            x, y, z = to_block_coordinates(x, y, z)
 
-        if section is None or not section.has_block_states:
+        return self._get_block(x, y, z)
+
+    def _get_block(self, x: int, y: int, z: int) -> Optional[BlockState]:
+        """確かめ済みの整数の座標でブロックを取得する（内部用）"""
+        chunk_format = self._format
+
+        # 何度も呼ばれるので、世代を引けなかったときだけ関数を呼んでエラーにする
+        if chunk_format is None:
+            chunk_format = self._require_format()
+
+        # チャンクの中の座標も、範囲外のときだけ関数を呼んでエラーにする
+        if not (0 <= x <= 15 and 0 <= z <= 15):
+            _check_local_coordinates(x, z)
+
+        section = self._sections.get(y >> 4)
+
+        if section is None or section.block_states is None:
             return None
 
         # パレットの要素の形は世代で違うので、世代ごとに決めたDataVersionで読む
@@ -861,6 +880,8 @@ class Chunk:
         :raises SpringNbtError: 対象のセクションが無い、またはblock_statesを持たない場合、
             元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）
         """
+        x, y, z = to_block_coordinates(x, y, z)
+
         # 文字列で渡されたらBlockStateへ直してから進む
         if isinstance(state, str):
             state = BlockState.parse(state)
@@ -877,7 +898,7 @@ class Chunk:
 
         # 同じ状態を置き直すだけなら、付随データを触る理由がない
         # プロパティの並び順に左右されないよう、NBTではなくBlockStateとして比べる
-        current = self.get_block(x, y, z)
+        current = self._get_block(x, y, z)
 
         if current is not None and current == state:
             return
@@ -938,6 +959,7 @@ class Chunk:
         :raises SpringNbtError: 元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）、
             バイオームを数値のIDで持つ1.17までの形式の場合（UNSUPPORTED_FEATURE）
         """
+        x, y, z = to_block_coordinates(x, y, z)
         chunk_format = self._require_named_biomes()
         _check_local_coordinates(x, z)
         section = self.section(y >> 4)
@@ -961,6 +983,7 @@ class Chunk:
             元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）、
             バイオームを数値のIDで持つ1.17までの形式の場合（UNSUPPORTED_FEATURE）
         """
+        x, y, z = to_block_coordinates(x, y, z)
         chunk_format = self._require_named_biomes()
         _check_local_coordinates(x, z)
         section_y = y >> 4
@@ -989,6 +1012,7 @@ class Chunk:
         :raises SpringNbtError: 元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）、
             バイオームを名前で持つ1.18以降の形式の場合（UNSUPPORTED_FEATURE）
         """
+        x, y, z = to_block_coordinates(x, y, z)
         chunk_format = self._require_biome_ids()
         _check_local_coordinates(x, z)
         biomes = self._biome_ids(chunk_format)
@@ -1017,6 +1041,7 @@ class Chunk:
             元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）、
             バイオームを名前で持つ1.18以降の形式の場合（UNSUPPORTED_FEATURE）
         """
+        x, y, z = to_block_coordinates(x, y, z)
         chunk_format = self._require_biome_ids()
         _check_local_coordinates(x, z)
         index = _biome_id_2d_index(x, z)
@@ -1064,7 +1089,8 @@ class Chunk:
         # 書き足さない世代では、isLightOnの無いチャンクは光源の印を持たない
         if not chunk_format.adds_light_flag and "isLightOn" not in body:
             raise SpringNbtError.unsupported_feature(
-                "DataVersion %dのチャンクはisLightOnを持たない" % self._format_data_version)
+                "DataVersion %sのチャンクはisLightOnを持たない"
+                % describe(self._format_data_version))
 
         body.set_byte("isLightOn", 0)
         self._modified = True

@@ -9,7 +9,7 @@ from __future__ import annotations
 import struct
 from decimal import Decimal
 
-__all__ = ["parse_float32"]
+__all__ = ["parse_float32", "to_float64"]
 
 _INFINITY = float("inf")
 
@@ -19,6 +19,19 @@ _MAX = 2.0 ** 128 - 2.0 ** 104
 #: 最大値と、その次の段との中間
 #: ここから先は無限大へ丸まる
 _OVERFLOW_MIDPOINT = 2.0 ** 128 - 2.0 ** 103
+
+
+def to_float64(value) -> float:
+    """数値をfloatへ直す
+    floatに収まらない大きさの整数は、符号付きの無限大にする
+    """
+    try:
+        return float(value)
+    except OverflowError:
+        if value > 0:
+            return _INFINITY
+
+        return -_INFINITY
 
 
 def _from_bits(bits: int) -> float:

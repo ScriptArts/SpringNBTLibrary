@@ -31,6 +31,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { deflateSync, gzipSync } from "node:zlib";
 
 import { TARGET_DATA_VERSION } from "../src/index.js";
 import { ErrorCode, SpringNbtError } from "../src/errors.js";
@@ -45,6 +46,8 @@ import {
   SECTOR_SIZE,
 } from "../src/anvil/index.js";
 import { NbtByteArray, NbtCompound, NbtInt, NbtString } from "../src/nbt/index.js";
+import { canSyncDirectory, recordReplacements } from "./fsCalls.js";
+import { decompressChunk } from "../src/anvil/regionFile.js";
 
 const HERE = fileURLToPath(new URL(".", import.meta.url));
 const REPO_ROOT = join(HERE, "..", "..", "..");
@@ -1315,12 +1318,57 @@ test("RegionFolder: 閉じられないリージョンを残して、次に古い
     assert.equal(readXPos(RegionFile.open(join(work, "r.1.0.mca")), 32, 0), 32);
     assert.ok(!existsSync(join(work, "r.2.0.mca")));
 
-    // 閉じられなかったリージョンはいちばん古いままなので、書けるようになれば最初に閉じる
+    // 書けるようにして閉じれば、残した変更も書き出される
     rmdirSync(blocked);
-    folder.writeChunk(128, 0, sampleChunk(128, 0));
-    assert.equal(folder.cachedRegionCount, 3);
+    folder.close();
     assert.equal(readXPos(RegionFile.open(blocked), 0, 0), 0);
-    assert.ok(!existsSync(join(work, "r.2.0.mca")));
+  });
+});
+
+test("RegionFolder: 前に書き出せなかったリージョンは後回しにし、書き出せたら戻す", () => {
+  withWorkDir((work) => {
+    const blocked = join(work, "r.0.0.mca");
+    const folder = RegionFolder.open(work, RegionFileMode.ReadWrite, 3);
+    folder.writeChunk(0, 0, sampleChunk(0, 0));
+    // いちばん古いままにするため、参照は開いた直後に取る
+    const first = folder.region(0, 0)!;
+    folder.writeChunk(32, 0, sampleChunk(32, 0));
+    folder.writeChunk(64, 0, sampleChunk(64, 0));
+
+    mkdirSync(blocked);
+    folder.writeChunk(96, 0, sampleChunk(96, 0));
+    rmdirSync(blocked);
+
+    // 失敗したリージョンより先に、次に古いリージョンを閉じる
+    folder.writeChunk(128, 0, sampleChunk(128, 0));
+    assert.ok(existsSync(join(work, "r.2.0.mca")));
+    assert.ok(!existsSync(blocked));
+    assert.equal(first.hasChunk(0, 0), true);
+
+    // 書き出せたあとは、また古い順に閉じる
+    folder.flush();
+    folder.writeChunk(160, 0, sampleChunk(160, 0));
+    assertErrorCode(() => first.hasChunk(0, 0), ErrorCode.InvalidArgument);
+    folder.close();
+  });
+});
+
+test("RegionFolder: 後回しのリージョンも、ほかを閉じられなければ試す", () => {
+  withWorkDir((work) => {
+    const first = join(work, "r.0.0.mca");
+    const second = join(work, "r.1.0.mca");
+    const folder = RegionFolder.open(work, RegionFileMode.ReadWrite, 2);
+    folder.writeChunk(0, 0, sampleChunk(0, 0));
+    folder.writeChunk(32, 0, sampleChunk(32, 0));
+    mkdirSync(first);
+    mkdirSync(second);
+    assertErrorCode(() => folder.writeChunk(64, 0, sampleChunk(64, 0)), ErrorCode.Io);
+
+    // どちらも後回しになったあとも、書けるようになったほうは閉じられる
+    rmdirSync(first);
+    folder.writeChunk(64, 0, sampleChunk(64, 0));
+    assert.equal(readXPos(RegionFile.open(first), 0, 0), 0);
+    rmdirSync(second);
     folder.close();
   });
 });
@@ -1835,7 +1883,8 @@ test("RegionFile: i32の座標で指せないチャンクは列挙しない", ()
     writer.writeChunk(1, 0, sampleChunk(1, 0));
     writer.close();
 
-    // このリージョンのチャンクの座標は、i32に収まらない
+    // このリージョンのチャンクの座標は、XもZもi32に収まらない
+    cpSync(source, join(directory, "r.0.67108864.mca"));
     renameSync(source, join(directory, "r.67108864.0.mca"));
     // i32の端のリージョンは、チャンクを指せる
     const edge = RegionFile.open(join(directory, "r.67108863.0.mca"), RegionFileMode.ReadWrite);
@@ -1848,5 +1897,253 @@ test("RegionFile: i32の座標で指せないチャンクは列挙しない", ()
       [[2147483647, 0]],
     );
     folder.close();
+  });
+});
+
+/** チャンクを2つ持つリージョンr.0.0を作り、そのパスを返す */
+function makeTwoChunkRegion(directory: string): string {
+  const writer = RegionFolder.open(directory, RegionFileMode.ReadWrite);
+  writer.writeChunk(0, 0, sampleChunk(0, 0));
+  writer.writeChunk(1, 0, sampleChunk(1, 0));
+  writer.close();
+  return join(directory, "r.0.0.mca");
+}
+
+test("RegionFolder: 置き換えられないファイルのリージョンは、変える前にIOになる", () => {
+  withWorkDir((work) => {
+    const path = makeTwoChunkRegion(work);
+    const folder = RegionFolder.open(work, RegionFileMode.ReadWrite, 1);
+    const region = folder.region(0, 0)!;
+    const before = region.toBytes();
+
+    // 読み込んだあとで、ファイルの場所をフォルダに変える
+    rmSync(path);
+    mkdirSync(path);
+    assertErrorCode(() => folder.writeChunk(2, 0, sampleChunk(2, 0)), ErrorCode.Io);
+    assertErrorCode(() => folder.deleteChunk(1, 0), ErrorCode.Io);
+    // 消すチャンクが無ければ確かめない
+    assert.equal(folder.deleteChunk(5, 0), false);
+    assertSameBytes(region.toBytes(), before);
+
+    // 変更が溜まらないので、ほかのリージョンは開ける
+    folder.writeChunk(32, 0, sampleChunk(32, 0));
+    assert.equal(folder.cachedRegionCount, 1);
+
+    rmdirSync(path);
+    folder.close();
+  });
+});
+
+test("RegionFolder: 書き込み禁止のリージョンは、変える前にIOになる", (context) => {
+  withWorkDir((work) => {
+    const path = makeTwoChunkRegion(work);
+    const folder = RegionFolder.open(work, RegionFileMode.ReadWrite);
+    const before = folder.region(0, 0)!.toBytes();
+
+    // 権限による制限が効かない環境では確かめられない
+    if (!restrict(path, 0o444, () => !canWrite(path))) {
+      context.skip();
+      return;
+    }
+
+    assertErrorCode(() => folder.writeChunk(2, 0, sampleChunk(2, 0)), ErrorCode.Io);
+    assertErrorCode(() => folder.deleteChunk(0, 0), ErrorCode.Io);
+    assertSameBytes(folder.region(0, 0)!.toBytes(), before);
+    folder.flush();
+
+    // 書けるようにすれば続けられる
+    chmodSync(path, 0o644);
+    folder.writeChunk(2, 0, sampleChunk(2, 0));
+    folder.close();
+    assert.equal(readXPos(RegionFile.open(path), 2, 0), 2);
+  });
+});
+
+test("RegionFolder: 変更を持つリージョンは、続けて変えるときには確かめない", () => {
+  withWorkDir((work) => {
+    const path = makeTwoChunkRegion(work);
+    const folder = RegionFolder.open(work, RegionFileMode.ReadWrite);
+    folder.writeChunk(2, 0, sampleChunk(2, 0));
+
+    // 1回目の変更のあとでフォルダに変える
+    rmSync(path);
+    mkdirSync(path);
+    folder.writeChunk(3, 0, sampleChunk(3, 0));
+    assert.equal(folder.deleteChunk(0, 0), true);
+    assertErrorCode(() => folder.flush(), ErrorCode.Io);
+
+    // 変更は残っているので、書けるようにすれば書き出せる
+    rmdirSync(path);
+    folder.close();
+    assert.equal(readXPos(RegionFile.open(path), 3, 0), 3);
+  });
+});
+
+test("RegionFolder: ファイルが無く変更も無いリージョンは書き出さない", () => {
+  withWorkDir((work) => {
+    const directory = join(work, "region");
+    const folder = RegionFolder.open(directory, RegionFileMode.ReadWrite, 1);
+
+    // 開くだけでは、flush、追い出し、closeのどれでもファイルを作らない
+    folder.region(0, 0);
+    folder.flush();
+    folder.region(1, 0);
+    folder.flush();
+    folder.close();
+    assert.ok(!existsSync(directory));
+  });
+});
+
+test("RegionFolder: 書き込みに失敗しただけのリージョンは書き出さない", () => {
+  withWorkDir((work) => {
+    const folder = RegionFolder.open(work, RegionFileMode.ReadWrite);
+    // キー名が長すぎるチャンクは、書き出す形にできない
+    const tooLong = new NbtCompound();
+    tooLong.setInt("a".repeat(70000), 1);
+    assertErrorCode(() => folder.writeChunk(0, 0, tooLong), ErrorCode.InvalidArgument);
+    folder.flush();
+    assert.deepEqual(readdirSync(work), []);
+
+    // 変更があれば、チャンクが無くなっても書き出す
+    folder.writeChunk(0, 0, sampleChunk(0, 0));
+    assert.equal(folder.deleteChunk(0, 0), true);
+    folder.close();
+    assert.deepEqual(readdirSync(work), ["r.0.0.mca"]);
+  });
+});
+
+test("RegionFile: 直接開いたリージョンは、変更が無くてもflushで作る", () => {
+  withWorkDir((work) => {
+    const path = join(work, "r.0.0.mca");
+    const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+    region.flush();
+    assert.equal(statSync(path).size, 2 * SECTOR_SIZE);
+    region.close();
+  });
+});
+
+test("RegionFile: 名前をすべて変えたあと、要らない.mccを消す前にフォルダを同期する", (context) => {
+  withWorkDir((work) => {
+    // ディレクトリを同期できない環境では確かめられない
+    if (!canSyncDirectory(work)) {
+      context.skip();
+      return;
+    }
+
+    const region = RegionFile.open(makeRegion(work), RegionFileMode.ReadWrite);
+    // 外部のチャンクを小さくして.mccを消し、別のチャンクを外部にする
+    region.writeChunk(0, 0, sampleChunk(0, 0));
+    region.writeChunkRaw(2, 0, rawChunk(externalBytes(2)));
+    const events = recordReplacements(() => region.flush());
+    assert.deepEqual(events, ["rename c.2.0.mcc", "rename r.0.0.mca", `sync ${work}`, "unlink c.0.0.mcc"]);
+    region.close();
+  });
+});
+
+test("RegionFile: 新しくフォルダを作ったら、その親も同期する", (context) => {
+  withWorkDir((work) => {
+    // ディレクトリを同期できない環境では確かめられない
+    if (!canSyncDirectory(work)) {
+      context.skip();
+      return;
+    }
+
+    const first = join(work, "a");
+    const second = join(first, "b");
+    const directory = join(second, "region");
+    const region = RegionFile.open(join(directory, "r.0.0.mca"), RegionFileMode.ReadWrite);
+    region.writeChunk(0, 0, sampleChunk(0, 0));
+    const events = recordReplacements(() => region.flush());
+    const synced = events.filter((event) => event.startsWith("sync ")).sort();
+    assert.deepEqual(synced, [work, first, second, directory].map((path) => `sync ${path}`).sort());
+
+    // フォルダがあるときは、置いたフォルダだけを同期する
+    region.writeChunk(1, 0, sampleChunk(1, 0));
+    assert.deepEqual(recordReplacements(() => region.flush()), ["rename r.0.0.mca", `sync ${directory}`]);
+    region.close();
+  });
+});
+
+test("RegionFile: フォルダを同期できなくても書き出しは成功する", () => {
+  withWorkDir((work) => {
+    const path = join(work, "region", "r.0.0.mca");
+    const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+    region.writeChunk(0, 0, sampleChunk(0, 0));
+    recordReplacements(() => region.flush(), true);
+    region.close();
+    assert.equal(readXPos(RegionFile.open(path), 0, 0), 0);
+  });
+});
+
+test("RegionFile: i32の外の座標になるリージョンも、optimizeで詰め直せる", () => {
+  withWorkDir((work) => {
+    // 名前を変える前のリージョンで、内部と外部のチャンクを1つずつ作る
+    const source = makeRegion(work);
+    const path = join(work, "r.67108864.0.mca");
+    renameSync(source, path);
+    renameSync(join(work, "c.0.0.mcc"), join(work, "c.2147483648.0.mcc"));
+
+    const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+    const before = region.toBytes();
+
+    // このリージョンのチャンクはi32の座標で指せないので、どの操作も担当外になる
+    assert.deepEqual(region.chunkPositions(), []);
+    for (const call of [
+      () => region.hasChunk(0, 0),
+      () => region.timestamp(2147483647, 0),
+      () => region.readChunkRaw(0, 0),
+      () => region.readChunk(2147483647, 0),
+      () => region.writeChunk(0, 0, sampleChunk(0, 0)),
+      () => region.writeChunkRaw(2147483647, 0, rawChunk(new Uint8Array(1))),
+      () => region.deleteChunk(2147483647, 0),
+      () => region.setTimestamp(0, 0, 1),
+    ]) {
+      assertErrorCode(call, ErrorCode.InvalidArgument);
+    }
+
+    region.optimize();
+    region.flush();
+    region.close();
+    assert.equal(statSync(path).size, before.length);
+    assert.ok(existsSync(join(work, "c.2147483648.0.mcc")));
+
+    // 名前を戻すと、詰め直した内容を読める
+    renameSync(path, source);
+    renameSync(join(work, "c.2147483648.0.mcc"), join(work, "c.0.0.mcc"));
+    const reopened = RegionFile.open(source);
+    assertSameBytes(readData(reopened, 0, 0), externalBytes(1));
+    assert.equal(readXPos(reopened, 1, 0), 1);
+  });
+});
+
+test("RegionFile: チャンクの展開は、上限を超えるとLIMIT_EXCEEDED", () => {
+  const plain = new Uint8Array(10000).fill(7);
+  const half = lz4Block(0x10, 5000, 5000, plain.subarray(0, 5000));
+  const chunks = [
+    new RawChunk(ChunkCompression.Zlib, deflateSync(plain)),
+    new RawChunk(ChunkCompression.Gzip, gzipSync(plain)),
+    // gzipのメンバーとLZ4のブロックは、合計で数える
+    new RawChunk(ChunkCompression.Gzip, Buffer.concat([gzipSync(plain.subarray(0, 5000)), gzipSync(plain.subarray(5000))])),
+    new RawChunk(ChunkCompression.Lz4, Buffer.concat([half, half])),
+  ];
+
+  // ちょうど上限の大きさは読めて、1バイトでも超えれば打ち切る
+  for (const raw of chunks) {
+    assert.equal(decompressChunk(raw, plain.length).length, plain.length);
+    assertErrorCode(() => decompressChunk(raw, plain.length - 1), ErrorCode.LimitExceeded);
+  }
+
+  // LZ4は、宣言された長さが上限を超えるブロックを展開する前に打ち切る
+  const declared = new RawChunk(ChunkCompression.Lz4, lz4Block(0x20, 10, 2000, new Uint8Array(10)));
+  assertErrorCode(() => decompressChunk(declared, 1999), ErrorCode.LimitExceeded);
+});
+
+test("RegionFile: 1GiBを超える長さを宣言するチャンクは、読むとLIMIT_EXCEEDED", () => {
+  // 圧縮後の長さから、宣言できる展開後の長さの上限が決まる
+  const body = new Uint8Array(4210753);
+  const payload = lz4Block(0x20, body.length, 1024 * 1024 * 1024 + 1, body);
+
+  withWorkDir((work) => {
+    assertErrorCode(() => readLz4(work, payload), ErrorCode.LimitExceeded);
   });
 });

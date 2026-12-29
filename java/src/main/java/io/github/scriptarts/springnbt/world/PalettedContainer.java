@@ -134,14 +134,15 @@ public final class PalettedContainer {
             NbtCompound nbt, int entryCount, int minBits, boolean lenientBitStorage) {
         PalettedContainer result = fromChunkNbt(nbt, entryCount, minBits, lenientBitStorage);
 
-        // 渡されたNBTの配列を後から書き換えられても変わらないよう、複製して持つ
+        // 渡されたNBTのパレットと配列を後から書き換えられても変わらないよう、複製して持つ
+        result.palette.replaceAll(NbtTag::copy);
         result.ownData();
         return result;
     }
 
     /**
      * チャンクの読み込みで使う{@link #fromNbt}
-     * 読み込みを速くするため、dataの配列は書き換えるまでチャンクのNBTと共有する
+     * 読み込みを速くするため、パレットの要素はチャンクのNBTと共有し、dataの配列も書き換えるまでは共有する
      */
     static PalettedContainer fromChunkNbt(
             NbtCompound nbt, int entryCount, int minBits, boolean lenientBitStorage) {
@@ -239,8 +240,9 @@ public final class PalettedContainer {
      * 長さの合わないdataを読み、本来の幅へ詰め直した記憶域を返す
      *
      * <p>長さに合う幅のうち、パレットの長さを表せて、すべての添字がパレットに収まるものを探す
+     * そのような幅が2つ以上あっても、どれで読んでも添字が同じなら読む
      *
-     * @throws SpringNbtException そのような幅が1つに決まらない場合（MALFORMED_DATA）
+     * @throws SpringNbtException そのような幅が無いか、幅によって添字が変わる場合（MALFORMED_DATA）
      */
     private static BitStorage recoverStorage(
             long[] data, int bits, int entryCount, boolean spanning, int paletteLength) {
@@ -261,8 +263,8 @@ public final class PalettedContainer {
             }
         }
 
-        // 候補が1つでなければ、値を取り違えうるので読まない
-        if (found.size() != 1) {
+        // 候補が無いか、幅によって添字が変わるなら、値を取り違えうるので読まない
+        if (!BitStorage.hasSameValues(found)) {
             throw SpringNbtException.malformed("dataの長さ" + data.length
                     + "に合うビット幅が1つに決まらない（候補" + found.size() + "個、パレット" + paletteLength + "要素）");
         }
@@ -298,7 +300,7 @@ public final class PalettedContainer {
 
     /**
      * NBTへ変換する
-     * dataの配列は複製して返す
+     * パレットの要素とdataの配列は複製して返す
      *
      * @return NBT
      */
@@ -307,19 +309,23 @@ public final class PalettedContainer {
     }
 
     /**
-     * dataの配列を複製せずにNBTへ変換する
-     * 次元の書き戻しで使う
+     * パレットの要素とdataの配列を複製せずにNBTへ変換する
+     * チャンクとセクションの書き戻しで使う
      */
     NbtCompound toNbtShared() {
         return buildNbt(false);
     }
 
-    private NbtCompound buildNbt(boolean copyData) {
+    private NbtCompound buildNbt(boolean copy) {
         NbtCompound result = new NbtCompound();
 
         // パレットの要素は読んだときのまま書き出す
         // 型が混ざっていれば、Minecraftと同じく包んでCompoundのリストにする
         NbtList paletteTag = paletteToList(palette);
+        // 呼び出し側へ返すときは、パレットの要素を共有しない
+        if (copy) {
+            paletteTag = (NbtList) paletteTag.copy();
+        }
 
         // パレットが1要素ならdataは書かない
         // Minecraftと同じ振る舞い
@@ -328,7 +334,7 @@ public final class PalettedContainer {
 
             // 呼び出し側へ返すときは、記憶域の配列を共有しない
             // 複製せずに渡すときは、次に書き換える前に複製する
-            if (copyData) {
+            if (copy) {
                 data = data.clone();
             } else {
                 sharesData = true;
@@ -595,7 +601,8 @@ public final class PalettedContainer {
         int bits = 0;
 
         // 1を超える分だけシフトして数える
-        while ((1 << bits) < count) {
+        // countが2の30乗を超えても終わるよう、longでシフトする
+        while ((1L << bits) < count) {
             bits += 1;
         }
 

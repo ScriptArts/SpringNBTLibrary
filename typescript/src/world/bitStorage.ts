@@ -9,7 +9,7 @@
  * 内部の入口からだけ使う
  */
 
-import { SpringNbtError } from "../errors.js";
+import { ErrorCode, SpringNbtError } from "../errors.js";
 
 /**
  * 扱えるビット幅の上限
@@ -63,7 +63,11 @@ export class BitStorage {
     return Math.floor(64 / this.#bitsPerEntry);
   }
 
-  /** すべてゼロで初期化した記憶域を作る */
+  /**
+   * すべてゼロで初期化した記憶域を作る
+   *
+   * @throws {SpringNbtError} ビット幅が1〜31の外の場合と、要素数が不正か確保できない大きさの場合（INVALID_ARGUMENT）
+   */
   static create(bitsPerEntry: number, entryCount: number): BitStorage {
     return BitStorage.createWith(bitsPerEntry, entryCount, false);
   }
@@ -75,12 +79,17 @@ export class BitStorage {
    */
   static createWith(bitsPerEntry: number, entryCount: number, spanning: boolean): BitStorage {
     BitStorage.checkBits(bitsPerEntry);
-    return new BitStorage(
-      new BigInt64Array(BitStorage.longCountWith(bitsPerEntry, entryCount, spanning)),
-      bitsPerEntry,
-      entryCount,
-      spanning,
-    );
+    const length = BitStorage.longCountWith(bitsPerEntry, entryCount, spanning);
+    let data: BigInt64Array;
+
+    try {
+      data = new BigInt64Array(length);
+    } catch (error) {
+      // 確保できない大きさは引数の誤りにする
+      throw new SpringNbtError(ErrorCode.InvalidArgument, `要素数が大きすぎる: ${entryCount}`, { cause: error });
+    }
+
+    return new BitStorage(data, bitsPerEntry, entryCount, spanning);
   }
 
   /**
@@ -88,8 +97,9 @@ export class BitStorage {
    *
    * @param lenient trueなら、配列長が期待値と違う場合に配列長からビット幅を逆算して読む
    * 第三者ツールが書いたデータの救済用
-   * @throws SpringNbtError ビット幅が1〜31の外の場合（INVALID_ARGUMENT）、
-   * 配列長が期待値と一致しない場合と、`lenient`でも幅が1つに決まらない場合（MALFORMED_DATA）
+   * 長さに合う幅が2つ以上あっても、どれで読んでも中身が同じなら、小さいほうの幅で読む
+   * @throws SpringNbtError ビット幅が1〜31の外の場合と、要素数が不正な場合（INVALID_ARGUMENT）、
+   * 配列長が期待値と一致しない場合と、`lenient`でも長さに合う幅が無いか幅によって中身が変わる場合（MALFORMED_DATA）
    */
   static fromLongs(
     data: BigInt64Array,
@@ -126,17 +136,18 @@ export class BitStorage {
     }
 
     // 配列長からビット幅を逆算する
-    // 合う幅が2つ以上あると値を取り違えうるので、1つに決まるときだけ読む
-    const widths = BitStorage.widthsForLength(data.length, entryCount, spanning);
+    const found = BitStorage.widthsForLength(data.length, entryCount, spanning)
+      .map((width) => new BitStorage(data, width, entryCount, spanning));
 
-    if (widths.length !== 1) {
+    // 幅によって中身が変わると値を取り違えうるので、読まない
+    if (found.length === 0 || !hasSameContent(found)) {
       throw SpringNbtError.malformed(
-        `dataの長さ${data.length}に合うビット幅が1つに決まらない` +
-          `（候補${widths.length}個、エントリ数${entryCount}）`,
+        `dataの長さ${data.length}に合うビット幅が無いか、幅によって中身が変わる` +
+          `（候補${found.length}個、エントリ数${entryCount}）`,
       );
     }
 
-    return new BitStorage(data, widths[0], entryCount, spanning);
+    return found[0];
   }
 
   /**
@@ -170,7 +181,11 @@ export class BitStorage {
     }
   }
 
-  /** 必要な64bit値の個数を求める */
+  /**
+   * 必要な64bit値の個数を求める
+   *
+   * @throws {SpringNbtError} ビット幅が1〜31の外の場合と、要素数が0以上の安全な整数でない場合（INVALID_ARGUMENT）
+   */
   static longCount(bitsPerEntry: number, entryCount: number): number {
     return BitStorage.longCountWith(bitsPerEntry, entryCount, false);
   }
@@ -181,6 +196,14 @@ export class BitStorage {
    * @internal
    */
   static longCountWith(bitsPerEntry: number, entryCount: number, spanning: boolean): number {
+    BitStorage.checkBits(bitsPerEntry);
+
+    // 負の数や整数でない数は、要素数にできない
+    // 安全な整数なら、求める個数も安全な整数に収まる
+    if (!Number.isSafeInteger(entryCount) || entryCount < 0) {
+      throw SpringNbtError.invalidArgument(`要素数が不正: ${entryCount}`);
+    }
+
     // またぐ詰め方なら、全ビットを隙間なく並べた長さになる
     if (spanning) {
       return Math.ceil((entryCount * bitsPerEntry) / 64);
@@ -228,7 +251,8 @@ export class BitStorage {
     // 幅31では`1 << 31`が負になるので、べき乗で求める
     const limit = 2 ** this.#bitsPerEntry;
 
-    if (value < 0 || value >= limit) {
+    // 整数でない値はビット列にできない
+    if (!Number.isInteger(value) || value < 0 || value >= limit) {
       throw SpringNbtError.invalidArgument(
         `値がビット幅に収まらない: ${value} (0..${limit - 1})`,
       );
@@ -296,10 +320,33 @@ export class BitStorage {
   }
 
   #checkIndex(index: number): void {
-    if (index < 0 || index >= this.#entryCount) {
+    // 小数の添字は別の添字の位置を読むので、整数でない値も弾く
+    if (!Number.isInteger(index) || index < 0 || index >= this.#entryCount) {
       throw SpringNbtError.invalidArgument(
         `添字が範囲外: ${index} (0..${this.#entryCount - 1})`,
       );
     }
   }
+}
+
+/**
+ * どの記憶域を読んでも、すべての添字が同じ値になるか
+ * エントリ数は同じであること
+ *
+ * @internal
+ */
+export function hasSameContent(storages: readonly BitStorage[]): boolean {
+  const [first, ...others] = storages;
+
+  // 2つ目からを、1つ目と添字ごとに比べる
+  for (const other of others) {
+    for (let index = 0; index < first.entryCount; index++) {
+      // 違う値が1つでもあれば、中身が違う
+      if (other.get(index) !== first.get(index)) {
+        return false;
+      }
+    }
+  }
+
+  return true;
 }

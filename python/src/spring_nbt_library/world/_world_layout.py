@@ -11,6 +11,8 @@ from __future__ import annotations
 import os
 from typing import List, Optional, Sequence
 
+from .._integers import describe
+from ..anvil._files import is_directory
 from ..errors import ErrorCode, SpringNbtError
 from ..nbt import NbtCompound
 from ._chunk_format import OLDEST_FORMAT_DATA_VERSION
@@ -61,20 +63,57 @@ def _holds_dimension(directory: str) -> bool:
     """次元の中身にあたるフォルダを直接持つか"""
     for name in _DIMENSION_CONTENTS:
         # 1つでもあれば次元
-        if os.path.isdir(os.path.join(directory, name)):
+        if is_directory(os.path.join(directory, name)):
             return True
 
     return False
 
 
-def _child_directories(directory: str) -> List[str]:
-    """直下のフォルダの名前を返す"""
+def _names(directory: str) -> List[str]:
+    """直下にあるものの名前を返す"""
     try:
-        names = os.listdir(directory)
+        return os.listdir(directory)
     except OSError as error:
         raise SpringNbtError(ErrorCode.IO, "dimensionsを走査できない: %s" % directory) from error
 
-    return [name for name in names if os.path.isdir(os.path.join(directory, name))]
+
+def _child_directories(directory: str) -> List[str]:
+    """直下のフォルダの名前を返す"""
+    return [name for name in _names(directory) if is_directory(os.path.join(directory, name))]
+
+
+def _walk_dimension(world_directory: str, names: Sequence[str]) -> Optional[str]:
+    """dimensions/の下をnamesの順にたどり、着いたフォルダのパスを返す
+
+    列挙でたどらないフォルダを通る場合はNoneを返す
+    """
+    current = os.path.join(world_directory, "dimensions")
+
+    if not is_directory(current):
+        return None
+
+    chain = [os.path.realpath(world_directory), os.path.realpath(current)]
+
+    # 名前を1つずつ下る
+    for name in names:
+        # 大文字小文字を区別しないファイルシステムでも、一覧にある書き方だけを認める
+        if name not in _names(current):
+            return None
+
+        current = os.path.join(current, name)
+
+        if not is_directory(current):
+            return None
+
+        real = os.path.realpath(current)
+
+        # 列挙と同じく、上の階層を指すリンクは通らない
+        if _leads_up(real, chain):
+            return None
+
+        chain.append(real)
+
+    return current
 
 
 def _collect_dimensions(directory: str, prefix: str, chain: Sequence[str],
@@ -142,8 +181,8 @@ class WorldLayout:
         if override is not None:
             if override < OLDEST_FORMAT_DATA_VERSION:
                 raise SpringNbtError.invalid_argument(
-                    "世代を選ぶDataVersionは%d以上でなければならない: %d"
-                    % (OLDEST_FORMAT_DATA_VERSION, override))
+                    "世代を選ぶDataVersionは%d以上でなければならない: %s"
+                    % (OLDEST_FORMAT_DATA_VERSION, describe(override)))
 
             return WorldLayout.for_data_version(override)
 
@@ -178,31 +217,28 @@ class WorldLayout:
         return os.path.join(world_directory, "dimensions", namespace, *path.split("/"))
 
     def has_dimension(self, world_directory: str, dimension_id: str) -> bool:
-        """次元が存在するか"""
-        directory = self.dimension_directory(world_directory, dimension_id)
-
+        """次元が存在するか
+        :meth:`dimension_ids`が返すIDだけを、存在するものとする
+        """
         # L1の標準の次元は、専用の場所で判断する
         if self.legacy and _is_l1_standard(dimension_id):
+            directory = self.dimension_directory(world_directory, dimension_id)
+
             # オーバーワールドはワールド直下なので、``region/``の有無で判断する
             if dimension_id == _L1_STANDARD_DIMENSIONS[0][0]:
-                return os.path.isdir(os.path.join(directory, "region"))
+                return is_directory(os.path.join(directory, "region"))
 
-            return os.path.isdir(directory)
+            return is_directory(directory)
 
         colon = dimension_id.index(":")
         parts = dimension_id[colon + 1:].split("/")
 
-        # 列挙で返さないIDは、存在しないものとする
-        if dimension_id[:colon] in ("", ".", "..") or "/" in dimension_id[:colon]:
+        # 次元の中身のフォルダは、次元のパスにならない
+        if any(part in _DIMENSION_CONTENTS for part in parts):
             return False
 
-        # 次元のパスの各部分は、そのままフォルダ名になる
-        for part in parts:
-            # 次元の中身のフォルダは、次元のパスにならない
-            if part in ("", ".", "..") or part in _DIMENSION_CONTENTS:
-                return False
-
-        return _holds_dimension(directory)
+        directory = _walk_dimension(world_directory, [dimension_id[:colon], *parts])
+        return directory is not None and _holds_dimension(directory)
 
     def dimension_ids(self, world_directory: str) -> List[str]:
         """存在する次元のIDを返す
@@ -220,12 +256,16 @@ class WorldLayout:
         extra = []
         root = os.path.join(world_directory, "dimensions")
 
-        if os.path.isdir(root):
+        if is_directory(root):
             # ワールドのフォルダやその上を指すリンクもたどらないよう、ワールドの実体から比べる
             above = [os.path.realpath(world_directory), os.path.realpath(root)]
 
             # dimensions/<名前空間>/の下を、次元のパスの深さまでたどる
             for namespace_name in _child_directories(root):
+                # 名前にコロンを含むと、次元のIDが別の名前空間として読まれるので数えない
+                if ":" in namespace_name:
+                    continue
+
                 namespace_dir = os.path.join(root, namespace_name)
                 real = os.path.realpath(namespace_dir)
 

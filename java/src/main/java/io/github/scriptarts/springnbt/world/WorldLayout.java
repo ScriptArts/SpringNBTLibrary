@@ -4,10 +4,13 @@ import io.github.scriptarts.springnbt.ErrorCode;
 import io.github.scriptarts.springnbt.SpringNbtException;
 import io.github.scriptarts.springnbt.nbt.NbtCompound;
 import java.io.IOException;
+import java.nio.file.AccessDeniedException;
 import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -147,22 +150,24 @@ final class WorldLayout {
 
     /**
      * 次元が存在するか
+     * {@link #dimensionIds}が返すIDだけを存在するものとする
      *
      * @param worldDirectory ワールドのフォルダ
      * @param dimensionId    次元ID
      * @return 存在すればtrue
+     * @throws SpringNbtException 権限が無いなどの理由で調べられない場合（{@code IO}）
      */
     boolean hasDimension(Path worldDirectory, String dimensionId) {
-        Path directory = dimensionDirectory(worldDirectory, dimensionId);
-
         // L1の標準の次元は、専用の場所で判断する
         if (legacy && isL1Standard(dimensionId)) {
+            Path directory = dimensionDirectory(worldDirectory, dimensionId);
+
             // オーバーワールドはワールド直下なので、region/の有無で判断する
             if (dimensionId.equals(L1_STANDARD_DIMENSIONS[0][0])) {
-                return Files.isDirectory(directory.resolve("region"));
+                return isDirectory(directory.resolve("region"));
             }
 
-            return Files.isDirectory(directory);
+            return isDirectory(directory);
         }
 
         int colon = dimensionId.indexOf(':');
@@ -173,15 +178,105 @@ final class WorldLayout {
             return false;
         }
 
+        List<String> names = new ArrayList<>();
+        names.add(namespace);
+
         // 次元のパスの各部分は、そのままフォルダ名になる
         for (String part : dimensionId.substring(colon + 1).split("/", -1)) {
             // 次元の中身のフォルダは、次元のパスにならない
             if (!isFolderName(part) || DIMENSION_CONTENTS.contains(part)) {
                 return false;
             }
+
+            names.add(part);
         }
 
-        return holdsDimension(directory);
+        Path current = worldDirectory.resolve("dimensions");
+
+        if (!isDirectory(current)) {
+            return false;
+        }
+
+        List<Path> chain = new ArrayList<>(List.of(realPath(worldDirectory), realPath(current)));
+
+        // dimensionIdsと同じように、dimensions/から1段ずつたどる
+        for (String name : names) {
+            current = childDirectory(current, name);
+
+            if (current == null) {
+                return false;
+            }
+
+            Path real = realPath(current);
+
+            // 上の階層を指すリンクは、dimensionIdsもたどらない
+            if (leadsUp(real, chain)) {
+                return false;
+            }
+
+            chain.add(real);
+        }
+
+        return holdsDimension(current);
+    }
+
+    /**
+     * フォルダがあるかを調べる
+     * 権限が無くて調べられない場合は、無いとせずにIOにする
+     *
+     * @param path パス
+     * @return フォルダならtrue
+     */
+    static boolean isDirectory(Path path) {
+        BasicFileAttributes attributes = attributesOf(path);
+        return attributes != null && attributes.isDirectory();
+    }
+
+    /**
+     * 通常のファイルがあるかを調べる
+     * 権限が無くて調べられない場合は、無いとせずにIOにする
+     *
+     * @param path パス
+     * @return 通常のファイルならtrue
+     */
+    static boolean isRegularFile(Path path) {
+        BasicFileAttributes attributes = attributesOf(path);
+        return attributes != null && attributes.isRegularFile();
+    }
+
+    /** リンクをたどった先の属性を返し、無ければnullを返す */
+    private static BasicFileAttributes attributesOf(Path path) {
+        try {
+            return Files.readAttributes(path, BasicFileAttributes.class);
+        } catch (AccessDeniedException error) {
+            throw new SpringNbtException(ErrorCode.IO, "権限が無くて調べられない: " + path, error);
+        } catch (IOException error) {
+            // 無いファイル、途中がファイルのパス、リンク先の無いリンクは、無いものとする
+            return null;
+        }
+    }
+
+    /**
+     * directoryの直下から、名前がそのまま一致するフォルダを返す
+     * 無ければnull
+     *
+     * <p>パスをつないで調べると、大文字と小文字を区別しないファイルシステムでは一覧と違う綴りでも見つかるので、一覧から探す
+     */
+    private static Path childDirectory(Path directory, String name) {
+        try (DirectoryStream<Path> entries = Files.newDirectoryStream(directory,
+                entry -> entry.getFileName().toString().equals(name))) {
+            // 名前が一致するのは、多くても1つ
+            for (Path entry : entries) {
+                // ファイルは次元の候補にならない
+                if (isDirectory(entry)) {
+                    return entry;
+                }
+            }
+        } catch (IOException | DirectoryIteratorException error) {
+            throw new SpringNbtException(ErrorCode.IO, "dimensionsを走査できない: " + directory, error);
+        }
+
+        return null;
     }
 
     /** フォルダ名として使える部分か */
@@ -196,7 +291,7 @@ final class WorldLayout {
 
     /** 次元の中身にあたるフォルダを直接持つか */
     private static boolean holdsDimension(Path directory) {
-        return DIMENSION_CONTENTS.stream().anyMatch(name -> Files.isDirectory(directory.resolve(name)));
+        return DIMENSION_CONTENTS.stream().anyMatch(name -> isDirectory(directory.resolve(name)));
     }
 
     /** 直下のフォルダを返す */
@@ -207,7 +302,7 @@ final class WorldLayout {
             // フォルダだけを集める
             for (Path entry : entries) {
                 // ファイルは次元の候補にならない
-                if (Files.isDirectory(entry)) {
+                if (isDirectory(entry)) {
                     children.add(entry);
                 }
             }
@@ -288,12 +383,17 @@ final class WorldLayout {
         List<String> extra = new ArrayList<>();
         Path root = worldDirectory.resolve("dimensions");
 
-        if (Files.isDirectory(root)) {
+        if (isDirectory(root)) {
             // ワールドのフォルダやその上を指すリンクもたどらないよう、ワールドの実体から比べる
             List<Path> above = List.of(realPath(worldDirectory), realPath(root));
 
             // dimensions/<名前空間>/の下を、次元のパスの深さまでたどる
             for (Path namespaceDir : childDirectories(root)) {
+                // コロンを含む名前は、次元IDにすると区切りのコロンと見分けられないので、たどらない
+                if (namespaceDir.getFileName().toString().contains(":")) {
+                    continue;
+                }
+
                 Path real = realPath(namespaceDir);
 
                 // 名前空間のフォルダが上の階層を指すリンクなら、たどらない
@@ -359,6 +459,7 @@ final class WorldLayout {
      * @param dimensionDirectory 次元のフォルダ
      * @param name               ファイル名（拡張子なし）
      * @return パス
+     * ファイル名にできない名前ならnull
      */
     Path dataFilePath(Path dimensionDirectory, String name) {
         Path result = dimensionDirectory;
@@ -368,7 +469,24 @@ final class WorldLayout {
             result = result.resolve(part);
         }
 
-        return result.resolve(name + ".dat");
+        return fileIn(result, name + ".dat");
+    }
+
+    /**
+     * directoryの下のファイルのパス
+     *
+     * @param directory フォルダ
+     * @param fileName  ファイル名
+     * @return パス
+     * ファイル名にできない文字を含む名前ならnull
+     */
+    static Path fileIn(Path directory, String fileName) {
+        try {
+            return directory.resolve(fileName);
+        } catch (InvalidPathException error) {
+            // その名前のファイルは作れないので、無いものとして扱う
+            return null;
+        }
     }
 
     /**

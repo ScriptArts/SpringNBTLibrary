@@ -25,8 +25,15 @@ public sealed class NbtList : NbtTag, IList<NbtTag>
     }
 
     /// <summary>要素型を明示して空のリストを作る</summary>
+    /// <exception cref="SpringNbtException">定義に無い要素型の場合（<see cref="ErrorCode.InvalidArgument"/>）</exception>
     public NbtList(TagType elementType)
     {
+        // 定義に無い型のまま書き出すと、読めないデータになる
+        if (!Enum.IsDefined(elementType))
+        {
+            throw SpringNbtException.InvalidArgument($"未知の TagType: {(byte)elementType}");
+        }
+
         ElementType = elementType;
     }
 

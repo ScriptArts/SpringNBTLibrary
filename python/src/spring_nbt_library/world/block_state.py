@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Dict, Mapping, Optional
 
 from .. import TARGET_DATA_VERSION
+from .._integers import describe
 from ..errors import SpringNbtError
 from ..nbt import NbtCompound, NbtString, NbtTag
 from ..nbt._whitespace import WHITESPACE
@@ -246,7 +247,8 @@ def _check_data_version(data_version: int) -> None:
     """指定されたDataVersionが、読み書きできる下限以上であることを確かめる"""
     if data_version < OLDEST_FORMAT_DATA_VERSION:
         raise SpringNbtError.invalid_argument(
-            "DataVersionは%d以上でなければならない: %d" % (OLDEST_FORMAT_DATA_VERSION, data_version))
+            "DataVersionは%d以上でなければならない: %s"
+            % (OLDEST_FORMAT_DATA_VERSION, describe(data_version)))
 
 
 def _from_palette_id(nbt: NbtTag) -> BlockState:

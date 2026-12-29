@@ -9,6 +9,7 @@
  * `RegionFile`はファイル全体をメモリへ載せるため、キャッシュには`maxCachedRegions`件の上限がある
  * 上限を超えると、最も長く使われていないものから書き出して閉じる
  * 書き出せなかったリージョンは閉じずに残して次に古いものを閉じ、1つも閉じられなければIOエラーになる
+ * 前に書き出せなかったリージョンは、書き出せるようになるまで後回しにする
  * 大きなワールドを端から走査してもメモリを使い切らない
  *
  * このため`region()`が返した参照は、**別のリージョンへアクセスすると閉じられている場合がある**
@@ -22,7 +23,14 @@ import { ErrorCode, SpringNbtError } from "../errors.js";
 import { NbtCompound } from "../nbt/index.js";
 import { statIfExists } from "./files.js";
 import { ChunkPos, RegionPos, ensureInt32Coordinates } from "./pos.js";
-import { RegionFile, RegionFileMode, hasAnyChunk } from "./regionFile.js";
+import {
+  RegionFile,
+  RegionFileMode,
+  ensureCanChange,
+  hasAnyChunk,
+  hasFailedWrite,
+  isUnchangedNewRegion,
+} from "./regionFile.js";
 
 /**
  * 同時に開いておくリージョンファイル数の既定の上限
@@ -32,6 +40,15 @@ import { RegionFile, RegionFileMode, hasAnyChunk } from "./regionFile.js";
  * 8件なら通常のワールドで数百MBに収まる
  */
 export const DEFAULT_MAX_CACHED_REGIONS = 8;
+
+/**
+ * チャンクを書き込むリージョンを開き、変えられることを確かめて返す
+ * ここで失敗するリージョンには、ほかのチャンクも書けない
+ *
+ * @internal
+ * @throws {SpringNbtError} 開けないか、ファイルを置き換えられない場合
+ */
+export let writableRegion: (folder: RegionFolder, chunkX: number, chunkZ: number) => RegionFile;
 
 /**
  * リージョンファイルが並ぶディレクトリ1つ分
@@ -50,6 +67,10 @@ export class RegionFolder {
 
   readonly #mode: RegionFileMode;
   #closed = false;
+
+  static {
+    writableRegion = (folder, chunkX, chunkZ) => folder.#writableRegion(chunkX, chunkZ);
+  }
 
   private constructor(
     readonly directory: string,
@@ -192,13 +213,14 @@ export class RegionFolder {
    *
    * 閉じられないリージョンは変更を持ったまま残し、次に古いものを閉じる
    * 閉じられなかったリージョンの並びは変えない
+   * 前に書き出せなかったリージョンは、ほかを閉じたあとで試す
    * 1つも閉じられなければ、最初のエラーを投げる
    */
   #evictUntilBelowLimit(): void {
     let firstError: SpringNbtError | undefined;
 
-    // 閉じられたものから順にキャッシュから外すので、並びを写してから古い順にたどる
-    for (const key of [...this.#recentlyUsed]) {
+    // 閉じられたものから順にキャッシュから外すので、試す順は別の配列にする
+    for (const key of this.#evictionOrder()) {
       // 空きができたら、残りは開いたままにする
       if (this.#cache.size < this.maxCachedRegions) {
         return;
@@ -231,6 +253,29 @@ export class RegionFolder {
     }
   }
 
+  /**
+   * 追い出しを試す順
+   *
+   * 古い順に並べ、前に書き出せなかったリージョンは後ろへ回す
+   * 容量不足などで失敗するリージョンを、別のリージョンを開くたびに書き出し直さないようにする
+   */
+  #evictionOrder(): string[] {
+    const ready: string[] = [];
+    const postponed: string[] = [];
+
+    // 使われていない順に、書き出しの失敗の有無で分ける
+    for (const key of this.#recentlyUsed) {
+      // 失敗して変更が残っているリージョンは後回し
+      if (hasFailedWrite(this.#cache.get(key)!)) {
+        postponed.push(key);
+      } else {
+        ready.push(key);
+      }
+    }
+
+    return ready.concat(postponed);
+  }
+
   /** チャンクが存在するか */
   hasChunk(chunkX: number, chunkZ: number): boolean {
     const file = this.#existingRegionFor(chunkX, chunkZ);
@@ -256,8 +301,19 @@ export class RegionFolder {
     return file.readChunk(chunkX, chunkZ);
   }
 
-  /** チャンクをNBTとして書き込む */
+  /**
+   * チャンクをNBTとして書き込む
+   *
+   * 変更の無いリージョンは、ファイルを置き換えられることを確かめてから変える
+   *
+   * @throws {SpringNbtError} ファイルを置き換えられない場合（IO、何も変えない）
+   */
   writeChunk(chunkX: number, chunkZ: number, tag: NbtCompound): void {
+    this.#writableRegion(chunkX, chunkZ).writeChunk(chunkX, chunkZ, tag);
+  }
+
+  /** チャンクを書き込むリージョンを開き、変えられることを確かめて返す */
+  #writableRegion(chunkX: number, chunkZ: number): RegionFile {
     const file = this.#regionFor(chunkX, chunkZ);
 
     if (file === undefined) {
@@ -266,18 +322,27 @@ export class RegionFolder {
       );
     }
 
-    file.writeChunk(chunkX, chunkZ, tag);
+    // 置き換えられないリージョンは、内容を変える前に弾く
+    ensureCanChange(file);
+    return file;
   }
 
   /**
    * チャンクを削除する
    * 削除できたらtrue
+   *
+   * @throws {SpringNbtError} 消すチャンクがあり、ファイルを置き換えられない場合（IO、何も変えない）
    */
   deleteChunk(chunkX: number, chunkZ: number): boolean {
     const file = this.#existingRegionFor(chunkX, chunkZ);
 
     if (file === undefined) {
       return false;
+    }
+
+    // 消すチャンクがあるときだけ、置き換えられるかを確かめる
+    if (file.hasChunk(chunkX, chunkZ)) {
+      ensureCanChange(file);
     }
 
     return file.deleteChunk(chunkX, chunkZ);
@@ -304,6 +369,7 @@ export class RegionFolder {
   /**
    * 開いている全リージョンの変更を書き出す
    *
+   * ファイルが無く変更も無いリージョンは書き出さない
    * 1つ失敗しても残りをすべて試し、最初のエラーを返す
    */
   flush(): void {
@@ -312,8 +378,16 @@ export class RegionFolder {
 
     // 使われていない順に、開いているリージョンをすべて書き出す
     for (const key of [...this.#recentlyUsed]) {
+      const file = this.#cache.get(key)!;
+
+      // 空のファイルは作らない
+      // 追い出しとcloseは変更があるときだけ書くので、ここでだけ除く
+      if (isUnchangedNewRegion(file)) {
+        continue;
+      }
+
       try {
-        this.#cache.get(key)!.flush();
+        file.flush();
       } catch (error) {
         if (!(error instanceof SpringNbtError)) {
           throw error;

@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
-import shutil
+import stat
 from typing import Dict, List, Optional, Tuple, Union
 
 try:
@@ -17,7 +18,10 @@ except ImportError:
     # その場合session.lockの確認は行わない
     fcntl = None
 
+from .._integers import I32_MAX, I32_MIN, to_block_coordinates, to_i32
 from ..anvil import ChunkPos, RegionFileMode, RegionFolder
+from ..anvil._files import (file_exists, is_directory, is_regular_file, replace_files,
+                             resolve_link)
 from ..errors import ErrorCode, SpringNbtError
 from ..nbt import NamedTag, NbtCompound, read_file, write_bytes
 from .block_state import BlockState
@@ -211,7 +215,7 @@ class Dimension:
         path = self._layout.data_file_path(self.directory, name)
 
         # 通常のファイルでなければ、無いものとする
-        if not os.path.isfile(path):
+        if not is_regular_file(path):
             return None
 
         return read_file(path).tag
@@ -229,7 +233,13 @@ class Dimension:
     def chunk(self, chunk_x: int, chunk_z: int) -> Optional[Chunk]:
         """チャンクを読む
         読み込んだチャンクはキャッシュされ、次回は同じインスタンスが返る
+
+        :raises SpringNbtError: 座標がi32に収まる整数でない場合（INVALID_ARGUMENT）
         """
+        return self._chunk_at(to_i32(chunk_x, "chunk_x"), to_i32(chunk_z, "chunk_z"))
+
+    def _chunk_at(self, chunk_x: int, chunk_z: int) -> Optional[Chunk]:
+        """確かめ済みの座標のチャンクを読む（内部用）"""
         self._ensure_open()
         key = (chunk_x, chunk_z)
         cached = self._chunk_cache.get(key)
@@ -314,13 +324,20 @@ class Dimension:
     def get_block(self, x: int, y: int, z: int) -> Optional[BlockState]:
         """絶対座標でブロックを取得する
         チャンクが無ければNone
+
+        :raises SpringNbtError: 座標がi32に収まる整数でない場合（INVALID_ARGUMENT）
         """
-        chunk = self.chunk(x >> 4, z >> 4)
+        # 何度も呼ばれるので、ふつうのintは関数を呼ばずにここで確かめる
+        if not (type(x) is int and type(y) is int and type(z) is int
+                and I32_MIN <= x <= I32_MAX and I32_MIN <= y <= I32_MAX and I32_MIN <= z <= I32_MAX):
+            x, y, z = to_block_coordinates(x, y, z)
+
+        chunk = self._chunk_at(x >> 4, z >> 4)
 
         if chunk is None:
             return None
 
-        return chunk.get_block(x & 15, y, z & 15)
+        return chunk._get_block(x & 15, y, z & 15)
 
     def set_block(self, x: int, y: int, z: int, state: Union[BlockState, str]) -> None:
         """絶対座標でブロックを設定する
@@ -331,9 +348,10 @@ class Dimension:
         本ライブラリはチャンクを新規生成しないので、チャンクが存在しない座標はエラーになる
         """
         self._ensure_writable()
+        x, y, z = to_block_coordinates(x, y, z)
         chunk_x = x >> 4
         chunk_z = z >> 4
-        chunk = self.chunk(chunk_x, chunk_z)
+        chunk = self._chunk_at(chunk_x, chunk_z)
 
         if chunk is None:
             raise SpringNbtError.invalid_argument(
@@ -346,7 +364,8 @@ class Dimension:
         """絶対座標でバイオームを取得する
         26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位
         """
-        chunk = self.chunk(x >> 4, z >> 4)
+        x, y, z = to_block_coordinates(x, y, z)
+        chunk = self._chunk_at(x >> 4, z >> 4)
 
         if chunk is None:
             return None
@@ -358,9 +377,10 @@ class Dimension:
         26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位
         """
         self._ensure_writable()
+        x, y, z = to_block_coordinates(x, y, z)
         chunk_x = x >> 4
         chunk_z = z >> 4
-        chunk = self.chunk(chunk_x, chunk_z)
+        chunk = self._chunk_at(chunk_x, chunk_z)
 
         if chunk is None:
             raise SpringNbtError.invalid_argument(
@@ -373,6 +393,7 @@ class Dimension:
         """変更したチャンクをすべて書き戻し、リージョンをディスクへ反映する
 
         1つのチャンクかフォルダで失敗しても残りをすべて試し、最初のエラーを返す
+        開けないか書き込めないリージョンがあれば、そのリージョンの残りのチャンクを飛ばす
         書き戻せなかったチャンクの変更の印は残る
         """
         self._ensure_open()
@@ -381,17 +402,30 @@ class Dimension:
             return
 
         first_error = None
+        # 開けないか書き込めないと分かったリージョン
+        unwritable = set()
 
         # 印の立っているチャンクだけを、読んだ位置へ書き戻す
         # 開いておけるリージョンの数を超えても同じリージョンを何度も書き出さないよう、リージョンごとにまとめる
         for (chunk_x, chunk_z), chunk in sorted(self._chunk_cache.items(), key=_write_order):
-            # 触っていないチャンクは書き戻さない
-            if not chunk.is_modified:
+            region = (chunk_x >> 5, chunk_z >> 5)
+
+            # 触っていないチャンクと、書けないと分かったリージョンのチャンクは書き戻さない
+            if not chunk.is_modified or region in unwritable:
                 continue
 
             try:
-                self.region_folder().write_chunk(
-                    chunk_x, chunk_z, chunk._build_nbt(self._options.chunk_write))
+                nbt = chunk._build_nbt(self._options.chunk_write)
+
+                try:
+                    folder = self.region_folder()
+                    folder._writable_region_for(chunk_x, chunk_z)
+                except SpringNbtError:
+                    # 書き込み先を用意できないなら、同じリージョンの残りも書けない
+                    unwritable.add(region)
+                    raise
+
+                folder.write_chunk(chunk_x, chunk_z, nbt)
             except SpringNbtError as error:
                 # 残りを書き戻してから、最初のエラーを知らせる
                 if first_error is None:
@@ -476,7 +510,7 @@ class Dimension:
         path = os.path.join(self.directory, name)
 
         # 生成されていない次元にはディレクトリ自体が無い
-        if not os.path.isdir(path) and not self._options.writable:
+        if not is_directory(path) and not self._options.writable:
             return None
 
         # ワールドを開いたモードに合わせる
@@ -552,7 +586,7 @@ class MinecraftWorld:
         path = self._layout.data_file_path(self.directory, name)
 
         # 通常のファイルでなければ、無いものとする
-        if not os.path.isfile(path):
+        if not is_regular_file(path):
             return None
 
         return read_file(path).tag
@@ -590,7 +624,7 @@ class MinecraftWorld:
         self._ensure_open()
         path = self._layout.player_directory(self.directory)
 
-        if not os.path.isdir(path):
+        if not is_directory(path):
             return []
 
         try:
@@ -605,7 +639,7 @@ class MinecraftWorld:
         # ファイル名から拡張子を外して集める
         for name in names:
             # 拡張子は小文字の.datだけを対象にし、同じ名前のフォルダなどは除く
-            if name.endswith(".dat") and os.path.isfile(os.path.join(path, name)):
+            if name.endswith(".dat") and is_regular_file(os.path.join(path, name)):
                 found.append(name[:-4])
 
         found.sort()
@@ -619,7 +653,7 @@ class MinecraftWorld:
         path = os.path.join(self._layout.player_directory(self.directory), uuid + ".dat")
 
         # 通常のファイルでなければ、無いものとする
-        if not os.path.isfile(path):
+        if not is_regular_file(path):
             return None
 
         return read_file(path).tag
@@ -627,9 +661,12 @@ class MinecraftWorld:
     def save_level(self) -> None:
         """``level.dat``を書き戻す
 
-        ``level.dat``がおかしくなるとワールド全体が開けなくなるため、
-        一時ファイルへ書いて内容をディスクへ確実に書き出してから、既存の``level.dat``を``level.dat_old``へ退避し、最後に置き換える
-        失敗した場合は、書き込み用に開いた一時ファイルを消す
+        ``level.dat``がおかしくなるとワールド全体が開けなくなるため、リージョンファイルと同じ手順で置き換える
+        今の``level.dat``の内容と新しい内容を一時ファイルに書いてから、``level.dat_old``、``level.dat``の順に名前を変える
+        書き込み禁止のファイルでも、2つとも置き換える
+        シンボリックリンクはリンクを残し、リンク先を置き換える
+
+        :raises SpringNbtError: 書き出せない場合と、``level.dat``か``level.dat_old``がフォルダの場合（IO）
         """
         self._ensure_open()
 
@@ -637,33 +674,24 @@ class MinecraftWorld:
             raise SpringNbtError.invalid_argument("読み取り専用で開いたワールドには書き込めない")
 
         path = os.path.join(self.directory, "level.dat")
-        temporary = path + ".tmp"
-        backup = path + "_old"
-
         encoded = write_bytes(self.level.to_named_tag())
-        # 同じ名前のフォルダなどを消さないよう、開けた一時ファイルだけを後始末する
-        leftover = False
 
         try:
-            # 一時ファイルへ書き、置き換える前に内容をディスクへ確実に書き出す
-            with open(temporary, "wb") as handle:
-                leftover = True
-                handle.write(encoded)
-                handle.flush()
-                os.fsync(handle.fileno())
+            # 何かを変える前に、2つとも置き換えられる場所かを確かめる
+            target = _level_file_target(path)
+            backup = _level_file_target(path + "_old")
+            writes = [(target, encoded)]
 
-            # 既存のlevel.datは、置き換える前にlevel.dat_oldへ退避する
-            if os.path.exists(path):
-                shutil.copyfile(path, backup)
+            # 今のlevel.datがあれば、その内容を先にlevel.dat_oldへ置く
+            if file_exists(target):
+                with open(target, "rb") as handle:
+                    writes.insert(0, (backup, handle.read()))
 
-            os.replace(temporary, path)
-            leftover = False
+            # 新しく作るlevel.dat_oldは、写し元のlevel.datより緩い権限にしない
+            with _replaceable([written for written, _ in writes]):
+                replace_files(writes, {backup: target})
         except OSError as error:
             raise SpringNbtError(ErrorCode.IO, "level.dat を書けない: %s" % path) from error
-        finally:
-            # 置き換えに至らなかった一時ファイルを残さない
-            if leftover:
-                _discard_temporary(temporary)
 
     def close(self) -> None:
         """開いている次元をすべて閉じる
@@ -698,13 +726,47 @@ class MinecraftWorld:
             raise SpringNbtError.invalid_argument("既に閉じられたワールド")
 
 
-def _discard_temporary(path: str) -> None:
-    """失敗の後始末として一時ファイルを消す"""
+def _level_file_target(path: str) -> str:
+    """``level.dat``と``level.dat_old``で、実際に置き換えるファイルのパスを返す
+
+    :raises SpringNbtError: フォルダの場合（IO）
+    """
+    target = resolve_link(path)
+
+    if is_directory(target):
+        raise SpringNbtError(ErrorCode.IO, "ディレクトリは置き換えられない: %s" % target)
+
+    return target
+
+
+@contextlib.contextmanager
+def _replaceable(paths: List[str]):
+    """書き込み禁止のファイルも置き換えられる状態にする
+
+    Windowsは読み取り専用の属性があるファイルを置き換えられないので、属性を外し、終わったら付け直す
+    ほかの環境では、ファイルの権限に関係なく名前の変更で置き換えられる
+    """
+    read_only = []
+
     try:
-        os.remove(path)
-    except OSError:
-        # 後始末の失敗で、元のエラーを隠さない
-        return
+        # 読み取り専用の属性はWindowsだけにあり、書き込みの権限が無いものとして現れる
+        if os.name == "nt":
+            # 置き換えるファイルを順に調べる
+            for path in paths:
+                # 属性のあるファイルだけを覚えて外す
+                if file_exists(path) and not os.stat(path).st_mode & stat.S_IWRITE:
+                    os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+                    read_only.append(path)
+
+        yield
+    finally:
+        # 置き換えた新しいファイルにも、置き換えられなかった元のファイルにも、属性を付け直す
+        for path in read_only:
+            try:
+                os.chmod(path, stat.S_IREAD)
+            except OSError:
+                # 付け直せなくても、保存の結果は変えない
+                pass
 
 
 def _check_session_lock(directory: str) -> None:

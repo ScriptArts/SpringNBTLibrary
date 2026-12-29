@@ -2,12 +2,12 @@ package io.github.scriptarts.springnbt.world;
 
 import io.github.scriptarts.springnbt.ErrorCode;
 import io.github.scriptarts.springnbt.SpringNbtException;
+import io.github.scriptarts.springnbt.internal.SafeFiles;
 import io.github.scriptarts.springnbt.nbt.NamedTag;
 import io.github.scriptarts.springnbt.nbt.NbtCompound;
 import io.github.scriptarts.springnbt.nbt.NbtIo;
 import java.io.IOException;
 import java.io.RandomAccessFile;
-import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.channels.OverlappingFileLockException;
@@ -15,8 +15,6 @@ import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -38,6 +36,10 @@ public final class MinecraftWorld implements AutoCloseable {
     private final WorldLayout layout;
     private final Map<String, Dimension> dimensions = new HashMap<>();
     private boolean closed;
+
+    // ファイルの名前を変える操作とフォルダの同期
+    // テストで失敗や順番を確かめるときに差し替える
+    SafeFiles.Operations fileOperations = SafeFiles.DEFAULT_OPERATIONS;
 
     private MinecraftWorld(Path directory, WorldOpenOptions options, NamedTag level) {
         this.directory = directory;
@@ -153,7 +155,7 @@ public final class MinecraftWorld implements AutoCloseable {
         Path path = layout.dataFilePath(directory, name);
 
         // 通常のファイルでなければ、無いものとする
-        if (!Files.isRegularFile(path)) {
+        if (path == null || !WorldLayout.isRegularFile(path)) {
             return null;
         }
 
@@ -178,6 +180,8 @@ public final class MinecraftWorld implements AutoCloseable {
      *                    名前空間が省略されていたら{@code minecraft:}を補う
      * @return 次元
      * ディレクトリが無ければnull
+     * {@link #dimensionIds}が返さないIDもnull
+     * @throws SpringNbtException 権限が無いなどの理由で調べられない場合（{@code IO}）
      */
     public Dimension dimension(String dimensionId) {
         ensureOpen();
@@ -212,7 +216,7 @@ public final class MinecraftWorld implements AutoCloseable {
         Path path = layout.playerDirectory(directory);
         List<String> found = new ArrayList<>();
 
-        if (!Files.isDirectory(path)) {
+        if (!WorldLayout.isDirectory(path)) {
             return found;
         }
 
@@ -222,7 +226,7 @@ public final class MinecraftWorld implements AutoCloseable {
                 String name = file.getFileName().toString();
 
                 // 拡張子は小文字の.datだけを対象にする
-                if (name.endsWith(".dat") && Files.isRegularFile(file)) {
+                if (name.endsWith(".dat") && WorldLayout.isRegularFile(file)) {
                     found.add(name.substring(0, name.length() - 4));
                 }
             }
@@ -244,10 +248,10 @@ public final class MinecraftWorld implements AutoCloseable {
     public NbtCompound player(String uuid) {
         ensureOpen();
         Objects.requireNonNull(uuid, "uuid");
-        Path path = layout.playerDirectory(directory).resolve(uuid + ".dat");
+        Path path = WorldLayout.fileIn(layout.playerDirectory(directory), uuid + ".dat");
 
         // 通常のファイルでなければ、無いものとする
-        if (!Files.isRegularFile(path)) {
+        if (path == null || !WorldLayout.isRegularFile(path)) {
             return null;
         }
 
@@ -258,8 +262,12 @@ public final class MinecraftWorld implements AutoCloseable {
      * {@code level.dat}を書き戻す
      *
      * <p>{@code level.dat}がおかしくなるとワールド全体が開けなくなるため、
-     * 一時ファイルへ書いて内容をディスクへ確実に書き出してから、既存の{@code level.dat}を{@code level.dat_old}へ退避し、最後に置き換える
+     * 新しい内容を一時ファイルへ書いてディスクへ確実に書き出してから、既存の{@code level.dat}を{@code level.dat_old}へ退避し、最後に置き換える
+     * {@code level.dat_old}も一時ファイルに書いてから置き換える
+     * シンボリックリンクはリンクを残してリンク先を置き換え、書き込み禁止のファイルも置き換える
      * 失敗した場合は、一時ファイルを残さない
+     *
+     * @throws SpringNbtException 書き込めない場合と、{@code level.dat}か{@code level.dat_old}がフォルダの場合（{@code IO}）
      */
     public void saveLevel() {
         ensureOpen();
@@ -269,51 +277,38 @@ public final class MinecraftWorld implements AutoCloseable {
         }
 
         Path path = directory.resolve("level.dat");
-        Path temporary = directory.resolve("level.dat.tmp");
         Path backup = directory.resolve("level.dat_old");
-        // この呼び出しで開いた一時ファイルが、level.datへ移されずに残っているか
-        boolean leftover = false;
+
+        // どちらかがフォルダなら、何も変える前にやめる
+        for (Path target : List.of(path, backup)) {
+            // 中身が空のフォルダも、名前の変更で置き換わらないようにする
+            if (Files.isDirectory(target)) {
+                throw new SpringNbtException(ErrorCode.IO, "フォルダは置き換えられない: " + target);
+            }
+        }
 
         try {
             byte[] encoded = NbtIo.writeBytes(level.toNamedTag(), null);
-
-            // 一時ファイルへ書き、置き換える前に内容をディスクへ確実に書き出す
-            try (FileChannel channel = FileChannel.open(temporary,
-                    StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
-                leftover = true;
-                ByteBuffer buffer = ByteBuffer.wrap(encoded);
-
-                // 全バイトを書き終えるまで書き続ける
-                while (buffer.hasRemaining()) {
-                    channel.write(buffer);
-                }
-
-                channel.force(true);
-            }
+            List<SafeFiles.FileWrite> writes = new ArrayList<>();
 
             // 既存のlevel.datは、置き換える前にlevel.dat_oldへ退避する
             if (Files.exists(path)) {
-                Files.copy(path, backup, StandardCopyOption.REPLACE_EXISTING);
+                Path backupTarget = SafeFiles.resolveLink(backup);
+                Path attributesFrom = backupTarget;
+
+                // 新しく作る退避のファイルは、level.datの所有者と権限を引き継ぐ
+                if (!Files.exists(backupTarget)) {
+                    attributesFrom = path;
+                }
+
+                writes.add(new SafeFiles.FileWrite(backupTarget, Files.readAllBytes(path), attributesFrom));
             }
 
-            Files.move(temporary, path, StandardCopyOption.REPLACE_EXISTING);
-            leftover = false;
+            writes.add(new SafeFiles.FileWrite(SafeFiles.resolveLink(path), encoded));
+            // 並びの順に置き換えるので、level.dat_oldができてからlevel.datが変わる
+            SafeFiles.replace(writes, fileOperations);
         } catch (IOException error) {
             throw new SpringNbtException(ErrorCode.IO, "level.dat を書けない: " + path, error);
-        } finally {
-            // 開けなかった同じ名前のものは、自分で作ったものではないので消さない
-            if (leftover) {
-                discard(temporary);
-            }
-        }
-    }
-
-    /** 失敗の後始末として一時ファイルを消す */
-    private static void discard(Path path) {
-        try {
-            Files.deleteIfExists(path);
-        } catch (IOException error) {
-            // 後始末の失敗で、元のエラーを隠さない
         }
     }
 

@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using SpringNBTLibrary.Nbt;
 
 namespace SpringNBTLibrary.Anvil;
 
@@ -40,10 +41,13 @@ internal static class Lz4
     private const int InitialExpansion = 8;
 
     /// <summary>LZ4Blockの連結を展開する</summary>
+    /// <param name="payload">ブロックの連結</param>
+    /// <param name="maxSize">展開した大きさの合計の上限</param>
     /// <exception cref="SpringNbtException">
-    /// 形式に反する入力（<see cref="ErrorCode.MalformedData"/>）
+    /// 形式に反する入力（<see cref="ErrorCode.MalformedData"/>）、
+    /// 展開した大きさが上限を超える場合（<see cref="ErrorCode.LimitExceeded"/>）
     /// </exception>
-    internal static byte[] Decompress(byte[] payload)
+    internal static byte[] Decompress(byte[] payload, long maxSize)
     {
         using MemoryStream output = new MemoryStream();
         int position = 0;
@@ -51,14 +55,14 @@ internal static class Lz4
         // 入力を使い切るまでブロックを読み続ける
         while (position < payload.Length)
         {
-            position = DecompressBlock(payload, position, output);
+            position = DecompressBlock(payload, position, output, maxSize);
         }
 
         return output.ToArray();
     }
 
     /// <summary>ブロックを1つ展開し、次のブロックの開始位置を返す</summary>
-    private static int DecompressBlock(byte[] payload, int position, MemoryStream output)
+    private static int DecompressBlock(byte[] payload, int position, MemoryStream output, long maxSize)
     {
         if (position + HeaderLength > payload.Length)
         {
@@ -88,6 +92,12 @@ internal static class Lz4
         if (compressedLength > payload.Length - body)
         {
             throw SpringNbtException.Malformed("LZ4: ブロック本体が入力からはみ出している");
+        }
+
+        // 宣言された長さが上限を超えるブロックは、展開先を確保する前に打ち切る
+        if (originalLength > maxSize - output.Length)
+        {
+            throw DecompressedOutput.LimitExceeded(maxSize);
         }
 
         if (method == MethodStored)

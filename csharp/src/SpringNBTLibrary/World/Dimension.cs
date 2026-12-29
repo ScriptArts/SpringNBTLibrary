@@ -74,6 +74,7 @@ public sealed class Dimension : IDisposable
     public NbtCompound? DataFile(string name)
     {
         EnsureOpen();
+        ArgumentNullException.ThrowIfNull(name);
         string path = layout.DataFilePath(Directory, name);
 
         // 通常のファイルでなければ、無いものとする
@@ -311,7 +312,8 @@ public sealed class Dimension : IDisposable
     /// <summary>変更したチャンクをすべて書き戻し、リージョンをディスクへ反映する</summary>
     /// <remarks>
     /// 1つのチャンクやフォルダで失敗しても残りをすべて試し、最初のエラーを返す
-    /// 書き戻せなかったチャンクの変更の印は残る
+    /// ただし開けないか書き込めないリージョンは、残りのチャンクを飛ばす
+    /// 書き戻せなかったチャンクと飛ばしたチャンクの変更の印は残る
     /// </remarks>
     public void Flush()
     {
@@ -340,13 +342,37 @@ public sealed class Dimension : IDisposable
             .CompareTo((right.Z >> 5, right.X >> 5, right.Z, right.X)));
 
         SpringNbtException? firstError = null;
+        // 開けないか書き込めないと分かったリージョン
+        HashSet<RegionPos> unwritable = new HashSet<RegionPos>();
 
         // 読んだ位置へ書き戻す
         foreach ((int x, int z, Chunk chunk) in modified)
         {
+            RegionPos region = new ChunkPos(x, z).Region;
+
+            // 書けないリージョンで、チャンクの数だけ同じ失敗を繰り返さない
+            if (unwritable.Contains(region))
+            {
+                continue;
+            }
+
             try
             {
-                RegionFolder!.WriteChunk(x, z, chunk.BuildNbt(options.ChunkWrite));
+                NbtCompound nbt = chunk.BuildNbt(options.ChunkWrite);
+                RegionFile file;
+
+                try
+                {
+                    file = RegionFolder!.ChangeableRegion(x, z);
+                }
+                catch (SpringNbtException)
+                {
+                    // 書き込み先を用意できなければ、同じリージョンの残りも書けない
+                    unwritable.Add(region);
+                    throw;
+                }
+
+                file.WriteChunk(x, z, nbt);
                 chunk.IsModified = false;
             }
             catch (SpringNbtException error)
@@ -470,7 +496,8 @@ public sealed class Dimension : IDisposable
         string path = Path.Combine(Directory, name);
 
         // 生成されていない次元にはディレクトリ自体が無い
-        if (!System.IO.Directory.Exists(path) && !options.Writable)
+        // 権限が無くて調べられない場合は、無いものとせずにIOにする
+        if (!WorldLayout.IsDirectory(path) && !options.Writable)
         {
             return null;
         }

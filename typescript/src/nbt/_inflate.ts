@@ -31,6 +31,12 @@ const FLAG_RESERVED = 0xe0;
 /** deflateが入力の1バイトから出力できる最大のバイト数 */
 const MAX_EXPANSION = 1032;
 
+/**
+ * 出力の区切りに指定できる最大の大きさ
+ * zlibは区切りの大きさを32ビットで持つ
+ */
+const MAX_OUTPUT_CHUNK = 0x7fffffff;
+
 /** 入力をまとめて展開するNodeの関数 */
 type InflateFunction = (input: Uint8Array, options: zlib.ZlibOptions) => unknown;
 
@@ -150,7 +156,10 @@ function isTooLarge(error: unknown): boolean {
 
 /**
  * 壊れた位置より手前で、出力がremainingバイトを超えるかを返す
- * 先頭から一部だけを渡し直し、失敗しない長さと失敗する長さの間を二分探索する
+ * 展開し直すのは2回までで、どちらの出力もremainingバイト程度に収まる
+ *
+ * 出力の区切りを上限の大きさにすると、zlibは区切りが埋まったところで止まり、Nodeがそこで上限と比べる
+ * 区切りが埋まる前に壊れに当たれば、展開は失敗する
  */
 function exceedsBeforeError(run: InflateFunction, input: Uint8Array, remaining: number): boolean {
   // 出力が届かないほど上限が大きければ、調べ直さない
@@ -158,6 +167,57 @@ function exceedsBeforeError(run: InflateFunction, input: Uint8Array, remaining: 
     return false;
   }
 
+  // 区切りに指定できない大きさの上限は、入力を伸ばしながら調べる
+  if (remaining < zlib.constants.Z_MIN_CHUNK || remaining >= MAX_OUTPUT_CHUNK) {
+    return exceedsWithinPrefix(run, input, remaining);
+  }
+
+  // 区切りを上限の大きさにして、区切りが埋まるかを見る
+  const filled = failureOf(run, input, { chunkSize: remaining, maxOutputLength: remaining - 1 });
+
+  if (filled === undefined || !isTooLarge(filled)) {
+    return false;
+  }
+
+  // 区切りが埋まっただけでは、上限ちょうどまで出力して壊れた場合と区別できないので、1バイト大きくして確かめる
+  const failure = failureOf(run, input, { chunkSize: remaining + 1, maxOutputLength: remaining });
+
+  if (failure === undefined || isTooLarge(failure)) {
+    return true;
+  }
+
+  // 次の出力を書こうとして初めて見つかる壊れ方なら、出力は上限ちょうどで終わっている
+  // ほかの壊れ方は上限を超えて出力したあとで見つかったもの
+  return !failsOnNextOutput(failure);
+}
+
+/**
+ * 展開して、失敗すれば例外を返す
+ * 成功すればundefined
+ */
+function failureOf(run: InflateFunction, input: Uint8Array, options: zlib.ZlibOptions): unknown {
+  try {
+    run(input, options);
+  } catch (error) {
+    return error;
+  }
+
+  return undefined;
+}
+
+/** 区切りが埋まるとzlibが止まるので、次の区切りで見つかる種類の失敗か */
+function failsOnNextOutput(error: unknown): boolean {
+  const failure = error as NodeJS.ErrnoException;
+  // 入力が途中で切れた場合と、参照の距離が遠すぎる場合がこれに当たる
+  return failure.code === "Z_BUF_ERROR" || failure.message === "invalid distance too far back";
+}
+
+/**
+ * 先頭から一部だけを渡し直して、出力がremainingバイトを超えるかを返す
+ * 失敗しない長さと失敗する長さの間を二分探索する
+ * 何度も展開し直すので、区切りで調べられない大きさの上限にだけ使う
+ */
+function exceedsWithinPrefix(run: InflateFunction, input: Uint8Array, remaining: number): boolean {
   // 途中までの入力を渡しても失敗しないように、出力できるところで展開を止めさせる
   const options: zlib.ZlibOptions = {
     finishFlush: zlib.constants.Z_SYNC_FLUSH,

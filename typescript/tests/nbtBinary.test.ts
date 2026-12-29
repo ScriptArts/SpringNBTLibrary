@@ -11,7 +11,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { deflateRawSync, deflateSync, gzipSync } from "node:zlib";
+import zlib, { deflateRawSync, deflateSync, gzipSync } from "node:zlib";
 
 import {
   ChunkCompression,
@@ -37,6 +37,8 @@ import {
   writeBytes,
 } from "../src/nbt/index.js";
 import { tableCrc32 } from "../src/nbt/_inflate.js";
+import { syncBuiltinESMExports } from "node:module";
+import type { ZlibOptions } from "node:zlib";
 
 const UNCOMPRESSED = { compression: Compression.None };
 
@@ -321,6 +323,68 @@ test("上限を超えた後ろが壊れていてもLIMIT_EXCEEDEDになる", () 
     for (const size of [-1, doc.length, doc.length + 1]) {
       expectCode(() => readBytes(data, { maxDecompressedSize: size }), ErrorCode.MalformedData);
     }
+  }
+});
+
+/**
+ * 無圧縮のブロックを作る
+ * lengthは宣言する長さで、dataより長ければ途中で切れた形になる
+ */
+function storedBlock(data: Uint8Array, length = data.length): Uint8Array {
+  const header = Uint8Array.of(0x00, length & 0xff, length >> 8, ~length & 0xff, (~length >> 8) & 0xff);
+  return concat(header, data);
+}
+
+test("出力のちょうど上限で壊れていればMALFORMED_DATA、超えてから壊れていればLIMIT_EXCEEDED", () => {
+  const output = Uint8Array.from({ length: 200 }, (_, index) => index % 251);
+  // 出力の先頭より前を指す参照を作るため、辞書を使って圧縮し、辞書を渡さずに展開する
+  const dictionary = Uint8Array.from({ length: 1000 }, (_, index) => (index * 7919) % 256);
+  const bodies = [
+    // 不正な種類のブロック、途中で切れたブロック、遠すぎる距離の参照
+    concat(storedBlock(output), Uint8Array.of(0x07)),
+    concat(storedBlock(output.subarray(0, 100)), storedBlock(output.subarray(100), 150)),
+    concat(storedBlock(output), Uint8Array.from(deflateRawSync(dictionary.subarray(0, 100), { dictionary }))),
+  ];
+
+  // zlibとgzipのどちらの包みでも同じ
+  for (const body of bodies) {
+    for (const data of [concat(hex("7801"), body), concat(hex("1f8b08000000000000ff"), body)]) {
+      expectCode(() => readBytes(data, { maxDecompressedSize: output.length }), ErrorCode.MalformedData);
+      expectCode(() => readBytes(data, { maxDecompressedSize: output.length - 1 }), ErrorCode.LimitExceeded);
+    }
+  }
+});
+
+test("上限を指定して壊れた入力を読むとき、展開し直すのは2回まで", () => {
+  // 圧縮率が中くらいの入力は、壊れた位置を少しずつ探すと何度も展開することになる
+  const plain = new Uint8Array(100000);
+
+  // 8バイトに1つだけ違う値を置く
+  for (let index = 0; index < plain.length; index += 8) {
+    plain[index] = (index * 31) % 251;
+  }
+
+  const body = deflateRawSync(plain, { finishFlush: zlib.constants.Z_FULL_FLUSH });
+  const data = concat(hex("7801"), body, Uint8Array.of(0x07));
+  const original = zlib.inflateSync;
+  let calls = 0;
+
+  // ライブラリが取り込んだ名前も差し替わるようにする
+  zlib.inflateSync = ((input: Uint8Array, options: ZlibOptions) => {
+    calls += 1;
+    return original(input, options);
+  }) as typeof zlib.inflateSync;
+  syncBuiltinESMExports();
+
+  try {
+    expectCode(() => readBytes(data, { maxDecompressedSize: plain.length }), ErrorCode.MalformedData);
+    assert.ok(calls <= 3, `展開した回数: ${calls}`);
+    calls = 0;
+    expectCode(() => readBytes(data, { maxDecompressedSize: plain.length - 1 }), ErrorCode.LimitExceeded);
+    assert.ok(calls <= 3, `展開した回数: ${calls}`);
+  } finally {
+    zlib.inflateSync = original;
+    syncBuiltinESMExports();
   }
 });
 

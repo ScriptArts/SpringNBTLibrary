@@ -3,6 +3,7 @@
  *
  * 新しい内容は同じフォルダの一時ファイルに書いてディスクへ同期し、名前を本来の名前に変えて元のファイルを置き換える
  * 元のファイルを直接は書き換えないので、途中で失敗しても元の内容が残る
+ * 名前を変えたあとは、置いたフォルダもディスクへ同期する
  */
 
 import { randomBytes } from "node:crypto";
@@ -13,6 +14,7 @@ import {
   fchownSync,
   fsyncSync,
   lstatSync,
+  mkdirSync,
   openSync,
   readlinkSync,
   realpathSync,
@@ -22,7 +24,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute } from "node:path";
+import { dirname, isAbsolute, resolve, toNamespacedPath } from "node:path";
 
 import { ErrorCode, SpringNbtError } from "../errors.js";
 
@@ -37,11 +39,38 @@ const MAX_LINKS = 40;
 export interface FileWrite {
   path: string;
   data: Uint8Array;
+  /**
+   * 所有者と権限を引き継ぐファイル
+   * 無ければ置き換え先
+   */
+  attributesFrom?: string;
 }
 
 /** 下位の例外が「ファイルが無い」ことを表すか */
 function isNotFound(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
+/**
+ * リンクをたどった先の情報を読み、そのパスに何も無いとみなせる場合はundefinedを返す
+ * 途中がファイルの場合や、ファイル名にできない文字列の場合も、何も無いとみなす
+ *
+ * @internal
+ * @throws {SpringNbtError} 権限が無くて調べられない場合（IO）
+ */
+export function statEntry(path: string): Stats | undefined {
+  try {
+    return statSync(path, { throwIfNoEntry: false });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+
+    // 権限が無いのは、無いのとは区別する
+    if (code === "EACCES" || code === "EPERM") {
+      throw new SpringNbtError(ErrorCode.Io, `ファイルを調べられない: ${path}`, { cause: error });
+    }
+
+    return undefined;
+  }
 }
 
 /**
@@ -192,7 +221,59 @@ export function removeIfExists(path: string): void {
 }
 
 /**
- * すべての内容を一時ファイルに書いてから、並びの順に置き換える
+ * ディレクトリをディスクへ同期して、中の名前の変更を確定させる
+ * Windowsなどの対応しない環境やファイルシステムがあるので、失敗しても何もしない
+ */
+function syncDirectory(directory: string): void {
+  let descriptor: number;
+
+  try {
+    descriptor = openSync(directory, "r");
+  } catch {
+    return;
+  }
+
+  try {
+    fsyncSync(descriptor);
+  } catch {
+    // ファイルの置き換えは済んでいるので、失敗として扱わない
+  } finally {
+    closeSync(descriptor);
+  }
+}
+
+/**
+ * ディレクトリが無ければ、親も含めて作る
+ * 作ったディレクトリの名前がディスクに残るよう、それぞれの親を同期する
+ *
+ * @internal
+ */
+export function makeDirectories(directory: string): void {
+  const first = mkdirSync(directory, { recursive: true });
+
+  // 何も作らなければ同期しない
+  if (first === undefined) {
+    return;
+  }
+
+  // Windowsのmkdirは書き方の違うパスを返すことがあるので、そろえてから比べる
+  const top = toNamespacedPath(resolve(first));
+  let current = resolve(directory);
+
+  // 作った中でいちばん上のディレクトリの親まで、下から順に同期する
+  while (dirname(current) !== current) {
+    syncDirectory(dirname(current));
+
+    if (toNamespacedPath(current) === top) {
+      return;
+    }
+
+    current = dirname(current);
+  }
+}
+
+/**
+ * すべての内容を一時ファイルに書いてから、並びの順に置き換え、置いたフォルダを同期する
  * 失敗した場合は、残った一時ファイルを消す
  *
  * @internal
@@ -211,6 +292,11 @@ export function replaceFiles(writes: FileWrite[]): void {
       renameSync(temporaries[0].temporary, temporaries[0].path);
       temporaries.shift();
     }
+
+    // 不要になったファイルを呼び出し元が消す前に、名前の変更を確定させる
+    for (const directory of new Set(writes.map((write) => dirname(write.path)))) {
+      syncDirectory(directory);
+    }
   } finally {
     // 置き換えに至らなかった一時ファイルを残さない
     for (const { temporary } of temporaries) {
@@ -221,13 +307,19 @@ export function replaceFiles(writes: FileWrite[]): void {
 
 /** 置き換え先と同じフォルダの一時ファイルへ書き、ディスクへ同期する */
 function writeTemporary(write: FileWrite): string {
-  const original = statIfExists(write.path);
+  let source = write.path;
+  // 置き換え先とは別のファイルから引き継ぐ指定があれば、そちらを使う
+  if (write.attributesFrom !== undefined) {
+    source = write.attributesFrom;
+  }
+
+  const original = statIfExists(source);
   const temporary = `${write.path}.${randomBytes(4).toString("hex")}.tmp`;
   const descriptor = openSync(temporary, "wx", 0o666);
   let completed = false;
 
   try {
-    // 置き換える前のファイルがあれば、所有者と権限を引き継ぐ
+    // 引き継ぐ元のファイルがあれば、所有者と権限を引き継ぐ
     if (original !== undefined) {
       // 所有者を変えると権限の一部が消えることがあるので、権限はあとで設定する
       inheritOwner(descriptor, original);

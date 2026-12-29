@@ -8,6 +8,7 @@
 //! [`RegionFile`]はファイル全体をメモリへ載せるため、キャッシュには[`RegionFolder::max_cached_regions`]件の上限がある
 //! 上限を超えると、最も長く使われていないものから書き出して閉じる
 //! 書き出せないリージョンは閉じずに残して次に古いものを閉じ、1つも閉じられなければIOエラーになる
+//! 一度書き出せなかったリージョンは、書き出せるようになるまで閉じる順を後回しにする
 //! 大きなワールドを端から走査してもメモリを使い切らない
 //!
 //! このため[`RegionFolder::region`]が返す参照は`&mut self`の借用に縛られ、別のリージョンへアクセスする前に手放す必要がある
@@ -181,19 +182,24 @@ impl RegionFolder {
 
     /// 新しく1件開けるよう、上限を下回るまで古いものを閉じる
     ///
-    /// 書き出せないリージョンは開いたまま残し、次に古いものを閉じる
+    /// 前に書き出せなかったリージョンは後回しにし、ほかに閉じられるものが無いときだけ試し直す
+    /// 別のリージョンを開くたびに、同じ書き出しを繰り返さないため
+    /// 書き出せないリージョンは開いたまま残し、次のものを閉じる
     /// 1つも閉じられなければ、最初のエラーを返す
     fn evict_until_below_limit(&mut self) -> Result<()> {
         let mut first_error = None;
-        let mut index = 0;
+        let mut candidates: Vec<RegionPos> = self.recently_used.iter().copied().collect();
+        // 安定な並べ替えなので、それぞれの中では長く使っていない順のままになる
+        candidates.sort_by_key(|position| {
+            self.cache.get(position).is_some_and(RegionFile::flush_failed)
+        });
 
-        // 上限に達している間、長く使っていないものから順に閉じる
-        while self.cache.len() >= self.max_cached_regions {
-            // 列の終わりまで進んだら、閉じられるものは残っていない
-            let position = match self.recently_used.get(index) {
-                Some(position) => *position,
-                None => break,
-            };
+        // 試す順に閉じ、上限を下回ったらやめる
+        for position in candidates {
+            // 空きができた
+            if self.cache.len() < self.max_cached_regions {
+                break;
+            }
 
             // 列にあるリージョンは、必ずキャッシュにある
             if let Some(file) = self.cache.get_mut(&position) {
@@ -205,12 +211,11 @@ impl RegionFolder {
                         first_error = Some(error);
                     }
 
-                    index += 1;
                     continue;
                 }
             }
 
-            self.recently_used.remove(index);
+            self.recently_used.retain(|item| *item != position);
             self.cache.remove(&position);
         }
 
@@ -239,6 +244,9 @@ impl RegionFolder {
     }
 
     /// チャンクをNBTとして書き込む
+    ///
+    /// 変更の無いリージョンを初めて変えるときは、ファイルを置き換えられるかを先に確かめる
+    /// 置き換えられなければ、何も変えずに[`ErrorCode::Io`]を返す
     pub fn write_chunk(
         &mut self,
         chunk_x: i32,
@@ -247,10 +255,19 @@ impl RegionFolder {
         compression: super::region::ChunkCompression,
     ) -> Result<()> {
         let position = ChunkPos::new(chunk_x, chunk_z).region();
+        self.changeable_region(position)?.write_chunk(chunk_x, chunk_z, tag, compression)
+    }
+
+    /// リージョンを開き、内容を変えられる状態かを確かめて返す
+    pub(crate) fn changeable_region(&mut self, position: RegionPos) -> Result<&mut RegionFile> {
         let directory = self.directory.clone();
 
         match self.region(position.x, position.z)? {
-            Some(file) => file.write_chunk(chunk_x, chunk_z, tag, compression),
+            Some(file) => {
+                // 書き出せないリージョンには変更を持たせない
+                file.ensure_changeable()?;
+                Ok(file)
+            }
             None => Err(Error::new(
                 ErrorCode::InvalidArgument,
                 format!("読み取り専用のフォルダには書き込めない: {}", directory.display()),
@@ -273,9 +290,19 @@ impl RegionFolder {
 
     /// チャンクを削除する
     /// 削除できたら`true`
+    ///
+    /// 消すチャンクがあり、変更の無いリージョンを初めて変えるときは、ファイルを置き換えられるかを先に確かめる
+    /// 置き換えられなければ、何も変えずに[`ErrorCode::Io`]を返す
     pub fn delete_chunk(&mut self, chunk_x: i32, chunk_z: i32) -> Result<bool> {
         match self.existing_region_for(chunk_x, chunk_z)? {
-            Some(file) => file.delete_chunk(chunk_x, chunk_z),
+            Some(file) => {
+                // 消すチャンクが無ければ何も変わらないので、調べない
+                if file.has_chunk(chunk_x, chunk_z)? {
+                    file.ensure_changeable()?;
+                }
+
+                file.delete_chunk(chunk_x, chunk_z)
+            }
             None => Ok(false),
         }
     }
@@ -299,6 +326,7 @@ impl RegionFolder {
 
     /// 開いている全リージョンの変更を書き出す
     ///
+    /// ファイルも変更も無いリージョンは書き出さず、空のファイルを作らない
     /// 1つ失敗しても残りをすべて試し、最初のエラーを返す
     pub fn flush(&mut self) -> Result<()> {
         self.ensure_open()?;
@@ -308,6 +336,11 @@ impl RegionFolder {
         for position in &self.recently_used {
             // 列にあるリージョンは、必ずキャッシュにある
             if let Some(file) = self.cache.get_mut(position) {
+                // 開いただけのリージョンから、空のファイルを作らない
+                if file.is_untouched_new_file() {
+                    continue;
+                }
+
                 if let Err(error) = file.flush() {
                     // 残りを書き出してから、最初のエラーを知らせる
                     if first_error.is_none() {

@@ -11,7 +11,7 @@
  * 書き出すファイルは一時ファイルに書いてから置き換えるので、途中で失敗しても元のファイルが残る
  */
 
-import { mkdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { deflateSync, gzipSync, constants as zlibConstants } from "node:zlib";
 
@@ -34,6 +34,7 @@ import {
   FileWrite,
   ensureRemovable,
   ensureReplaceable,
+  makeDirectories,
   removeIfExists,
   replaceFiles,
   resolveLink,
@@ -53,6 +54,9 @@ const CHUNK_COUNT = 1024;
 
 /** 1チャンクが確保できるセクタ数の上限（長さフィールドがu8のため） */
 const MAX_SECTORS = 255;
+
+/** チャンク1つを展開した大きさの上限 */
+const MAX_CHUNK_SIZE = 1024 * 1024 * 1024;
 
 /**
  * リージョン内に収められるペイロードの上限
@@ -84,6 +88,31 @@ export enum RegionFileMode {
 export let hasAnyChunk: (region: RegionFile) => boolean;
 
 /**
+ * 変更の無いリージョンを初めて変える前に、ファイルを置き換えられるかを確かめる
+ * 変更を持つリージョンと、読み取り専用で開いたリージョンには何もしない
+ *
+ * 書けないリージョンに変更が溜まると、閉じられないままキャッシュに残り、ほかのリージョンを開けなくなる
+ *
+ * @internal
+ * @throws {SpringNbtError} 置き換えられない場合（IO）
+ */
+export let ensureCanChange: (region: RegionFile) => void;
+
+/**
+ * 最後の書き出しに失敗して、変更が残っているかを調べる
+ *
+ * @internal
+ */
+export let hasFailedWrite: (region: RegionFile) => boolean;
+
+/**
+ * ファイルがまだ無く、変更も無いかを調べる
+ *
+ * @internal
+ */
+export let isUnchangedNewRegion: (region: RegionFile) => boolean;
+
+/**
  * Anvilのリージョンファイル (`r.X.Z.mca`)
  * 32×32チャンクを格納する
  *
@@ -101,6 +130,8 @@ export class RegionFile {
   #data: Uint8Array;
   #dirty = false;
   #closed = false;
+  // 最後の書き出しが失敗したか
+  #writeFailed = false;
 
   // 開いたときにファイルがまだ無かったか
   // 無ければ、変更が無くても書き出すときに作る
@@ -112,6 +143,22 @@ export class RegionFile {
 
   static {
     hasAnyChunk = (region) => region.#sectorCounts.some((count) => count > 0);
+    hasFailedWrite = (region) => region.#writeFailed && region.#dirty;
+    isUnchangedNewRegion = (region) => region.#missingOnDisk && !region.#dirty;
+    ensureCanChange = (region) => {
+      // 変更を持つリージョンは初めて変えるときに確かめてある
+      // 読み取り専用で開いたリージョンへの書き込みは、あとで引数の誤りとして弾く
+      if (region.#dirty || region.#mode === RegionFileMode.ReadOnly) {
+        return;
+      }
+
+      try {
+        // リンクは、置き換える先のファイルを調べる
+        ensureReplaceable(resolveLink(region.#path));
+      } catch (error) {
+        throw asIoError(error, `ファイルを置き換えられない: ${region.#path}`);
+      }
+    };
   }
 
   private constructor(path: string, mode: RegionFileMode, position: RegionPos, data: Uint8Array) {
@@ -360,11 +407,21 @@ export class RegionFile {
    */
   readChunkRaw(chunkX: number, chunkZ: number): RawChunk | undefined {
     this.#ensureOpen();
-    const index = this.#indexOf(chunkX, chunkZ);
+    return this.#readRaw(this.#indexOf(chunkX, chunkZ));
+  }
 
+  /**
+   * 添字のチャンクを圧縮されたまま取り出す
+   * ファイル名のリージョン座標が大きいとチャンク座標はi32を超えるので、座標を引数にしない
+   */
+  #readRaw(index: number): RawChunk | undefined {
     if (this.#sectorCounts[index] === 0) {
       return undefined;
     }
+
+    // エラーの文と外部ファイルの名前に使う
+    const chunkX = this.regionX * 32 + (index % 32);
+    const chunkZ = this.regionZ * 32 + Math.floor(index / 32);
 
     const start = this.#offsets[index] * SECTOR_SIZE;
     const length = this.#readUnsigned(start, 4) | 0;
@@ -403,6 +460,8 @@ export class RegionFile {
   /**
    * チャンクをNBTとして読む
    * 存在しなければundefined
+   *
+   * @throws {SpringNbtError} 展開した大きさが1GiBを超える場合（LIMIT_EXCEEDED）
    */
   readChunk(chunkX: number, chunkZ: number): NbtCompound | undefined {
     const raw = this.readChunkRaw(chunkX, chunkZ);
@@ -581,13 +640,7 @@ export class RegionFile {
 
     // 先に全チャンクを取り出してから、新しい配置で書き直す
     for (let index = 0; index < CHUNK_COUNT; index++) {
-      if (this.#sectorCounts[index] === 0) {
-        continue;
-      }
-
-      const localX = index % 32;
-      const localZ = Math.floor(index / 32);
-      const raw = this.readChunkRaw(this.regionX * 32 + localX, this.regionZ * 32 + localZ);
+      const raw = this.#readRaw(index);
 
       if (raw !== undefined) {
         collected.push({ index, raw });
@@ -635,7 +688,7 @@ export class RegionFile {
    * 変更をファイルへ書き出す
    * 開いてから変更が無く、ファイルが既にあれば何もしない
    *
-   * 新しい内容は一時ファイルに書いて同期してから、`.mcc`、`.mca`の順に置き換え、最後に要らない`.mcc`を消す
+   * 新しい内容は一時ファイルに書いて同期してから、`.mcc`、`.mca`の順に置き換え、フォルダを同期し、最後に要らない`.mcc`を消す
    *
    * @throws {SpringNbtError} 書き出せない場合（IO）
    *   変更はメモリに残るので、もう一度呼べば書き出せる
@@ -654,25 +707,23 @@ export class RegionFile {
     }
 
     this.#writeHeader();
-    // 読み書きで開いたフォルダがまだ無ければ、書き出す前に作る
-    this.#ensureDirectory();
 
     try {
+      // 読み書きで開いたフォルダがまだ無ければ、書き出す前に作る
+      this.#ensureDirectory();
       this.#save();
     } catch (error) {
-      if (error instanceof SpringNbtError) {
-        throw error;
-      }
-
-      throw new SpringNbtError(ErrorCode.Io, `ファイルへ書けない: ${this.#path}`, { cause: error });
+      this.#writeFailed = true;
+      throw asIoError(error, `ファイルへ書けない: ${this.#path}`);
     }
 
+    this.#writeFailed = false;
     this.#external.clear();
     this.#dirty = false;
     this.#missingOnDisk = false;
   }
 
-  /** `.mcc`と`.mca`を置き換えてから、要らない`.mcc`を消す */
+  /** `.mcc`と`.mca`を置き換えてフォルダを同期してから、要らない`.mcc`を消す */
   #save(): void {
     const writes: FileWrite[] = [];
     const removals: string[] = [];
@@ -806,30 +857,45 @@ export class RegionFile {
    */
   #ensureDirectory(): void {
     try {
-      mkdirSync(this.#directory, { recursive: true });
+      makeDirectories(this.#directory);
     } catch (error) {
       throw new SpringNbtError(ErrorCode.Io, `ディレクトリを作れない: ${this.#directory}`, { cause: error });
     }
   }
 }
 
-/** 圧縮済みペイロードを展開する */
-function decompressChunk(raw: RawChunk): Uint8Array {
+/** ライブラリのエラーはそのまま返し、ほかの例外はIOのエラーに包んで返す */
+function asIoError(error: unknown, message: string): SpringNbtError {
+  if (error instanceof SpringNbtError) {
+    return error;
+  }
+
+  return new SpringNbtError(ErrorCode.Io, message, { cause: error });
+}
+
+/**
+ * 圧縮済みペイロードを展開する
+ * 展開した大きさがmaxSizeを超えたら、打ち切ってLIMIT_EXCEEDED
+ * 無圧縮のチャンクは展開しないので、そのまま返す
+ *
+ * @internal
+ */
+export function decompressChunk(raw: RawChunk, maxSize = MAX_CHUNK_SIZE): Uint8Array {
   if (raw.compression === ChunkCompression.None) {
     return raw.data;
   }
 
   // gzipとzlibはNBTの読み込みと同じ決まりで展開する
   if (raw.compression === ChunkCompression.Gzip) {
-    return gunzip(raw.data);
+    return gunzip(raw.data, maxSize);
   }
 
   if (raw.compression === ChunkCompression.Zlib) {
-    return unzlib(raw.data);
+    return unzlib(raw.data, maxSize);
   }
 
   if (raw.compression === ChunkCompression.Lz4) {
-    return decompressLz4(raw.data);
+    return decompressLz4(raw.data, maxSize);
   }
 
   throw SpringNbtError.unsupportedFeature(

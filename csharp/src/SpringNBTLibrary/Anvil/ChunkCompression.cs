@@ -42,6 +42,7 @@ public enum ChunkCompression
 public static class ChunkCompressionExtensions
 {
     /// <summary>適合性テストで言語間比較に使う識別子を返す</summary>
+    /// <exception cref="SpringNbtException">定義に無い値の場合（<see cref="ErrorCode.InvalidArgument"/>）</exception>
     public static string AsString(this ChunkCompression compression)
     {
         switch (compression)
@@ -57,8 +58,7 @@ public static class ChunkCompressionExtensions
             case ChunkCompression.Custom:
                 return "custom";
             default:
-                throw new ArgumentOutOfRangeException(
-                    nameof(compression), compression, "未知の ChunkCompression");
+                throw SpringNbtException.InvalidArgument($"未知の ChunkCompression: {(int)compression}");
         }
     }
 

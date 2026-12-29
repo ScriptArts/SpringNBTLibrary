@@ -3,6 +3,7 @@
 //! NBTの読み込みとリージョンのチャンクの展開で、同じ決まりを使う
 //!
 //! - 途中で尽きた入力、チェックサムの不一致、壊れたヘッダー、辞書を使うzlibは`MALFORMED_DATA`
+//! - ブロックの終わりの符号が無い符号表も、上限を超える前に見つかれば`MALFORMED_DATA`
 //! - gzipのメンバーの直後が`1f 8b 08`で始まり、残りが10バイト以上なら、次のメンバーとして続けてつなぐ
 //! - それ以外の余分なバイトはgzipでもzlibでも無視する
 //!
@@ -31,6 +32,13 @@ const FLAG_EXTRA: u8 = 0x04;
 const FLAG_NAME: u8 = 0x08;
 const FLAG_COMMENT: u8 = 0x10;
 const FLAG_RESERVED: u8 = 0xE0;
+
+/// ブロックの終わりを表す符号の番号
+const END_OF_BLOCK: u32 = 256;
+
+/// ブロックの先頭に、符号の長さの符号が並ぶ順
+const CODE_LENGTH_ORDER: [usize; 19] =
+    [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 
 /// gzipを展開する
 /// `max_size`が0以上なら、展開した合計がそれを超えた時点で`LIMIT_EXCEEDED`
@@ -108,6 +116,8 @@ fn inflate(
         produced += written;
 
         if max_size >= 0 && (start + produced) as u64 > max_size as u64 {
+            // 超えるまでに壊れたブロックがあれば、そちらを先に知らせる
+            check_block_headers(input, zlib_header, &mut output[start..])?;
             return Err(Error::limit_exceeded(format!(
                 "展開後のサイズが上限 {max_size} バイトを超えた"
             )));
@@ -127,6 +137,159 @@ fn inflate(
             }
             _ => return Err(Error::malformed("圧縮データを展開できない")),
         }
+    }
+}
+
+/// 上限を超えるまでに通るブロックの符号表に、終わりの符号があるかを調べる
+///
+/// ほかの言語が使うzlibは、終わりの符号が無い符号表を、展開する前に壊れたデータとする
+/// miniz_oxideはこれを調べず入力が尽きるまで展開を続けるので、上限があると先に超えてしまう
+/// ブロックの切れ目で止めながら同じ出力先へ展開し直し、ブロックの先頭を1つずつ調べる
+fn check_block_headers(input: &[u8], zlib_header: bool, output: &mut [u8]) -> Result<()> {
+    let mut flags = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF
+        | inflate_flags::TINFL_FLAG_STOP_ON_BLOCK_BOUNDARY;
+    // 次に調べるブロックの先頭の、ビット単位の位置
+    let mut header_bit = 0;
+
+    // zlibの最初のブロックは、2バイトのヘッダーのあとから始まる
+    if zlib_header {
+        flags |= inflate_flags::TINFL_FLAG_PARSE_ZLIB_HEADER;
+        header_bit = 16;
+    }
+
+    let mut decoder = Box::<DecompressorOxide>::default();
+    let mut consumed = 0;
+    let mut produced = 0;
+
+    // ブロックを1つ展開するたびに、次のブロックの先頭を調べる
+    loop {
+        if end_of_block_code_length(input, header_bit) == Some(0) {
+            return Err(Error::malformed("圧縮データの符号表に、ブロックの終わりの符号が無い"));
+        }
+
+        let (status, used, written) =
+            decompress(&mut decoder, &input[consumed..], output, produced, flags);
+        consumed += used;
+        produced += written;
+
+        // 次の切れ目に着かなければ、調べるブロックはもう無い
+        let boundary = match decoder.block_boundary_state() {
+            Some(boundary) if status == TINFLStatus::BlockBoundary => boundary,
+            _ => return Ok(()),
+        };
+        // 最後に読んだバイトの残りのビットは、次のブロックのもの
+        header_bit = (consumed * 8) - usize::from(boundary.num_bits);
+    }
+}
+
+/// `position`のビットから始まるブロックが持つ、終わりの符号の長さを返す
+///
+/// 符号表をブロックごとに持つのは、動的ハフマンのブロックだけである
+/// ほかの種類のブロックと、途中で尽きるなどで読めない場合は`None`を返し、展開の結果に任せる
+fn end_of_block_code_length(input: &[u8], position: usize) -> Option<u32> {
+    let mut bits = BitReader { data: input, position };
+    // 最後のブロックかどうかは使わない
+    bits.read(1)?;
+
+    // 2が動的ハフマン
+    if bits.read(2)? != 2 {
+        return None;
+    }
+
+    let literal_count = bits.read(5)? + 257;
+    // 距離の符号の数は使わない
+    bits.read(5)?;
+    let length_code_count = bits.read(4)? + 4;
+    let mut length_code_lengths = [0u32; 19];
+
+    // 符号の長さを読むための符号は、決まった順に3ビットずつ並ぶ
+    for &symbol in CODE_LENGTH_ORDER.iter().take(length_code_count as usize) {
+        length_code_lengths[symbol] = bits.read(3)?;
+    }
+
+    let mut counts = [0u32; 8];
+    let mut symbols = Vec::with_capacity(19);
+
+    // 符号は短い順に、同じ長さなら番号の順に割り当てる
+    for length in 1..8u32 {
+        for (symbol, &value) in length_code_lengths.iter().enumerate() {
+            // この長さの符号だけを集める
+            if value == length {
+                symbols.push(symbol as u32);
+                counts[length as usize] += 1;
+            }
+        }
+    }
+
+    let mut index = 0;
+    let mut previous = 0;
+
+    // 終わりの符号を含む並びまで、リテラルと長さの符号の長さを読む
+    while index <= END_OF_BLOCK {
+        if index >= literal_count {
+            return None;
+        }
+
+        let symbol = read_symbol(&mut bits, &counts, &symbols)?;
+        // 16以上は同じ長さの繰り返しを表す
+        let (length, repeat) = match symbol {
+            16 => (previous, 3 + bits.read(2)?),
+            17 => (0, 3 + bits.read(3)?),
+            18 => (0, 11 + bits.read(7)?),
+            _ => (symbol, 1),
+        };
+        index += repeat;
+        previous = length;
+    }
+
+    Some(previous)
+}
+
+/// 正準ハフマン符号を1つ読む
+fn read_symbol(bits: &mut BitReader<'_>, counts: &[u32; 8], symbols: &[u32]) -> Option<u32> {
+    let mut code = 0;
+    let mut first = 0;
+    let mut index = 0;
+
+    // 1ビットずつ足して、その長さの符号の範囲に入ったら決まる
+    for &count in counts.iter().skip(1) {
+        code |= bits.read(1)?;
+
+        // この長さの符号の範囲に入っていれば、番号が決まる
+        if let Some(offset) = code.checked_sub(first) {
+            if offset < count {
+                return symbols.get((index + offset) as usize).copied();
+            }
+        }
+
+        index += count;
+        first = (first + count) << 1;
+        code <<= 1;
+    }
+
+    None
+}
+
+/// deflateのビット列を、下位のビットから読む
+struct BitReader<'a> {
+    data: &'a [u8],
+    position: usize,
+}
+
+impl BitReader<'_> {
+    /// `count`ビットを読む
+    /// 入力が尽きたら`None`
+    fn read(&mut self, count: u32) -> Option<u32> {
+        let mut value = 0;
+
+        // 先に読んだビットが下位になる
+        for offset in 0..count {
+            let byte = self.data.get(self.position / 8)?;
+            value |= u32::from((byte >> (self.position % 8)) & 1) << offset;
+            self.position += 1;
+        }
+
+        Some(value)
     }
 }
 
@@ -230,4 +393,58 @@ fn check_gzip_trailer(data: &[u8], position: usize, output: &[u8]) -> Result<()>
 /// `position`から次のメンバーが始まるか
 fn starts_next_member(data: &[u8], position: usize) -> bool {
     data.len() - position >= GZIP_HEADER_LENGTH && data[position..position + 3] == [0x1F, 0x8B, 0x08]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
+
+    use super::*;
+
+    /// 偏りや繰り返しの違うデータを作る
+    fn sample(length: usize, kinds: u32) -> Vec<u8> {
+        let mut state = kinds;
+
+        (0..length)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                ((state >> 16) % kinds) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn 正しいストリームのブロックは壊れていると判定しない() {
+        let mut dynamic_blocks = 0;
+
+        // 文字の種類と長さと圧縮の強さを変えて、固定、動的、無圧縮のブロックを通す
+        for kinds in [1, 2, 7, 40, 256] {
+            for length in [0, 1, 100, 5000, 300_000] {
+                for level in [0, 1, 6, 9] {
+                    let data = sample(length, kinds);
+                    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::new(level));
+                    // 途中で閉じて、ブロックを複数にする
+                    encoder.write_all(&data[..length / 3]).unwrap();
+                    encoder.flush().unwrap();
+                    encoder.write_all(&data[length / 3..]).unwrap();
+                    let compressed = encoder.finish().unwrap();
+                    let mut output = vec![0; length];
+                    check_block_headers(&compressed, false, &mut output).unwrap();
+                    // 最後のブロックまで同じ内容に展開できている
+                    assert_eq!(data, output, "kinds={kinds} length={length} level={level}");
+
+                    // 先頭が動的ハフマンなら、終わりの符号の長さが読める
+                    if let Some(code_length) = end_of_block_code_length(&compressed, 0) {
+                        assert!(code_length >= 1, "kinds={kinds} length={length} level={level}");
+                        dynamic_blocks += 1;
+                    }
+                }
+            }
+        }
+
+        assert!(dynamic_blocks > 0);
+    }
 }

@@ -190,7 +190,7 @@ internal static class Decompression
                 // 配列がいっぱいになったら広げる
                 if (total == buffer.Length)
                 {
-                    buffer = Grow(buffer);
+                    buffer = Grow(buffer, maxSize);
                 }
 
                 int read = decoder.Read(buffer, total, buffer.Length - total);
@@ -215,14 +215,23 @@ internal static class Decompression
     }
 
     /// <summary>倍の大きさの配列を借りて中身を写し、元の配列は返却する</summary>
-    private static byte[] Grow(byte[] buffer)
+    /// <remarks>上限があれば、上限より1バイト大きい配列までしか広げない</remarks>
+    private static byte[] Grow(byte[] buffer, long maxSize)
     {
         if (buffer.Length >= Array.MaxLength)
         {
             throw SpringNbtException.LimitExceeded("展開後のサイズが1つの配列に持てる大きさを超えた");
         }
 
-        byte[] larger = ArrayPool<byte>.Shared.Rent((int)Math.Min((long)buffer.Length * 2, Array.MaxLength));
+        long size = Math.Min((long)buffer.Length * 2, Array.MaxLength);
+
+        // 超えたと分かるには、上限より1バイト多く読めれば足りる
+        if (maxSize >= 0)
+        {
+            size = Math.Min(size, maxSize + 1);
+        }
+
+        byte[] larger = ArrayPool<byte>.Shared.Rent((int)size);
         buffer.CopyTo(larger, 0);
         ArrayPool<byte>.Shared.Return(buffer);
         return larger;

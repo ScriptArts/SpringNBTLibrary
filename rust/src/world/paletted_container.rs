@@ -12,19 +12,19 @@
 use crate::error::{Error, ErrorCode, Result};
 use crate::nbt::tag::{NbtCompound, NbtList, NbtTag, TagType};
 
-use super::bit_storage::{check_bits, BitStorage};
+use super::bit_storage::{check_bits, same_content, BitStorage};
 
 /// `count`個の値を表すのに必要な最小ビット数
 /// 1なら0
 pub fn ceil_log2(count: usize) -> usize {
-    let mut bits = 0usize;
-
-    // 1を超える分だけシフトして数える
-    while (1usize << bits) < count {
-        bits += 1;
+    // 1以下はビットが要らない
+    if count <= 1 {
+        return 0;
     }
 
-    bits
+    // count - 1を表すのに必要なビット数が、切り上げた対数になる
+    // シフトで数えると、大きい値で桁があふれる
+    (usize::BITS - (count - 1).leading_zeros()) as usize
 }
 
 /// 異種リストの要素を包むCompoundか
@@ -55,7 +55,9 @@ pub(crate) fn unwrap_list_element(tag: &NbtTag) -> &NbtTag {
 /// 長さの合わないdataを読み、本来の幅へ詰め直した記憶域を返す
 ///
 /// 長さに合う幅のうち、パレットの長さを表せて、すべての添字がパレットに収まるものを探す
-/// そのような幅が1つに決まらなければ[`ErrorCode::MalformedData`]を返す
+/// そのような幅が2つ以上あっても、どれで読んでも中身が同じなら読む
+///
+/// そのような幅が無いか、幅によって中身が変わる場合は[`ErrorCode::MalformedData`]を返す
 fn recover_storage(
     data: Vec<i64>,
     bits: usize,
@@ -91,17 +93,19 @@ fn recover_storage(
         }
     }
 
-    match found.as_slice() {
-        [storage] => storage.resize(bits),
-        _ => Err(Error::new(
+    // 幅によって中身が変わると値を取り違えうるので、読まない
+    if !same_content(&found) {
+        return Err(Error::new(
             ErrorCode::MalformedData,
             format!(
-                "dataの長さ{}に合うビット幅が1つに決まらない（候補{}個、パレット{palette_length}要素）",
+                "dataの長さ{}に合うビット幅が無いか、幅によって中身が変わる（候補{}個、パレット{palette_length}要素）",
                 data.len(),
                 found.len()
             ),
-        )),
+        ));
     }
+
+    found[0].resize(bits)
 }
 
 /// パレットの要素をリストへ詰める
@@ -518,7 +522,7 @@ impl PalettedContainer {
         if index >= self.entry_count {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
-                format!("添字が範囲外: {index} (0..{})", self.entry_count - 1),
+                format!("添字が範囲外: {index} (エントリ数{})", self.entry_count),
             ));
         }
 

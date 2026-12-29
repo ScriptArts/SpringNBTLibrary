@@ -33,20 +33,26 @@ const EXPANSION_SLACK: i64 = 16;
 const INITIAL_EXPANSION: usize = 8;
 
 /// LZ4Blockの連結を展開する
-pub fn decompress(payload: &[u8]) -> Result<Vec<u8>> {
+/// 展開した合計が`max_size`バイトを超えるなら`LIMIT_EXCEEDED`
+pub fn decompress(payload: &[u8], max_size: usize) -> Result<Vec<u8>> {
     let mut output: Vec<u8> = Vec::new();
     let mut position = 0usize;
 
     // 入力を使い切るまでブロックを読み続ける
     while position < payload.len() {
-        position = decompress_block(payload, position, &mut output)?;
+        position = decompress_block(payload, position, &mut output, max_size)?;
     }
 
     Ok(output)
 }
 
 /// ブロックを1つ展開し、次のブロックの開始位置を返す
-fn decompress_block(payload: &[u8], position: usize, output: &mut Vec<u8>) -> Result<usize> {
+fn decompress_block(
+    payload: &[u8],
+    position: usize,
+    output: &mut Vec<u8>,
+    max_size: usize,
+) -> Result<usize> {
     if position + HEADER_LENGTH > payload.len() {
         return Err(Error::malformed(format!(
             "LZ4: ブロックヘッダが足りない（{} バイト）",
@@ -72,6 +78,13 @@ fn decompress_block(payload: &[u8], position: usize, output: &mut Vec<u8>) -> Re
     // 足すと桁あふれする値があるので、右辺から引いて比べる
     if compressed_length > payload.len() - body {
         return Err(Error::malformed("LZ4: ブロック本体が入力からはみ出している"));
+    }
+
+    // 宣言された長さが上限の残りを超えるブロックは、展開する前に打ち切る
+    if original_length > max_size - output.len() {
+        return Err(Error::limit_exceeded(format!(
+            "LZ4: 展開後のサイズが上限 {max_size} バイトを超えた"
+        )));
     }
 
     if method == METHOD_STORED {

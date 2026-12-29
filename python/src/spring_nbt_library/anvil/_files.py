@@ -1,14 +1,15 @@
-"""リージョンのファイルを安全に書き換えるための内部の関数
+"""ファイルを調べ、安全に書き換えるための内部の関数
 
 新しい内容は同じフォルダの一時ファイルに書いてディスクへ同期し、名前を本来の名前に変えて元のファイルを置き換える
 元のファイルを直接は書き換えないので、途中で失敗しても元の内容が残る
+名前を変えたあとはフォルダも同期し、電源が切れても置き換えが失われないようにする
 """
 
 from __future__ import annotations
 
 import os
 import stat
-from typing import List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from ..errors import ErrorCode, SpringNbtError
 
@@ -30,6 +31,36 @@ def file_exists(path: str) -> bool:
         raise SpringNbtError(ErrorCode.IO, "ファイルを調べられない: %s" % path) from error
 
     return True
+
+
+def is_directory(path: str) -> bool:
+    """リンクをたどった先がフォルダか
+
+    :raises SpringNbtError: 権限が無くて調べられない場合（IO）
+    """
+    return stat.S_ISDIR(_file_mode(path))
+
+
+def is_regular_file(path: str) -> bool:
+    """リンクをたどった先が通常のファイルか
+
+    :raises SpringNbtError: 権限が無くて調べられない場合（IO）
+    """
+    return stat.S_ISREG(_file_mode(path))
+
+
+def _file_mode(path: str) -> int:
+    """リンクをたどった先のst_modeを返す
+    そのパスに何も無いとみなせる場合は0
+    """
+    try:
+        return os.stat(path).st_mode
+    except PermissionError as error:
+        # 権限が無くて調べられない場合は、何も無い場合と区別する
+        raise SpringNbtError(ErrorCode.IO, "ファイルを調べられない: %s" % path) from error
+    except (OSError, ValueError):
+        # 途中がファイルの場合や、ファイル名にできない文字列の場合は、何も無いとみなす
+        return 0
 
 
 def resolve_link(path: str) -> str:
@@ -78,9 +109,46 @@ def remove_if_exists(path: str) -> None:
         return
 
 
-def replace_files(writes: List[Tuple[str, bytes]]) -> None:
-    """すべての内容を一時ファイルに書いてから、並びの順に置き換える
+def create_directories(path: str) -> None:
+    """フォルダを親ごと作り、新しく作ったフォルダがあれば、その親をディスクへ同期する"""
+    missing = []
+    current = path
 
+    # まだ無い階層を、下から順に調べる
+    while current != "" and not os.path.exists(current):
+        missing.append(current)
+        current = os.path.dirname(current)
+
+    os.makedirs(path, exist_ok=True)
+
+    # 上の階層から順に、作ったフォルダの名前を確定させる
+    for created in reversed(missing):
+        sync_directory(os.path.dirname(created) or ".")
+
+
+def sync_directory(path: str) -> None:
+    """フォルダをディスクへ同期し、中の名前の変更や追加が電源断で失われないようにする
+
+    フォルダの同期に対応しない環境（Windowsなど）やファイルシステムでは、何もせずに続ける
+    """
+    try:
+        descriptor = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        return
+    finally:
+        os.close(descriptor)
+
+
+def replace_files(writes: List[Tuple[str, bytes]],
+                  attributes_from: Optional[Dict[str, str]] = None) -> None:
+    """すべての内容を一時ファイルに書いてから、並びの順に置き換え、置いたフォルダを同期する
+
+    置き換え先がまだ無いファイルは、``attributes_from``にそのパスがあれば、対応するファイルから所有者と権限を引き継ぐ
     失敗した場合は、残った一時ファイルを消す
     """
     temporaries: List[Tuple[str, str]] = []
@@ -88,26 +156,38 @@ def replace_files(writes: List[Tuple[str, bytes]]) -> None:
     try:
         # すべて書き終えるまで、どのファイルも置き換えない
         for path, data in writes:
-            temporaries.append((_write_temporary(path, data), path))
+            source = path
+
+            # 置き換え先がまだ無ければ、指定されたファイルから引き継ぐ
+            if attributes_from is not None and path in attributes_from and not file_exists(path):
+                source = attributes_from[path]
+
+            temporaries.append((_write_temporary(path, data, source), path))
 
         # 書き終えた順に名前を本来の名前に変えて置き換える
         while temporaries:
             temporary, path = temporaries[0]
             os.replace(temporary, path)
             temporaries.pop(0)
+
+        # 名前の変更をすべて終えてから、置いたフォルダを1回ずつ同期する
+        for directory in dict.fromkeys(os.path.dirname(path) or "." for path, _ in writes):
+            sync_directory(directory)
     finally:
         # 置き換えに至らなかった一時ファイルを残さない
         for temporary, _ in temporaries:
             _discard(temporary)
 
 
-def _write_temporary(path: str, data: bytes) -> str:
-    """置き換え先と同じフォルダの一時ファイルへ書き、ディスクへ同期する"""
+def _write_temporary(path: str, data: bytes, source: str) -> str:
+    """置き換え先と同じフォルダの一時ファイルへ書き、ディスクへ同期する
+    sourceのファイルがあれば、その所有者と権限を引き継ぐ
+    """
     original = None
 
-    # 置き換える前のファイルがあれば、その所有者と権限を引き継ぐ
-    if file_exists(path):
-        original = os.stat(path)
+    # 引き継ぎ元のファイルがあれば、その所有者と権限を調べる
+    if file_exists(source):
+        original = os.stat(source)
 
     temporary = "%s.%s.tmp" % (path, os.urandom(4).hex())
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)

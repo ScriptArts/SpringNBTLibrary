@@ -84,6 +84,7 @@ public sealed class PalettedContainer
 
     /// <summary>
     /// NBTから読み込む
+    /// パレットの要素とdataの配列は複製して持つので、渡したNBTとは何も共有しない
     /// </summary>
     /// <exception cref="SpringNbtException">
     /// <paramref name="minBits"/>が1〜31の外の場合（<see cref="ErrorCode.InvalidArgument"/>）、
@@ -94,14 +95,21 @@ public sealed class PalettedContainer
     {
         PalettedContainer result = FromChunkNbt(nbt, entryCount, minBits, lenientBitStorage);
 
-        // 渡されたNBTの配列を後から書き換えられても変わらないよう、複製して持つ
+        // 渡されたNBTの配列やパレットの要素を後から書き換えられても変わらないよう、複製して持つ
         result.OwnData();
+
+        // パレットの要素を1つずつ複製に置き換える
+        for (int index = 0; index < result.palette.Count; index++)
+        {
+            result.palette[index] = result.palette[index].Copy();
+        }
+
         return result;
     }
 
     /// <summary>
     /// チャンクの読み込みで使う<see cref="FromNbt"/>
-    /// 読み込みを速くするため、dataの配列は書き換えるまでチャンクのNBTと共有する
+    /// 読み込みを速くするため、パレットの要素はチャンクのNBTと共有し、dataの配列も書き換えるまで共有する
     /// </summary>
     internal static PalettedContainer FromChunkNbt(
         NbtCompound nbt, int entryCount, int minBits, bool lenientBitStorage)
@@ -205,9 +213,12 @@ public sealed class PalettedContainer
     /// <summary>
     /// 長さの合わないdataを読み、本来の幅へ詰め直した記憶域を返す
     /// </summary>
-    /// <remarks>長さに合う幅のうち、パレットの長さを表せて、すべての添字がパレットに収まるものを探す</remarks>
+    /// <remarks>
+    /// 長さに合う幅のうち、パレットの長さを表せて、すべての添字がパレットに収まるものを探す
+    /// そのような幅が2つ以上あっても、どれで読んでも中身が同じなら読む
+    /// </remarks>
     /// <exception cref="SpringNbtException">
-    /// そのような幅が1つに決まらない場合（<see cref="ErrorCode.MalformedData"/>）
+    /// そのような幅が無いか、幅によって中身が変わる場合（<see cref="ErrorCode.MalformedData"/>）
     /// </exception>
     private static BitStorage RecoverStorage(
         long[] data, int bits, int entryCount, bool spanning, int paletteLength)
@@ -232,11 +243,11 @@ public sealed class PalettedContainer
             }
         }
 
-        // 候補が1つでなければ、値を取り違えうるので読まない
-        if (found.Count != 1)
+        // 幅によって中身が変わると値を取り違えうるので、読まない
+        if (found.Count == 0 || !BitStorage.HaveSameContent(found))
         {
             throw SpringNbtException.Malformed(
-                $"dataの長さ{data.Length}に合うビット幅が1つに決まらない（候補{found.Count}個、パレット{paletteLength}要素）");
+                $"dataの長さ{data.Length}に合うビット幅が無いか、幅によって中身が変わる（候補{found.Count}個、パレット{paletteLength}要素）");
         }
 
         return found[0].Resize(bits);
@@ -271,20 +282,25 @@ public sealed class PalettedContainer
     }
 
     /// <summary>NBTへ変換する</summary>
-    /// <remarks>dataの配列は複製して返す</remarks>
+    /// <remarks>パレットの要素とdataの配列は複製して返すので、コンテナとは何も共有しない</remarks>
     public NbtCompound ToNbt() => BuildNbt(true);
 
-    /// <summary>dataの配列を複製せずにNBTへ変換する
-    /// 次元の書き戻しで使う</summary>
+    /// <summary>パレットの要素とdataの配列を複製せずにNBTへ変換する
+    /// チャンクの書き戻しで使う</summary>
     internal NbtCompound ToNbtShared() => BuildNbt(false);
 
-    private NbtCompound BuildNbt(bool copyData)
+    private NbtCompound BuildNbt(bool detached)
     {
         NbtCompound result = new NbtCompound();
 
         // パレットの要素は読んだときのまま書き出す
         // 型が混ざっていれば、Minecraftと同じく包んでCompoundのリストにする
         NbtList paletteTag = PaletteToList(palette);
+        // 呼び出し側へ返すときは、要素を共有しない
+        if (detached)
+        {
+            paletteTag = (NbtList)paletteTag.Copy();
+        }
 
         // パレットが1要素ならdataは書かない
         // Minecraftと同じ振る舞い
@@ -294,7 +310,7 @@ public sealed class PalettedContainer
 
             // 呼び出し側へ返すときは、記憶域の配列を共有しない
             // 複製せずに渡すときは、次に書き換える前に複製する
-            if (copyData)
+            if (detached)
             {
                 data = (long[])data.Clone();
             }
@@ -567,7 +583,8 @@ public sealed class PalettedContainer
         int bits = 0;
 
         // 1を超える分だけシフトして数える
-        while ((1 << bits) < count)
+        // intでシフトすると2の30乗を超える個数で値が巡るので、longで比べる
+        while ((1L << bits) < count)
         {
             bits += 1;
         }

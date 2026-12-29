@@ -2,6 +2,7 @@ package io.github.scriptarts.springnbt.anvil;
 
 import io.github.scriptarts.springnbt.ErrorCode;
 import io.github.scriptarts.springnbt.SpringNbtException;
+import io.github.scriptarts.springnbt.internal.SafeFiles;
 import io.github.scriptarts.springnbt.nbt.NbtCompound;
 import java.io.IOException;
 import java.nio.file.DirectoryIteratorException;
@@ -29,8 +30,13 @@ import java.util.Set;
  * <p>{@link RegionFile}はファイル全体をメモリへ載せるため、キャッシュには{@link #maxCachedRegions()}件の上限がある
  * 上限を超えると、最も長く使われていないものから書き出して閉じる
  * 書き出せなかったリージョンは閉じずに残し、次に長く使われていないものを閉じる
+ * 前に書き出せなかったリージョンは、ほかに閉じられるものが無いときだけ試し直す
  * 1つも閉じられなければ、IOエラーになる
  * 大きなワールドを端から走査してもメモリを使い切らない
+ *
+ * <p>{@link #writeChunk}と{@link #deleteChunk}は、変更の無いリージョンを初めて変えるときに、ファイルを置き換えられるかを先に確かめる
+ * 置き換えられなければ、何も変えずにIOエラーになる
+ * ファイルが無く、変更もしていないリージョンは書き出さないので、空のファイルはできない
  *
  * <p>このため{@link #region(int, int)}が返した参照は、<b>別のリージョンへアクセスすると閉じられている場合がある</b>
  * 参照を保持せず、必要なたびに取得すること
@@ -122,7 +128,7 @@ public final class RegionFolder implements AutoCloseable {
                     "maxCachedRegions は 1 以上でなければならない: " + maxCachedRegions);
         }
 
-        boolean exists = RegionFiles.exists(directory);
+        boolean exists = SafeFiles.exists(directory);
 
         if (exists && !Files.isDirectory(directory)) {
             throw new SpringNbtException(ErrorCode.IO, "ディレクトリではない: " + directory);
@@ -157,7 +163,7 @@ public final class RegionFolder implements AutoCloseable {
         Set<RegionPos> positions = new HashSet<>();
 
         // フォルダがまだ無いなら、ファイルは1つも無い
-        if (RegionFiles.exists(directory)) {
+        if (SafeFiles.exists(directory)) {
             try (DirectoryStream<Path> stream = Files.newDirectoryStream(directory, "r.*.mca")) {
                 // r.X.Z.mcaとして解釈できるファイルだけを拾う
                 for (Path path : stream) {
@@ -208,7 +214,7 @@ public final class RegionFolder implements AutoCloseable {
         Path path = directory.resolve(position.fileName());
 
         // 読み取り専用では、存在しないリージョンは「チャンクが無い」としてnullを返す
-        if (mode == RegionFileMode.READ_ONLY && !RegionFiles.exists(path)) {
+        if (mode == RegionFileMode.READ_ONLY && !SafeFiles.exists(path)) {
             return null;
         }
 
@@ -230,14 +236,20 @@ public final class RegionFolder implements AutoCloseable {
 
     /**
      * 新しく1件開けるよう、上限を下回るまで古いものを閉じる
+     * 前に書き出せなかったリージョンは後回しにする
+     * 容量不足などのとき、別のリージョンを開くたびに同じ書き出しを試し直さないようにするため
      * 閉じられないリージョンは残し、1つも閉じられなければ最初のエラーを投げる
      */
     private void evictUntilBelowLimit() {
         SpringNbtException firstError = null;
 
-        // いちばん長く使っていないものから順に試す
         // 閉じたものはキャッシュから外すので、並びを写してからたどる
-        for (RegionPos position : new ArrayList<>(recentlyUsed)) {
+        List<RegionPos> candidates = new ArrayList<>(recentlyUsed);
+        // 安定な並べ替えなので、それぞれの中では長く使っていない順のまま、書き出せなかったものが後ろに回る
+        candidates.sort(Comparator.comparing(position -> cache.get(position).writeFailed()));
+
+        // 先頭から順に試す
+        for (RegionPos position : candidates) {
             // 上限を下回れば、残りは開いたままにする
             if (cache.size() < maxCachedRegions) {
                 return;
@@ -320,6 +332,8 @@ public final class RegionFolder implements AutoCloseable {
                     "読み取り専用のフォルダには書き込めない: " + directory);
         }
 
+        // 書けないリージョンには、変更を持たせない
+        file.ensureReplaceableBeforeChange();
         file.writeChunk(chunkX, chunkZ, tag);
     }
 
@@ -335,6 +349,11 @@ public final class RegionFolder implements AutoCloseable {
 
         if (file == null) {
             return false;
+        }
+
+        // 消すチャンクがあるときだけ、リージョンが変わるので確かめる
+        if (file.hasChunk(chunkX, chunkZ)) {
+            file.ensureReplaceableBeforeChange();
         }
 
         return file.deleteChunk(chunkX, chunkZ);
@@ -364,6 +383,7 @@ public final class RegionFolder implements AutoCloseable {
 
     /**
      * 開いている全リージョンの変更を書き出す
+     * ファイルが無く、変更もしていないリージョンは書き出さない
      *
      * <p>1つ失敗しても残りをすべて試し、最初のエラーを返す
      */
@@ -373,8 +393,15 @@ public final class RegionFolder implements AutoCloseable {
 
         // 使われていない順に、開いているリージョンをすべて書き出す
         for (RegionPos position : recentlyUsed) {
+            RegionFile file = cache.get(position);
+
+            // 開いただけのリージョンから、空のファイルを作らない
+            if (file.isUntouched()) {
+                continue;
+            }
+
             try {
-                cache.get(position).flush();
+                file.flush();
             } catch (SpringNbtException error) {
                 // 残りを書き出してから、最初のエラーを知らせる
                 if (firstError == null) {
@@ -433,7 +460,7 @@ public final class RegionFolder implements AutoCloseable {
         ensureOpen();
         RegionPos position = new ChunkPos(chunkX, chunkZ).region();
 
-        if (!cache.containsKey(position) && !RegionFiles.exists(directory.resolve(position.fileName()))) {
+        if (!cache.containsKey(position) && !SafeFiles.exists(directory.resolve(position.fileName()))) {
             return null;
         }
 

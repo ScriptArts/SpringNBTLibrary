@@ -182,7 +182,7 @@ fn reorder_block_states(root: &mut NbtCompound) {
     reordered.set("data", container.get("data").unwrap().clone());
     reordered.set_int("extra", 7);
     section.set("block_states", NbtTag::Compound(reordered));
-    sections.remove_at(0);
+    sections.remove_at(0).unwrap();
     sections.insert(0, NbtTag::Compound(section)).unwrap();
     root.set("sections", NbtTag::List(sections));
 }
@@ -513,10 +513,21 @@ fn 壊れた文字列はinvalid_argument() {
 
 #[test]
 fn 必要なlong数は跨ぎなしで求まる() {
-    assert_eq!(256, BitStorage::long_count(4, 4096));
-    assert_eq!(342, BitStorage::long_count(5, 4096));
-    assert_eq!(1, BitStorage::long_count(1, 64));
-    assert_eq!(7, BitStorage::long_count(6, 64));
+    assert_eq!(256, BitStorage::long_count(4, 4096).unwrap());
+    assert_eq!(342, BitStorage::long_count(5, 4096).unwrap());
+    assert_eq!(1, BitStorage::long_count(1, 64).unwrap());
+    assert_eq!(7, BitStorage::long_count(6, 64).unwrap());
+    // 要素数が大きくても、long数は整数に収まる
+    assert_eq!(usize::MAX / 64 + 1, BitStorage::long_count(1, usize::MAX).unwrap());
+}
+
+#[test]
+fn long_countは範囲外のビット幅ならinvalid_argument() {
+    // 1〜31の外の幅はすべて断る
+    for bits in [0, 32, 64, 65, usize::MAX] {
+        let error = BitStorage::long_count(bits, 4096).unwrap_err();
+        assert_code(ErrorCode::InvalidArgument, error);
+    }
 }
 
 #[test]
@@ -599,6 +610,26 @@ fn bit_storageの範囲外の添字はinvalid_argument() {
     }
 }
 
+#[test]
+fn 確保できない要素数のbit_storageはinvalid_argument() {
+    // 最も狭い幅と最も広い幅で確かめる
+    for bits in [1, 31] {
+        // 異常終了せず、エラーが返る
+        match BitStorage::create(bits, usize::MAX) {
+            Ok(_) => panic!("作れてしまった"),
+            Err(error) => assert_code(ErrorCode::InvalidArgument, error),
+        }
+    }
+}
+
+#[test]
+fn 要素数が0のbit_storageの添字はinvalid_argument() {
+    let mut storage = BitStorage::create(4, 0).unwrap();
+
+    assert_code(ErrorCode::InvalidArgument, storage.get(0).unwrap_err());
+    assert_code(ErrorCode::InvalidArgument, storage.set(0, 1).unwrap_err());
+}
+
 // ---------------------------------------------------------------------------
 // PalettedContainer
 // ---------------------------------------------------------------------------
@@ -610,6 +641,27 @@ fn 必要ビット数はceil_log2() {
     assert_eq!(2, ceil_log2(4));
     assert_eq!(3, ceil_log2(5));
     assert_eq!(5, ceil_log2(17));
+}
+
+#[test]
+fn どんな個数でもceil_log2は値を返す() {
+    assert_eq!(0, ceil_log2(0));
+    assert_eq!(usize::BITS as usize - 1, ceil_log2(1 << (usize::BITS - 1)));
+    assert_eq!(usize::BITS as usize, ceil_log2((1 << (usize::BITS - 1)) + 1));
+    assert_eq!(usize::BITS as usize, ceil_log2(usize::MAX));
+}
+
+#[test]
+fn 要素数が0や確保できないコンテナの操作はinvalid_argument() {
+    let air = block_entry("minecraft:air");
+    let mut empty = PalettedContainer::filled(air.clone(), 0, 4);
+    assert_code(ErrorCode::InvalidArgument, empty.get(0).unwrap_err());
+    assert_code(ErrorCode::InvalidArgument, empty.set(0, air.clone()).unwrap_err());
+
+    // 2種類目を書くと記憶域が要るが、確保できない
+    let mut huge = PalettedContainer::filled(air, usize::MAX, 4);
+    let error = huge.set(0, block_entry("minecraft:stone")).unwrap_err();
+    assert_code(ErrorCode::InvalidArgument, error);
 }
 
 #[test]
@@ -930,7 +982,7 @@ fn 読んだときに無かったdataはライブラリの並びで先に置く(
     let mut container = section.get_compound("block_states").unwrap().clone();
     container.set_int("extra", 7);
     section.set("block_states", NbtTag::Compound(container));
-    sections.remove_at(0);
+    sections.remove_at(0).unwrap();
     sections.insert(0, NbtTag::Compound(section)).unwrap();
     root.set("sections", NbtTag::List(sections));
     let before = chunk_bytes(&root);
@@ -3028,4 +3080,47 @@ fn marks_the_chunk_as_modified() {
 
     chunk.clear_heightmaps().unwrap();
     assert!(chunk.is_modified());
+}
+
+/// 石で埋めたセクションを1つ持つチャンクのNBTに、付随データを1つ足したもの
+fn chunk_with_entity(x_pos: i32, z_pos: i32, entity_x: i32, entity_z: i32) -> NbtCompound {
+    let mut stone = NbtCompound::new();
+    stone.set_string("Name", "minecraft:stone");
+    let mut palette = NbtList::with_element_type(TagType::Compound);
+    palette.push(NbtTag::Compound(stone)).unwrap();
+    let mut block_states = NbtCompound::new();
+    block_states.set("palette", NbtTag::List(palette));
+    let mut section = NbtCompound::new();
+    section.set_byte("Y", 0);
+    section.set("block_states", NbtTag::Compound(block_states));
+    let mut sections = NbtList::with_element_type(TagType::Compound);
+    sections.push(NbtTag::Compound(section)).unwrap();
+
+    let mut entity = NbtCompound::new();
+    entity.set_int("x", entity_x);
+    entity.set_int("y", 0);
+    entity.set_int("z", entity_z);
+    let mut entities = NbtList::with_element_type(TagType::Compound);
+    entities.push(NbtTag::Compound(entity)).unwrap();
+
+    let mut root = NbtCompound::new();
+    root.set_int("DataVersion", 3955);
+    root.set_int("xPos", x_pos);
+    root.set_int("zPos", z_pos);
+    root.set("sections", NbtTag::List(sections));
+    root.set("block_entities", NbtTag::List(entities));
+    root
+}
+
+#[test]
+fn チャンク座標が大きくてもset_blockでき_別の座標の付随データは消さない() {
+    // xPosとzPosの16倍をi32で折り返すと、(-16, 0)になる
+    let nbt = chunk_with_entity(i32::MAX, i32::MIN, -16, 0);
+    let mut chunk = Chunk::from_nbt(nbt, &ChunkReadOptions::default()).unwrap();
+
+    chunk.set_block(0, 0, 0, "minecraft:dirt").unwrap();
+
+    let written = chunk.to_nbt(&ChunkWriteOptions::default()).unwrap();
+    assert_eq!(1, written.get_list("block_entities").unwrap().len());
+    assert_eq!("minecraft:dirt", chunk.get_block(0, 0, 0).unwrap().unwrap().name());
 }
