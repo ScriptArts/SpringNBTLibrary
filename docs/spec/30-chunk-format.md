@@ -2,8 +2,8 @@
 
 `.mca`内に格納されるチャンク1つ分のNBT構造。ここから先は形式依存である。
 本書は**1.13の正式版（DataVersion 1519）以降の形式**を対象とする。
-1〜5章は26.3で導入された形式（DataVersion 5006以降。7章の世代C5）を説明し、記述はJava版26.3（DataVersion 5023）の実データで確認した。
-それより前の世代との違いは7章にまとめる。
+1〜5章は26.3で導入された形式（DataVersion 5006〜5115。7章の世代C5）を説明し、記述はJava版26.3（DataVersion 5023）の実データで確認した。
+ほかの世代との違いは7章にまとめる。26.4以降の形式（世代C6）は7.6で説明する。
 
 前提: [20 Anvilリージョン形式](20-anvil-region.md) / [31 パレット付きコンテナ](31-paletted-container.md)
 
@@ -72,8 +72,8 @@
 
 `Y`が`yPos - 1`や最上段+1になっている光源専用セクションが存在しうる。
 光源専用セクションは`block_states`を持たないため、ブロックAPIでは空セクションとして扱う。
-（26.3の実ワールドでは観測されず、全セクションが`block_states`と`biomes`を持っていた。
-ただし将来や他の生成条件で現れうるため、`block_states`の有無は必ず確認する。）
+26.3の実ワールドでは全セクションが`block_states`と`biomes`を持っていたが、26.4.1で生成したワールドには光源専用セクションがあった（→ 7.6）。
+`block_states`の有無は必ず確認する。
 
 `BlockLight` / `SkyLight`は必要なセクションにしか無い。
 実データでは83,544セクションのうち`BlockLight`が5,016、`SkyLight`が4,209だった。
@@ -176,6 +176,8 @@ NBTレイヤの`NbtList`は包みを扱わない。
 block index = (y & 15) * 256 + (z & 15) * 16 + (x & 15)
 biome index = ((y & 15) / 4) * 16 + ((z & 15) / 4) * 4 + ((x & 15) / 4)
 ```
+
+26.4以降の形式ではバイオームの添字もblock indexと同じ式で求める（→ 7.6）。
 
 `& 15`により、負の座標でも正しくセクション内の相対値になる。
 セクションの選択は`sectionY = y >> 4`（算術右シフト）で行う。
@@ -320,13 +322,13 @@ Xはチャンク内で連続するので、同じセクションに続けてア�
 
 対応の判定はワールドの形式で行う。Minecraftのバージョン番号は条件にしない。
 
-チャンクの形式は5つの世代に分かれる（→ 7章）。
+チャンクの形式は6つの世代に分かれる（→ 7章）。
 本ライブラリは1.13の正式版（DataVersion `1519`）以降の世代を、読んだときの形式のまま読み書きする。
 新しいバージョンのチャンクも、形式が変わらない限り、いちばん新しい世代でそのまま読み書きできる。
 
 ```
 MIN_SUPPORTED_DATA_VERSION = 1519   扱える形式の下限（1.13）
-TARGET_DATA_VERSION        = 5023   動作を確かめたバージョン（26.3）
+TARGET_DATA_VERSION        = 5141   動作を確かめたバージョン（26.4.1）
 ```
 
 - 読み込み時、チャンク自身の`DataVersion`が`1519`**以上なら何もしない**
@@ -353,15 +355,16 @@ TARGET_DATA_VERSION        = 5023   動作を確かめたバージョン（26.3�
 
 ### 7.1 世代の表
 
-チャンクの形式は`DataVersion`で次の5つの世代に分かれる。境界の値はMinecraftが形式を変えたDataVersionである。
+チャンクの形式は`DataVersion`で次の6つの世代に分かれる。境界の値はMinecraftが形式を変えたDataVersionである。
 
 | 世代 | DataVersion | バージョン | 本体 | セクションのブロック | ビット詰め | バイオーム |
 |---|---|---|---|---|---|---|
 | C1 | `1519`〜`2202` | 1.13〜1.14.x | `Level`の中 | `Palette` / `BlockStates` | 値が64bitの境目をまたぐ | `Level.Biomes`の`int[256]`（列ごと） |
 | C2 | `2203`〜`2528` | 1.15〜1.15.2 | `Level`の中 | `Palette` / `BlockStates` | 値が64bitの境目をまたぐ | `Level.Biomes`の`int[1024]`（4×4×4ブロックごと） |
 | C3 | `2529`〜`2843` | 1.16〜1.17.x | `Level`の中 | `Palette` / `BlockStates` | またがない | `Level.Biomes`の`int[1024]`（4×4×4ブロックごと） |
-| C4 | `2844`〜`5005` | 1.18〜26.2 | ルート | `block_states`。パレットの要素は`{Name, Properties}` | またがない | セクションの`biomes` |
-| C5 | `5006`以降 | 26.3以降 | ルート | `block_states`。パレットの要素は文字列か`{id, properties}`（→ 2.1） | またがない | セクションの`biomes` |
+| C4 | `2844`〜`5005` | 1.18〜26.2 | ルート | `block_states`。パレットの要素は`{Name, Properties}` | またがない | セクションの`biomes`（4×4×4ブロックごと） |
+| C5 | `5006`〜`5115` | 26.3 | ルート | `block_states`。パレットの要素は文字列か`{id, properties}`（→ 2.1） | またがない | セクションの`biomes`（4×4×4ブロックごと） |
+| C6 | `5116`以降 | 26.4以降 | ルート | C5と同じ | またがない | セクションの`biomes`（1ブロックごと。→ 7.6） |
 
 ビット詰めの2つの方式は[31](31-paletted-container.md)で定める。
 
@@ -373,7 +376,7 @@ TARGET_DATA_VERSION        = 5023   動作を確かめたバージョン（26.3�
 ワールドから読むときは`WorldOpenOptions.format_data_version`がこれに優先する（→ [40 5章](40-world-layout.md#5-261より前の構成)）。
 
 - 指定できる値は`1519`以上。それ未満は`INVALID_ARGUMENT`
-- 選んだ世代とチャンクの構造が合わなければ、推測で読み進めずにエラーにする。`Level`の有無が合わなければ`MALFORMED_DATA`、パレットの要素の型が合わなければ`UNEXPECTED_TAG_TYPE`か`MALFORMED_DATA`
+- 選んだ世代とチャンクの構造が合わなければ、推測で読み進めずにエラーにする。`Level`の有無か生成段階のキー（→ 7.6）が合わなければ`MALFORMED_DATA`、パレットの要素の型が合わなければ`UNEXPECTED_TAG_TYPE`か`MALFORMED_DATA`
 - チャンク自身の`DataVersion`が`1519`未満なら、指定があってもどの世代でも解釈しない（→ 7.4）
 
 `Chunk.format_data_version`は世代を選ぶのに使ったDataVersionを返す。
@@ -387,6 +390,7 @@ TARGET_DATA_VERSION        = 5023   動作を確かめたバージョン（26.3�
 | `2529` | ビット詰めが値をまたがなくなる | 2230 | 2567 |
 | `2844` | `Level`が無くなる | 2730 | 2860 |
 | `5006` | パレットの要素が文字列か`{id, properties}`になる | 4903 | 5023 |
+| `5116` | バイオームが1ブロックごとになり、生成段階のキーが`status`になる | 5023 | 5141 |
 
 ### 7.2 1.18〜26.2の形式（C4）
 
@@ -489,3 +493,48 @@ TARGET_DATA_VERSION        = 5023   動作を確かめたバージョン（26.3�
 `set_block`は、パレットに同じ`BlockState`を表す要素があればその要素を使う。
 要素はチャンクの世代の形式で`BlockState`へ直してから比べるので、キーの並びが違う要素（実ワールドには`{Properties, Name}`の順のものがある）も同じ状態として見つかる。
 新しく足す要素はチャンクの世代の形式で書く。
+
+### 7.6 26.4以降の形式（C6）
+
+チャンクの構造は1〜5章と同じで、次の点が違う。違いはMinecraft 26.4.1のコードと、26.4.1で生成したワールド（4,095チャンク）で確かめた。
+
+| 箇所 | 26.3まで | 26.4以降 |
+|---|---|---|
+| 生成段階のキー | `Status` | `status` |
+| セクションの`biomes` | 4×4×4ブロックごとに64エントリ | 1ブロックごとに4096エントリ。添字はブロックと同じ`y*256 + z*16 + x` |
+| セクションの`noise_biomes` | 無い | 4×4×4ブロックごとに64エントリ。生成途中のチャンクと、変換した直後のチャンク（後述）が持つ |
+| 生成段階の値 | `minecraft:biomes` | 前の段階として`minecraft:noise_biomes`が増えた |
+| 生成をやり直すチャンクの情報 | `below_zero_retrogen` | `retrogen` |
+
+- `get_biome` / `set_biome`は`biomes`を1ブロック単位で読み書きする
+- `status`と`is_fully_generated`は`status`のキーを読む。生成済みとみなす値は`full`のまま変わらない。変換した直後のチャンクも生成済みとみなす（後述）
+- `noise_biomes`は解釈せず、読んだまま残す。`retrogen`も書き換えない
+
+実データで`noise_biomes`を持っていたのは、`minecraft:noise_biomes`と`minecraft:terrain`のチャンクだけだった。
+ジ・エンドには`block_states`と`biomes`を持たず`SkyLight`だけを持つセクションが7個あった。
+
+**変換した直後のチャンク**
+
+Minecraftは26.3までのチャンクを26.4の形式へ変換するとき、`biomes`を`noise_biomes`へ移し、生成段階を`minecraft:noise_biomes`へ戻す。
+1ブロックごとの`biomes`はそのチャンクを読み込んだときに`noise_biomes`から計算する。
+「ワールドを最適化」は変換した結果をそのまま保存するので、変換前に生成済みだったチャンクは次の形で残る。
+
+```
+status: "minecraft:noise_biomes"
+retrogen: { target_status: "minecraft:full", statuses_to_rerun: ["minecraft:biomes"] }
+```
+
+ブロックは変換前のまま完成しているので、次の条件をすべて満たすチャンクは`is_fully_generated`が真を返す。
+
+- `retrogen.target_status`が`full`
+- `retrogen.statuses_to_rerun`が`biomes`だけ
+
+セクションには`biomes`が無いので、`get_biome`は`None`、`set_biome`は`INVALID_ARGUMENT`になる。
+
+**生成段階のキーの検査**
+
+バイオームが1種類だけのセクションは`data`を持たないので、`biomes`を見てもC5とC6を区別できない。
+C6のチャンクをC5として読むと、`set_biome`のあとに64エントリぶんの`data`を書き、Minecraftはそのチャンクを読めなくなる。
+
+これを防ぐため、選んだ世代の生成段階のキーが無く、ほかの世代のキーがあるチャンクは`MALFORMED_DATA`にする。
+どちらのキーも無いチャンクはそのまま読む。

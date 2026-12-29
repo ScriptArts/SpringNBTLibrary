@@ -3,18 +3,18 @@
 対応しているかどうかはワールドの形式で判定しています。Minecraftのバージョン番号は条件にしません。
 
 1.13以降のワールドを、**読んだときの形式のまま**読み書きします。バージョン間の変換はしません。
-1.12.2で作ったワールドを26.3の形式に直す、といった使い方はできません。
+1.12.2で作ったワールドを26.4の形式に直す、といった使い方はできません。
 
 ```
 MIN_SUPPORTED_DATA_VERSION = 1519   扱える形式の下限（1.13）
-TARGET_DATA_VERSION        = 5023   動作を確かめたバージョン（26.3）
+TARGET_DATA_VERSION        = 5141   動作を確かめたバージョン（26.4.1）
 ```
 
 ---
 
 ## 1. 形式の世代
 
-チャンクの形式はDataVersionで次の5つの世代に分かれます。
+チャンクの形式はDataVersionで次の6つの世代に分かれます。
 
 | 世代 | DataVersion | バージョン | 主な違い |
 |---|---|---|---|
@@ -22,7 +22,8 @@ TARGET_DATA_VERSION        = 5023   動作を確かめたバージョン（26.3�
 | C2 | 2203〜2528 | 1.15〜1.15.2 | バイオームが4×4×4ブロックごとの数値のIDになる |
 | C3 | 2529〜2843 | 1.16〜1.17.x | ビット詰めの値が境目をまたがなくなる |
 | C4 | 2844〜5005 | 1.18〜26.2 | `Level`が無くなる。バイオームが名前のパレットになる。パレットの要素は`{Name, Properties}` |
-| C5 | 5006以降 | 26.3以降 | パレットの要素が文字列か`{id, properties}`になる |
+| C5 | 5006〜5115 | 26.3 | パレットの要素が文字列か`{id, properties}`になる |
+| C6 | 5116以降 | 26.4以降 | バイオームが1ブロックごとになる。生成段階のキーが`Status`から`status`になる |
 
 ワールドのフォルダの構成と`level.dat`の中身も、1.21.xまで（L1）と26.1以降（L2）の2つの世代に分かれます（[04](04-world-and-level-dat.md#1-26xのディレクトリ構成)）。
 
@@ -44,7 +45,7 @@ TARGET_DATA_VERSION        = 5023   動作を確かめたバージョン（26.3�
 形式が同じなら読めるので、知らせる必要がありません。新しいDataVersionのチャンクはいちばん新しい世代で読みます。
 
 ```csharp
-// DataVersion 5100のチャンク（対象より新しい）
+// DataVersion 5200のチャンク（対象より新しい）
 Chunk chunk = Chunk.FromNbt(nbt);   // 警告なしで読める
 ```
 
@@ -85,7 +86,7 @@ chunk.FormatDataVersion;   // 2586
 ワールドを開くときに`WorldOpenOptions.FormatDataVersion`を指定すると、フォルダの構成と、そのワールドから読むすべてのチャンクに効きます。
 
 - 指定できるのは1519以上の値です。それより小さい値は`INVALID_ARGUMENT`になります
-- 選んだ世代とチャンクの構造が合わなければ、エラーになります。合わない形式のまま読み進めることはしません
+- 選んだ世代とチャンクの構造が合わなければ、エラーになります。合わない形式のまま読み進めることはしません。生成段階のキー（`Status`か`status`）が世代と違うチャンクも`MALFORMED_DATA`になります
 - 指定しても、1.13より前のチャンクを解釈させることはできません。下限との比較には常にチャンク自身の`DataVersion`を使います
 
 ### NBTレイヤはバージョンに依存しない
@@ -127,6 +128,7 @@ chunk.ToNbt(options);   // 読んだNBTのまま、1343で書き出される
 古いワールドを新しいバージョンで使いたいときは、Minecraftでワールドを開いて公式のアップグレードを済ませてください。
 ただし、ワールドを開いただけでは読み込まれたチャンクしか新しい形式になりません。
 すべてのチャンクを変換するには、ワールドの編集画面にある「ワールドを最適化」を使います。
+26.4以降へ変換した直後のチャンクには、バイオームがまだありません（[05](05-blocks-and-biomes.md#264へ変換した直後のチャンク)）。
 
 ---
 
@@ -137,7 +139,7 @@ chunk.ToNbt(options);   // 読んだNBTのまま、1343で書き出される
 | メソッド | 使えない世代 | 代わり |
 |---|---|---|
 | `GetBiome` / `SetBiome` | 1.17まで（C1〜C3） | `GetBiomeId` / `SetBiomeId`（[05](05-blocks-and-biomes.md#117までのバイオームid)） |
-| `GetBiomeId` / `SetBiomeId` | 1.18以降（C4・C5） | `GetBiome` / `SetBiome` |
+| `GetBiomeId` / `SetBiomeId` | 1.18以降（C4〜C6） | `GetBiome` / `SetBiome` |
 | `InvalidateLighting` | `isLightOn`を持たない1.17までのチャンク | 無い |
 | `LevelData.SpawnDimension` | 1.21.xまでの`level.dat`（L1） | 無い |
 
@@ -147,7 +149,7 @@ chunk.ToNbt(options);   // 読んだNBTのまま、1343で書き出される
 
 ```csharp
 Console.WriteLine(SpringNbt.MinSupportedDataVersion);   // 1519
-Console.WriteLine(SpringNbt.TargetDataVersion);         // 5023
+Console.WriteLine(SpringNbt.TargetDataVersion);         // 5141
 ```
 
 | 言語 | 下限 | 検証済み |

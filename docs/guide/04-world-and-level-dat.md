@@ -44,7 +44,7 @@
 | `playerdata/` | `players/data/` |
 | `level.dat`にゲームルール等を同梱 | `data/minecraft/*.dat`へ分離 |
 
-この構成は[実際の26.2と26.3のワールドを走査して確かめました](../spec/40-world-layout.md)。
+この構成は[実際の26.2、26.3、26.4.1のワールドを走査して確かめました](../spec/40-world-layout.md)。
 
 ### 1.21.xまでの構成
 
@@ -69,8 +69,8 @@
 using MinecraftWorld world = MinecraftWorld.Open(worldPath);
 
 Console.WriteLine(world.Level.LevelName);
-Console.WriteLine(world.Level.VersionName);      // 26.3
-Console.WriteLine(world.Level.DataVersion);      // 5023
+Console.WriteLine(world.Level.VersionName);      // 26.4.1
+Console.WriteLine(world.Level.DataVersion);      // 5141
 ```
 
 既定は読み取り専用です。書き込むには明示的に許可します。
@@ -93,8 +93,8 @@ using MinecraftWorld world = MinecraftWorld.Open(worldPath, options);
 LevelData level = world.Level;
 
 level.LevelName;         // ワールド名
-level.DataVersion;       // 5023
-level.VersionName;       // "26.3"
+level.DataVersion;       // 5141
+level.VersionName;       // "26.4.1"
 level.Time;              // 経過tick
 level.GameType;          // 0=サバイバル 1=クリエイティブ 2=アドベンチャー 3=スペクテイター
 level.SpawnPos;          // [x, y, z]
