@@ -174,7 +174,8 @@ class WorldLayout:
 
                     return os.path.join(world_directory, relative)
 
-        return os.path.join(world_directory, "dimensions", namespace, path)
+        # IDの区切りは"/"なので、OSの区切りに直してつなげる
+        return os.path.join(world_directory, "dimensions", namespace, *path.split("/"))
 
     def has_dimension(self, world_directory: str, dimension_id: str) -> bool:
         """次元が存在するか"""

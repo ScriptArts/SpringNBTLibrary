@@ -15,6 +15,7 @@ import {
   lstatSync,
   openSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   statSync,
   Stats,
@@ -119,12 +120,13 @@ export function resolveLink(path: string): string {
 
     const link = readlinkSync(current);
 
-    // 相対パスのリンクは、リンクのあるディレクトリからたどる
-    // ".."を含むリンクを文字列の上で縮めないよう、そのままつなげる
+    // 相対パスのリンクは、リンクのある実際のディレクトリからたどる
+    // Windowsはパスの".."を文字列の上で縮めるので、先にディレクトリのリンクをたどっておく
+    // ほかのOSのために、".."を含むリンクは縮めずにそのままつなげる
     if (isAbsolute(link)) {
       current = link;
     } else {
-      current = `${dirname(current)}/${link}`;
+      current = `${realpathSync(dirname(current))}/${link}`;
     }
   }
 

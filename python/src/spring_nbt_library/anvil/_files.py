@@ -39,7 +39,10 @@ def resolve_link(path: str) -> str:
         if not os.path.islink(path):
             return path
 
-        path = os.path.join(os.path.dirname(path), os.readlink(path))
+        # 相対パスのリンクは、リンクのある実際のディレクトリからたどる
+        # Windowsはパスの".."を文字列の上で縮めるので、先にディレクトリのリンクをたどっておく
+        directory = os.path.realpath(os.path.dirname(path))
+        path = os.path.join(directory, os.readlink(path))
 
     raise SpringNbtError(ErrorCode.IO, "シンボリックリンクをたどれない: %s" % path)
 

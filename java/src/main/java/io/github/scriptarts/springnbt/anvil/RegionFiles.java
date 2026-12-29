@@ -68,7 +68,10 @@ final class RegionFiles {
                 return current;
             }
 
-            current = current.resolveSibling(Files.readSymbolicLink(current));
+            // 相対パスのリンクは、リンクのある実際のディレクトリからたどる
+            // Windowsはパスの".."を文字列の上で縮めるので、先にディレクトリのリンクをたどっておく
+            Path directory = current.toAbsolutePath().getParent().toRealPath();
+            current = directory.resolve(Files.readSymbolicLink(current));
         }
 
         throw new SpringNbtException(ErrorCode.IO, "シンボリックリンクをたどれない: " + path);

@@ -610,6 +610,15 @@ def can_write(path: str) -> bool:
         return False
 
 
+def can_read(path: str) -> bool:
+    """読み込み用に開けるかを調べる"""
+    try:
+        with open(path, "rb"):
+            return True
+    except OSError:
+        return False
+
+
 def can_create_in(directory: str) -> bool:
     """ディレクトリにファイルを作れるかを調べる"""
     probe = os.path.join(directory, "probe")
@@ -1207,7 +1216,8 @@ def test_folder_requires_a_directory(work):
 def test_unreadable_external_file_is_an_io_error(work):
     path = make_region(work)
     external = os.path.join(work, "c.0.0.mcc")
-    chmod_or_skip(external, 0o000, lambda: not can_write(external))
+    # Windowsでは権限を外しても読めるので、読めなくなったことを確かめる
+    chmod_or_skip(external, 0o000, lambda: not can_read(external))
 
     with RegionFile.open(path) as region:
         assert_io_error(lambda: region.read_chunk_raw(0, 0))

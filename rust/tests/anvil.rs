@@ -1334,6 +1334,59 @@ fn region_file_name_must_match_exactly() {
 // 権限とシンボリックリンク
 // ---------------------------------------------------------------------------
 
+/// シンボリックリンクを作る
+/// 作れない環境ではfalseを返す
+#[cfg(unix)]
+fn try_symlink(target: &str, link: &Path, _directory: bool) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+/// シンボリックリンクを作る
+/// 作れない環境ではfalseを返す
+#[cfg(windows)]
+fn try_symlink(target: &str, link: &Path, directory: bool) -> bool {
+    // Windowsでは、フォルダへのリンクは作り方が違う
+    if directory {
+        return std::os::windows::fs::symlink_dir(target, link).is_ok();
+    }
+
+    std::os::windows::fs::symlink_file(target, link).is_ok()
+}
+
+#[test]
+fn relative_link_inside_a_linked_directory_is_followed() {
+    let work = WorkDir::new("linked-directory");
+    let region_directory = work.join("real").join("region");
+    let store = work.join("real").join("store");
+    std::fs::create_dir_all(&region_directory).unwrap();
+    std::fs::create_dir(&store).unwrap();
+    let target = store.join("data.mca");
+    std::fs::write(&target, []).unwrap();
+
+    // ディレクトリのリンクの中に、相対パスで".."を含むリンクを置く
+    let separator = std::path::MAIN_SEPARATOR_STR;
+    let file_link = ["..", "store", "data.mca"].join(separator);
+    let directory_link = ["real", "region"].join(separator);
+
+    // リンクを作れない環境では確かめられない
+    if !try_symlink(&file_link, &region_directory.join("r.0.0.mca"), false)
+        || !try_symlink(&directory_link, &work.join("link"), true)
+    {
+        return;
+    }
+
+    let path = work.join("link").join("r.0.0.mca");
+    let mut region = open_write(&path);
+    region.write_chunk(1, 0, &sample_chunk(1, 0), ChunkCompression::Zlib).unwrap();
+    region.close().unwrap();
+
+    // OSがたどるのと同じファイルを置き換える
+    assert_eq!(3 * SECTOR_SIZE as u64, file_len(&target));
+    assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+    assert_eq!(vec!["data.mca"], names(&store));
+    assert_eq!(vec!["link", "real"], names(&work.path));
+}
+
 #[cfg(unix)]
 mod unix {
     use super::*;
@@ -1534,33 +1587,6 @@ mod unix {
 
         assert!(std::fs::symlink_metadata(&external).unwrap().file_type().is_symlink());
         assert_eq!(external_bytes(10), std::fs::read(&target).unwrap());
-    }
-
-    #[test]
-    fn relative_link_inside_a_linked_directory_is_followed() {
-        let work = WorkDir::new("linked-directory");
-        let region_directory = work.join("real").join("region");
-        let store = work.join("real").join("store");
-        std::fs::create_dir_all(&region_directory).unwrap();
-        std::fs::create_dir(&store).unwrap();
-        let target = store.join("data.mca");
-        std::fs::write(&target, []).unwrap();
-
-        // ディレクトリのリンクの中に、相対パスで".."を含むリンクを置く
-        let link = region_directory.join("r.0.0.mca");
-        std::os::unix::fs::symlink("../store/data.mca", &link).unwrap();
-        std::os::unix::fs::symlink("real/region", work.join("link")).unwrap();
-
-        let path = work.join("link").join("r.0.0.mca");
-        let mut region = open_write(&path);
-        region.write_chunk(1, 0, &sample_chunk(1, 0), ChunkCompression::Zlib).unwrap();
-        region.close().unwrap();
-
-        // OSがたどるのと同じファイルを置き換える
-        assert_eq!(3 * SECTOR_SIZE as u64, file_len(&target));
-        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
-        assert_eq!(vec!["data.mca"], names(&store));
-        assert_eq!(vec!["link", "real"], names(&work.path));
     }
 
     #[test]

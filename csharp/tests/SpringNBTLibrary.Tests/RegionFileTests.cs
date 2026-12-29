@@ -859,6 +859,12 @@ public class RegionFileTests : IDisposable
     [Fact]
     public void FlushReplacesFilesInsteadOfRewritingThem()
     {
+        // Windowsでは、ほかで開いているファイルを置き換えられない
+        if (OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
         string path = MakeRegion(workDirectory);
         string external = Path.Combine(workDirectory, "c.0.0.mcc");
         byte[] oldRegion = File.ReadAllBytes(path);
@@ -880,6 +886,34 @@ public class RegionFileTests : IDisposable
 
         Assert.Equal(ExternalBytes(5), File.ReadAllBytes(external));
         Assert.Equal(new[] { "c.0.0.mcc", "r.0.0.mca" }, Names(workDirectory));
+    }
+
+    [Fact]
+    public void FlushFailsWhileTheFileIsOpenOnWindowsAndCanBeRetried()
+    {
+        // ほかのOSでは、開いているファイルも置き換えられる
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string path = MakeRegion(workDirectory);
+        List<string> before = Snapshot(workDirectory);
+        RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite);
+        region.WriteChunk(2, 0, SampleChunk(2, 0));
+
+        // ほかで開いているあいだは置き換えられず、何も変わらない
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            AssertIo(region.Flush);
+            Assert.Equal(before, Snapshot(workDirectory));
+        }
+
+        // 閉じられたら、もう一度書き出せる
+        region.Close();
+
+        using RegionFile reopened = RegionFile.Open(path);
+        Assert.True(reopened.HasChunk(2, 0));
     }
 
     [Fact]

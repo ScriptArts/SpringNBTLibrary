@@ -51,11 +51,14 @@ pub(super) fn resolve_link(path: &Path) -> Result<PathBuf> {
 
         let link = std::fs::read_link(&current)?;
 
-        // 相対パスのリンクは、リンクのあるディレクトリからたどる
-        current = match current.parent() {
-            Some(parent) => parent.join(link),
-            None => link,
+        // 相対パスのリンクは、リンクのある実際のディレクトリからたどる
+        // Windowsはパスの".."を文字列の上で縮めるので、先にディレクトリのリンクをたどっておく
+        let parent = match current.parent() {
+            Some(value) if !value.as_os_str().is_empty() => value,
+            // 名前だけのパスは、今のディレクトリにある
+            _ => Path::new("."),
         };
+        current = std::fs::canonicalize(parent)?.join(link);
     }
 
     Err(Error::new(
