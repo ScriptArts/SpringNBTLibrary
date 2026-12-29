@@ -1,5 +1,6 @@
 //! Anvilのリージョンファイル（.mca）の読み書き
 
+mod files;
 pub mod folder;
 mod lz4;
 pub mod region;

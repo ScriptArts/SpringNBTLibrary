@@ -5,19 +5,22 @@
 //! 実データのリージョンは数MB程度で、この方が「触っていないチャンクのバイト配置をそのまま保つ」ことを保証しやすい
 //! 開いて何も変えずに[`RegionFile::flush`]すると、バイト単位で元と同じファイルになる
 //! ただし空のファイルは、8KiBのヘッダだけのファイルになる
+//!
+//! 書き込みと削除は[`RegionFile::flush`]までメモリに置く
+//! 書き出すファイルは一時ファイルに書いてから置き換えるので、途中で失敗しても元のファイルが残る
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use flate2::read::{GzDecoder, ZlibDecoder};
 use flate2::write::{GzEncoder, ZlibEncoder};
 use flate2::Compression as FlateLevel;
 
 use crate::error::{Error, ErrorCode, Result};
-use super::lz4;
+use super::{files, lz4};
+use crate::nbt::inflate;
 use crate::nbt::tag::NbtCompound;
 use crate::nbt::{read_bytes, write_bytes, Compression, NamedTag, NbtReadOptions, NbtWriteOptions};
 
@@ -135,6 +138,8 @@ impl RegionPos {
 
     /// `r.X.Z.mca`形式のファイル名から座標を得る
     /// 解釈できなければ`None`
+    ///
+    /// 読んだ座標から[`RegionPos::file_name`]で作り直した名前が、入力と同じものだけを受け付ける
     pub fn from_file_name(file_name: &str) -> Option<RegionPos> {
         let parts: Vec<&str> = file_name.split('.').collect();
 
@@ -153,7 +158,14 @@ impl RegionPos {
             Err(_) => return None,
         };
 
-        Some(RegionPos { x, z })
+        let position = RegionPos { x, z };
+
+        // +1や007のような別の書き方は受け付けない
+        if position.file_name() != file_name {
+            return None;
+        }
+
+        Some(position)
     }
 }
 
@@ -232,6 +244,9 @@ pub struct RegionFile {
     /// 開いたときにファイルがまだ無かったか
     /// 無ければ、変更が無くても書き出すときに作る
     missing_on_disk: bool,
+    /// まだ書き出していない`.mcc`の変更
+    /// 添字ごとに、書く内容か、削除を表す`None`を持つ
+    pending_external: BTreeMap<usize, Option<Vec<u8>>>,
 }
 
 impl RegionFile {
@@ -257,7 +272,7 @@ impl RegionFile {
             }
         };
 
-        let exists = path.exists();
+        let exists = files::exists(path)?;
 
         let data = if exists {
             match std::fs::read(path) {
@@ -298,6 +313,7 @@ impl RegionFile {
             dirty: false,
             closed: false,
             missing_on_disk: !exists,
+            pending_external: BTreeMap::new(),
         };
 
         region.parse_header()?;
@@ -546,7 +562,8 @@ impl RegionFile {
             ));
         }
 
-        if 4 + (length as usize) > self.sector_counts[index] * SECTOR_SIZE {
+        // 4を足すと桁あふれする値があるので、右辺から引いて比べる
+        if length as usize > (self.sector_counts[index] * SECTOR_SIZE) - 4 {
             return Err(Error::new(
                 ErrorCode::MalformedData,
                 format!("チャンク ({chunk_x}, {chunk_z}) の length が確保セクタ数を超えている"),
@@ -557,6 +574,12 @@ impl RegionFile {
         let compression = ChunkCompression::from_id(scheme_byte & 0x7F)?;
 
         if external {
+            // まだ書き出していない内容があれば、ディスクの.mccより先に使う
+            if let Some(Some(pending)) = self.pending_external.get(&index) {
+                let data = pending.clone();
+                return Ok(Some(RawChunk { compression, data, external: true }));
+            }
+
             // 最上位ビットが立っている場合、本体はc.X.Z.mccにある
             let payload = self.read_external_file(chunk_x, chunk_z)?;
             return Ok(Some(RawChunk { compression, data: payload, external: true }));
@@ -607,11 +630,9 @@ impl RegionFile {
 
         if use_external {
             // 255セクタ（約1MiB）に収まらないチャンクは外部ファイルへ退避し、リージョンには目印だけ残す
-            self.write_external_file(chunk_x, chunk_z, &raw.data)?;
             payload = Vec::new();
             scheme_byte = raw.compression.id() | 0x80;
         } else {
-            self.delete_external_file(chunk_x, chunk_z)?;
             payload = raw.data.clone();
             scheme_byte = raw.compression.id();
         }
@@ -637,6 +658,14 @@ impl RegionFile {
         self.data[position + 4] = scheme_byte;
         self.data[position + 5..position + 5 + payload.len()].copy_from_slice(&payload);
 
+        // .mccは書き出すまで触らない
+        // 内部に収まる場合は、残っている.mccを書き出すときに消す
+        if use_external {
+            self.pending_external.insert(index, Some(raw.data.clone()));
+        } else {
+            self.pending_external.insert(index, None);
+        }
+
         self.offsets[index] = start;
         self.sector_counts[index] = needed;
         self.timestamps[index] = current_unix_seconds();
@@ -656,7 +685,7 @@ impl RegionFile {
             return Ok(false);
         }
 
-        self.delete_external_file(chunk_x, chunk_z)?;
+        self.pending_external.insert(index, None);
         self.offsets[index] = 0;
         self.sector_counts[index] = 0;
         self.timestamps[index] = 0;
@@ -800,6 +829,11 @@ impl RegionFile {
 
     /// 変更をファイルへ書き出す
     /// 開いてから変更が無く、ファイルが既にあれば何もしない
+    ///
+    /// 新しい内容は一時ファイルに書いて同期してから、`.mcc`、`.mca`の順に置き換え、最後に要らない`.mcc`を消す
+    ///
+    /// 書き出せない場合は[`ErrorCode::Io`]を返す
+    /// 変更はメモリに残るので、もう一度呼べば書き出せる
     pub fn flush(&mut self) -> Result<()> {
         self.ensure_open()?;
 
@@ -817,18 +851,63 @@ impl RegionFile {
         // 読み書きで開いたフォルダがまだ無ければ、書き出す前に作る
         self.ensure_directory()?;
 
-        match std::fs::write(&self.path, &self.data) {
-            Ok(()) => {
-                self.dirty = false;
-                self.missing_on_disk = false;
-                Ok(())
-            }
-            Err(error) => Err(Error::with_source(
+        self.save().map_err(|error| {
+            Error::with_source(
                 ErrorCode::Io,
                 format!("ファイルへ書けない: {}", self.path.display()),
                 error,
-            )),
+            )
+        })?;
+
+        self.pending_external.clear();
+        self.dirty = false;
+        self.missing_on_disk = false;
+        Ok(())
+    }
+
+    /// `.mcc`と`.mca`を置き換えてから、要らない`.mcc`を消す
+    fn save(&self) -> Result<()> {
+        let mut writes: Vec<(PathBuf, &[u8])> = Vec::new();
+        let mut removals = Vec::new();
+
+        // 何かを変える前に、置き換えるファイルと消すファイルをすべて調べる
+        for (&index, data) in &self.pending_external {
+            let external = self.external_path(
+                (self.region_x * 32) + (index % 32) as i32,
+                (self.region_z * 32) + (index / 32) as i32,
+            );
+
+            match data {
+                None => {
+                    files::ensure_removable(&external)?;
+                    removals.push(external);
+                }
+                Some(bytes) => {
+                    let target = files::resolve_link(&external)?;
+                    files::ensure_replaceable(&target)?;
+                    writes.push((target, bytes.as_slice()));
+                }
+            }
         }
+
+        let region_target = files::resolve_link(&self.path)?;
+        files::ensure_replaceable(&region_target)?;
+        // .mccを先に置き換え、.mcaを最後にする
+        writes.push((region_target, self.data.as_slice()));
+        files::replace(&writes)?;
+
+        // 新しい.mcaから参照されなくなった.mccを消す
+        for external in removals {
+            files::remove_if_exists(&external)?;
+        }
+
+        Ok(())
+    }
+
+    /// チャンクが1つでもあるか
+    /// 閉じたあとでも調べられる
+    pub(super) fn has_any_chunk(&self) -> bool {
+        self.sector_counts.iter().any(|&count| count > 0)
     }
 
     /// 現在の内容をバイト列として組み立てる
@@ -886,14 +965,16 @@ impl RegionFile {
     fn read_external_file(&self, chunk_x: i32, chunk_z: i32) -> Result<Vec<u8>> {
         let external = self.external_path(chunk_x, chunk_z);
 
-        if !external.exists() {
-            return Err(Error::new(
-                ErrorCode::MalformedData,
-                format!("外部チャンクファイルが無い: {}", external.display()),
-            ));
-        }
-
         std::fs::read(&external).map_err(|error| {
+            // ファイルが無いのはデータの誤り、それ以外は入出力の失敗
+            if error.kind() == std::io::ErrorKind::NotFound {
+                return Error::with_source(
+                    ErrorCode::MalformedData,
+                    format!("外部チャンクファイルが無い: {}", external.display()),
+                    error,
+                );
+            }
+
             Error::with_source(
                 ErrorCode::Io,
                 format!("外部チャンクファイルを読めない: {}", external.display()),
@@ -912,37 +993,6 @@ impl RegionFile {
                 error,
             )
         })
-    }
-
-    fn write_external_file(&self, chunk_x: i32, chunk_z: i32, payload: &[u8]) -> Result<()> {
-        let external = self.external_path(chunk_x, chunk_z);
-        // 読み書きで開いたフォルダがまだ無ければ、書き出す前に作る
-        self.ensure_directory()?;
-
-        std::fs::write(&external, payload).map_err(|error| {
-            Error::with_source(
-                ErrorCode::Io,
-                format!("外部チャンクファイルへ書けない: {}", external.display()),
-                error,
-            )
-        })
-    }
-
-    fn delete_external_file(&self, chunk_x: i32, chunk_z: i32) -> Result<()> {
-        let external = self.external_path(chunk_x, chunk_z);
-
-        // 縮んで内部へ戻ったチャンクの残骸を消す
-        if external.exists() {
-            return std::fs::remove_file(&external).map_err(|error| {
-                Error::with_source(
-                    ErrorCode::Io,
-                    format!("外部チャンクファイルを削除できない: {}", external.display()),
-                    error,
-                )
-            });
-        }
-
-        Ok(())
     }
 }
 
@@ -965,18 +1015,9 @@ fn current_unix_seconds() -> i32 {
 fn decompress_chunk(raw: &RawChunk) -> Result<Vec<u8>> {
     match raw.compression {
         ChunkCompression::None => Ok(raw.data.clone()),
-        ChunkCompression::Gzip => {
-            let mut decoder = GzDecoder::new(raw.data.as_slice());
-            let mut plain = Vec::new();
-            read_all(&mut decoder, &mut plain)?;
-            Ok(plain)
-        }
-        ChunkCompression::Zlib => {
-            let mut decoder = ZlibDecoder::new(raw.data.as_slice());
-            let mut plain = Vec::new();
-            read_all(&mut decoder, &mut plain)?;
-            Ok(plain)
-        }
+        // gzipとzlibはNBTの読み込みと同じ決まりで展開する
+        ChunkCompression::Gzip => inflate::gunzip(&raw.data, -1),
+        ChunkCompression::Zlib => inflate::unzlib(&raw.data, -1),
         // LZ4は読み込みのみ対応
         ChunkCompression::Lz4 => lz4::decompress(&raw.data),
         other => Err(Error::new(
@@ -985,17 +1026,6 @@ fn decompress_chunk(raw: &RawChunk) -> Result<Vec<u8>> {
                 "{} 圧縮のチャンクは扱えない。生バイトAPI (read_chunk_raw) を使うこと",
                 other.as_str()
             ),
-        )),
-    }
-}
-
-fn read_all(source: &mut impl Read, destination: &mut Vec<u8>) -> Result<()> {
-    match source.read_to_end(destination) {
-        Ok(_) => Ok(()),
-        Err(error) => Err(Error::with_source(
-            ErrorCode::MalformedData,
-            "チャンクの圧縮データを展開できない",
-            error,
         )),
     }
 }

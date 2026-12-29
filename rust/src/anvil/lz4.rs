@@ -20,7 +20,17 @@ const METHOD_STORED: u8 = 0x10;
 const METHOD_COMPRESSED: u8 = 0x20;
 
 /// マッチの最小長
-const MIN_MATCH: usize = 4;
+const MIN_MATCH: u64 = 4;
+
+/// 圧縮後の1バイトから作れるバイト数の上限
+const MAX_EXPANSION: i64 = 255;
+
+/// 展開後の長さの上限を計算するときに足す余裕
+const EXPANSION_SLACK: i64 = 16;
+
+/// 展開先を最初に確保する大きさの目安
+/// 圧縮後の長さに対する倍率で、足りなければ伸ばす
+const INITIAL_EXPANSION: usize = 8;
 
 /// LZ4Blockの連結を展開する
 pub fn decompress(payload: &[u8]) -> Result<Vec<u8>> {
@@ -59,7 +69,8 @@ fn decompress_block(payload: &[u8], position: usize, output: &mut Vec<u8>) -> Re
     let compressed_length = compressed_length as usize;
     let original_length = original_length as usize;
 
-    if body + compressed_length > payload.len() {
+    // 足すと桁あふれする値があるので、右辺から引いて比べる
+    if compressed_length > payload.len() - body {
         return Err(Error::malformed("LZ4: ブロック本体が入力からはみ出している"));
     }
 
@@ -94,28 +105,36 @@ fn validate_lengths(compressed_length: i32, original_length: i32) -> Result<()> 
         return Err(Error::malformed("LZ4: ブロックの長さが片方だけ 0"));
     }
 
+    // 圧縮後の長さから作れる量を超える宣言は、展開する前に弾く
+    if original_length as i64 > (compressed_length as i64 * MAX_EXPANSION) + EXPANSION_SLACK {
+        return Err(Error::malformed(format!(
+            "LZ4: 展開後の長さが大きすぎる: {original_length}"
+        )));
+    }
+
     Ok(())
 }
 
 /// 素のLZ4ブロックを展開する
 fn decompress_raw_block(source: &[u8], original_length: usize) -> Result<Vec<u8>> {
-    let mut output: Vec<u8> = vec![0; original_length];
+    // 宣言された長さではなく実際にある入力の長さから見積もり、展開しながら伸ばす
+    let capacity = original_length.min(source.len().saturating_mul(INITIAL_EXPANSION));
+    let mut output: Vec<u8> = Vec::with_capacity(capacity);
     let mut input = 0usize;
-    let mut written = 0usize;
 
     // シーケンスを順に読む
     while input < source.len() {
         let token = source[input];
         input += 1;
 
-        let mut literal_length = (token >> 4) as usize;
+        let mut literal_length = (token >> 4) as u64;
 
         // 15なら追加バイトで長さが続く
         if literal_length == 15 {
             literal_length += read_length(source, &mut input)?;
         }
 
-        written = copy_literals(source, &mut input, &mut output, written, literal_length)?;
+        copy_literals(source, &mut input, &mut output, original_length, literal_length)?;
 
         // リテラルを出し切って入力が尽きたら、そこで終わり
         if input >= source.len() {
@@ -129,23 +148,24 @@ fn decompress_raw_block(source: &[u8], original_length: usize) -> Result<Vec<u8>
         let offset = (source[input] as usize) | ((source[input + 1] as usize) << 8);
         input += 2;
 
-        if offset == 0 || offset > written {
+        if offset == 0 || offset > output.len() {
             return Err(Error::malformed(format!("LZ4: マッチのオフセットが不正: {offset}")));
         }
 
-        let mut match_length = (token & 0x0F) as usize + MIN_MATCH;
+        let mut match_length = (token & 0x0F) as u64 + MIN_MATCH;
 
         // 下位4ビットが15なら追加バイトで長さが続く
         if (token & 0x0F) == 15 {
             match_length += read_length(source, &mut input)?;
         }
 
-        written = copy_match(&mut output, written, offset, match_length)?;
+        copy_match(&mut output, original_length, offset, match_length)?;
     }
 
-    if written != original_length {
+    if output.len() != original_length {
         return Err(Error::malformed(format!(
-            "LZ4: 展開後の長さが合わない（{written} と {original_length}）"
+            "LZ4: 展開後の長さが合わない（{} と {original_length}）",
+            output.len()
         )));
     }
 
@@ -153,8 +173,9 @@ fn decompress_raw_block(source: &[u8], original_length: usize) -> Result<Vec<u8>
 }
 
 /// 255が続く形式の追加長さを読む
-fn read_length(source: &[u8], input: &mut usize) -> Result<usize> {
-    let mut total = 0usize;
+fn read_length(source: &[u8], input: &mut usize) -> Result<u64> {
+    // 合計はi32を超えることがあるので、64ビットで数える
+    let mut total = 0u64;
 
     // 255未満のバイトが出るまで足し続ける
     loop {
@@ -164,7 +185,7 @@ fn read_length(source: &[u8], input: &mut usize) -> Result<usize> {
 
         let value = source[*input];
         *input += 1;
-        total += value as usize;
+        total += value as u64;
 
         if value != 255 {
             return Ok(total);
@@ -172,41 +193,49 @@ fn read_length(source: &[u8], input: &mut usize) -> Result<usize> {
     }
 }
 
-/// リテラルをそのまま出力へ写し、書き込み済みの長さを返す
+/// リテラルをそのまま出力へ写す
 fn copy_literals(
     source: &[u8],
     input: &mut usize,
-    output: &mut [u8],
-    written: usize,
-    length: usize,
-) -> Result<usize> {
-    if *input + length > source.len() {
+    output: &mut Vec<u8>,
+    limit: usize,
+    length: u64,
+) -> Result<()> {
+    if length > (source.len() - *input) as u64 {
         return Err(Error::malformed("LZ4: リテラルが入力からはみ出している"));
     }
 
-    if written + length > output.len() {
+    if length > (limit - output.len()) as u64 {
         return Err(Error::malformed("LZ4: 展開後の長さを超えた"));
     }
 
-    output[written..written + length].copy_from_slice(&source[*input..*input + length]);
+    let length = length as usize;
+    output.extend_from_slice(&source[*input..*input + length]);
     *input += length;
-    Ok(written + length)
+    Ok(())
 }
 
-/// 出力済みのバイト列からマッチを写し、書き込み済みの長さを返す
-fn copy_match(output: &mut [u8], written: usize, offset: usize, length: usize) -> Result<usize> {
-    if written + length > output.len() {
+/// 出力済みのバイト列からマッチを写す
+fn copy_match(output: &mut Vec<u8>, limit: usize, offset: usize, length: u64) -> Result<()> {
+    if length > (limit - output.len()) as u64 {
         return Err(Error::malformed("LZ4: 展開後の長さを超えた"));
     }
 
-    let from = written - offset;
+    let from = output.len() - offset;
+    let length = length as usize;
 
-    // コピー元と先は重なりうるので1バイトずつ写す
-    for index in 0..length {
-        output[written + index] = output[from + index];
+    // コピー元と先が重ならなければ、まとめて写せる
+    if offset >= length {
+        output.extend_from_within(from..from + length);
+        return Ok(());
     }
 
-    Ok(written + length)
+    // コピー元と先が重なるので1バイトずつ写す
+    for index in 0..length {
+        output.push(output[from + index]);
+    }
+
+    Ok(())
 }
 
 /// リトルエンディアンのi32を読む

@@ -3,9 +3,11 @@
 ``region/``、``entities/``、``poi/``のいずれかを表す
 開いたリージョンファイルはキャッシュし、:meth:`RegionFolder.close`でまとめて閉じる
 チャンク座標からリージョンを解決するので、利用側はリージョンの存在を意識しなくてよい
+ファイルの無いリージョンは読むだけでは開かず、ファイルもフォルダも作らない
 
 :class:`RegionFile`はファイル全体をメモリへ載せるため、キャッシュには``max_cached_regions``件の上限がある
 上限を超えると、最も長く使われていないものから書き出して閉じる
+書き出せなかったリージョンは閉じずに残し、IOエラーになる
 大きなワールドを端から走査してもメモリを使い切らない
 
 このため:meth:`RegionFolder.region`が返した参照は、**別のリージョンへアクセスすると閉じられている場合がある**
@@ -16,10 +18,11 @@ from __future__ import annotations
 
 import os
 from collections import OrderedDict
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 from ..errors import ErrorCode, SpringNbtError
 from ..nbt import NbtCompound
+from ._files import file_exists
 from .region import ChunkPos, RegionFile, RegionFileMode, RegionPos
 
 __all__ = ["DEFAULT_MAX_CACHED_REGIONS", "RegionFolder"]
@@ -56,13 +59,19 @@ class RegionFolder:
              max_cached_regions: int = DEFAULT_MAX_CACHED_REGIONS) -> "RegionFolder":
         """リージョンフォルダを開く
 
-        :raises SpringNbtError: 読み取り専用でディレクトリが存在しない場合、または上限が1未満の場合
+        :raises SpringNbtError: 読み取り専用でディレクトリが存在しない場合、
+            ディレクトリでないパスを渡した場合、または上限が1未満の場合
         """
         if max_cached_regions < 1:
             raise SpringNbtError.invalid_argument(
                 "max_cached_regions は 1 以上でなければならない: %d" % max_cached_regions)
 
-        if not os.path.isdir(directory) and mode == RegionFileMode.READ_ONLY:
+        exists = file_exists(directory)
+
+        if exists and not os.path.isdir(directory):
+            raise SpringNbtError(ErrorCode.IO, "ディレクトリではない: %s" % directory)
+
+        if not exists and mode == RegionFileMode.READ_ONLY:
             raise SpringNbtError(
                 ErrorCode.IO, "リージョンフォルダが存在しない: %s" % directory)
 
@@ -75,25 +84,36 @@ class RegionFolder:
         self.close()
 
     def region_positions(self) -> List[RegionPos]:
-        """このフォルダに存在するリージョンの座標を返す"""
+        """このフォルダに存在するリージョンの座標を返す
+        まだファイルの無いリージョンも、チャンクがあれば含める
+        """
         self._ensure_open()
+        found = set()
 
-        if not os.path.isdir(self.directory):
-            return []
-
-        found = []
-
-        # r.X.Z.mcaとして解釈できるファイルだけを拾う
-        for name in os.listdir(self.directory):
-            position = RegionPos.from_file_name(name)
+        # フォルダがまだ無いなら、ファイルは1つも無い
+        if file_exists(self.directory):
+            try:
+                names = os.listdir(self.directory)
+            except OSError as error:
+                raise SpringNbtError(
+                    ErrorCode.IO, "リージョンフォルダを走査できない: %s" % self.directory) from error
 
             # r.X.Z.mcaとして解釈できるファイルだけを拾う
-            if position is not None:
-                found.append(position)
+            for name in names:
+                position = RegionPos.from_file_name(name)
+
+                # リージョンの名前でないファイルは無視する
+                if position is not None:
+                    found.add(position)
+
+        # まだ書き出していない新しいリージョンは、キャッシュから拾う
+        for position, file in self._cache.items():
+            # チャンクの無いリージョンは、ファイルが無ければ含めない
+            if file._has_any_chunk():
+                found.add(position)
 
         # 走査順がファイルシステム依存にならないよう、座標で並べる
-        found.sort(key=lambda position: (position.z, position.x))
-        return found
+        return sorted(found, key=lambda position: (position.z, position.x))
 
     def region(self, region_x: int, region_z: int) -> Optional[RegionFile]:
         """リージョンファイルを取得する
@@ -111,7 +131,7 @@ class RegionFolder:
         path = os.path.join(self.directory, position.file_name())
 
         # 読み取り専用では、存在しないリージョンは「チャンクが無い」としてNoneを返す
-        if not os.path.exists(path) and self._mode == RegionFileMode.READ_ONLY:
+        if self._mode == RegionFileMode.READ_ONLY and not file_exists(path):
             return None
 
         # 開く前に空きを作る
@@ -126,14 +146,15 @@ class RegionFolder:
         """新しく1件開けるよう、上限を下回るまで古いものを閉じる"""
         # 上限に達している間、いちばん長く使っていないものから閉じる
         while len(self._cache) >= self.max_cached_regions:
-            _, oldest = self._cache.popitem(last=False)
+            position = next(iter(self._cache))
             # 閉じる前に必ず書き出す
-            # 捨てると変更が失われる
-            oldest.close()
+            # 書き出せなければ例外が出るので、キャッシュに残したままになる
+            self._cache[position].close()
+            del self._cache[position]
 
     def has_chunk(self, chunk_x: int, chunk_z: int) -> bool:
         """チャンクが存在するか"""
-        file = self._region_for(chunk_x, chunk_z)
+        file = self._existing_region_for(chunk_x, chunk_z)
 
         if file is None:
             return False
@@ -144,7 +165,7 @@ class RegionFolder:
         """チャンクをNBTとして読む
         存在しなければNone
         """
-        file = self._region_for(chunk_x, chunk_z)
+        file = self._existing_region_for(chunk_x, chunk_z)
 
         if file is None:
             return None
@@ -165,7 +186,7 @@ class RegionFolder:
         """チャンクを削除する
         削除できたらTrue
         """
-        file = self._region_for(chunk_x, chunk_z)
+        file = self._existing_region_for(chunk_x, chunk_z)
 
         if file is None:
             return False
@@ -188,24 +209,69 @@ class RegionFolder:
         return result
 
     def flush(self) -> None:
-        """開いている全リージョンの変更を書き出す"""
+        """開いている全リージョンの変更を書き出す
+
+        1つ失敗しても残りをすべて試し、最初のエラーを返す
+        """
         self._ensure_open()
+        first_error = None
 
         # 開いているリージョンをすべて書き出す
         for file in self._cache.values():
-            file.flush()
+            try:
+                file.flush()
+            except SpringNbtError as error:
+                # 残りを書き出してから、最初のエラーを知らせる
+                if first_error is None:
+                    first_error = error
+
+        if first_error is not None:
+            raise first_error
 
     def close(self) -> None:
-        """開いている全リージョンを閉じる"""
+        """開いている全リージョンを閉じる
+
+        1つ失敗しても残りをすべて試し、最初のエラーを返す
+        失敗したリージョンは残り、フォルダは閉じないので、もう一度呼べば続きを行える
+        """
         if self._closed:
             return
 
-        # 開いているリージョンをすべて閉じる
-        for file in self._cache.values():
-            file.close()
+        first_error = None
 
-        self._cache.clear()
+        # 閉じられたものから順にキャッシュから外すので、並びを写してからたどる
+        for position, file in list(self._cache.items()):
+            try:
+                file.close()
+            except SpringNbtError as error:
+                # 残りを閉じてから、最初のエラーを知らせる
+                if first_error is None:
+                    first_error = error
+
+                continue
+
+            del self._cache[position]
+
+        if first_error is not None:
+            raise first_error
+
         self._closed = True
+
+    def _existing_region_for(self, chunk_x: int, chunk_z: int) -> Optional[RegionFile]:
+        """読み取りや削除の対象になるリージョンを返す
+        ファイルもキャッシュも無ければ、開かずにNone
+        """
+        self._ensure_open()
+        position = ChunkPos(chunk_x, chunk_z).region()
+
+        # キャッシュに無いリージョンは、ファイルがあるかを調べる
+        if position not in self._cache:
+            path = os.path.join(self.directory, position.file_name())
+
+            if not file_exists(path):
+                return None
+
+        return self.region(position.x, position.z)
 
     def _region_for(self, chunk_x: int, chunk_z: int) -> Optional[RegionFile]:
         position = ChunkPos(chunk_x, chunk_z).region()

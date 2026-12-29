@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
+import struct
+import sys
 
 import pytest
 
@@ -546,3 +549,763 @@ def test_キャッシュ上限が0以下ならINVALID_ARGUMENT(work):
         RegionFolder.open(work, RegionFileMode.READ_ONLY, max_cached_regions=0)
 
     assert error.value.code == ErrorCode.INVALID_ARGUMENT
+
+
+# ---------------------------------------------------------------------------
+# 書き出しの安全性
+# ---------------------------------------------------------------------------
+
+#: リージョンの中に収まる本体の上限
+#: 超えると.mccへ退避する
+_MAX_INLINE = 255 * SECTOR_SIZE - 5
+
+
+def external_bytes(fill: int, length: int = 1100000) -> bytes:
+    """.mccへ退避される大きさのデータを作る"""
+    return bytes([fill]) * length
+
+
+def raw_chunk(data: bytes) -> RawChunk:
+    return RawChunk(ChunkCompression.NONE, data)
+
+
+def snapshot(directory: str) -> dict:
+    """ディレクトリの中身を、名前と内容の組にする"""
+    result = {}
+
+    # 直下の要素をすべて調べる
+    for name in sorted(os.listdir(directory)):
+        path = os.path.join(directory, name)
+
+        # ディレクトリは内容を持たない
+        if os.path.isdir(path):
+            result[name] = None
+            continue
+
+        with open(path, "rb") as handle:
+            result[name] = handle.read()
+
+    return result
+
+
+def read_file_bytes(path: str) -> bytes:
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+def assert_io_error(action) -> None:
+    """操作がIOエラーになることを確かめる"""
+    with pytest.raises(SpringNbtError) as info:
+        action()
+
+    assert info.value.code == ErrorCode.IO
+
+
+def can_write(path: str) -> bool:
+    """書き込み用に開けるかを調べる"""
+    try:
+        with open(path, "r+b"):
+            return True
+    except OSError:
+        return False
+
+
+def can_create_in(directory: str) -> bool:
+    """ディレクトリにファイルを作れるかを調べる"""
+    probe = os.path.join(directory, "probe")
+
+    try:
+        with open(probe, "xb"):
+            pass
+    except OSError:
+        return False
+
+    os.remove(probe)
+    return True
+
+
+def chmod_or_skip(path: str, mode: int, enforced) -> None:
+    """権限を変え、制限が効かない環境（rootなど）ではテストを飛ばす"""
+    original = stat.S_IMODE(os.stat(path).st_mode)
+    os.chmod(path, mode)
+
+    if enforced():
+        return
+
+    os.chmod(path, original)
+    pytest.skip("この環境では権限による制限が効かない")
+
+
+def make_region(directory: str) -> str:
+    """小さいチャンクと外部のチャンクを1つずつ持つリージョンを作る"""
+    path = os.path.join(directory, "r.0.0.mca")
+
+    with RegionFile.open(path, RegionFileMode.READ_WRITE) as region:
+        region.write_chunk_raw(0, 0, raw_chunk(external_bytes(1)))
+        region.write_chunk(1, 0, sample_chunk(1, 0))
+
+    return path
+
+
+def test_external_file_is_not_touched_before_flush(work):
+    path = make_region(work)
+    before = snapshot(work)
+
+    # 削除しても、書き出すまでは.mccが残る
+    region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+    assert region.delete_chunk(0, 0)
+    assert region.read_chunk_raw(0, 0) is None
+    assert snapshot(work) == before
+
+    # 小さく書き直しても、書き出すまでは.mccが残る
+    region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+    region.write_chunk(0, 0, sample_chunk(0, 0))
+    assert not region.read_chunk_raw(0, 0).external
+    assert snapshot(work) == before
+
+    # 大きいまま書き直すと、書き出す前でも新しい内容が読める
+    region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+    region.write_chunk_raw(0, 0, raw_chunk(external_bytes(2)))
+    assert region.read_chunk_raw(0, 0).data == external_bytes(2)
+    assert region.read_chunk_raw(0, 0).external
+    assert snapshot(work) == before
+
+    # 書き出さずに捨てたので、ディスクには元の内容が残る
+    with RegionFile.open(path) as reopened:
+        assert reopened.read_chunk_raw(0, 0).data == external_bytes(1)
+
+
+def test_new_external_file_appears_at_flush(work):
+    path = os.path.join(work, "r.0.0.mca")
+    external = os.path.join(work, "c.0.0.mcc")
+
+    region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+    region.write_chunk_raw(0, 0, raw_chunk(external_bytes(3)))
+    assert os.listdir(work) == []
+    assert region.read_chunk_raw(0, 0).data == external_bytes(3)
+
+    # 詰め直しても、メモリに置いた内容は失われない
+    region.optimize()
+    assert region.read_chunk_raw(0, 0).data == external_bytes(3)
+    region.flush()
+    assert read_file_bytes(external) == external_bytes(3)
+
+    # 書き出す前に消した外部のチャンクは、ファイルを作らない
+    region.write_chunk_raw(1, 0, raw_chunk(external_bytes(4)))
+    assert region.delete_chunk(1, 0)
+    region.close()
+    assert sorted(os.listdir(work)) == ["c.0.0.mcc", "r.0.0.mca"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="開いたままのファイルを置き換えられない")
+def test_flush_replaces_files_instead_of_rewriting_them(work):
+    path = make_region(work)
+    external = os.path.join(work, "c.0.0.mcc")
+    old_region = read_file_bytes(path)
+
+    # 置き換え前のファイルを開いたままにすると、上書きされていないことが分かる
+    with open(path, "rb") as held_region, open(external, "rb") as held_external:
+        with RegionFile.open(path, RegionFileMode.READ_WRITE) as region:
+            region.write_chunk_raw(0, 0, raw_chunk(external_bytes(5)))
+            region.write_chunk(2, 0, sample_chunk(2, 0))
+
+        assert held_region.read() == old_region
+        assert held_external.read() == external_bytes(1)
+
+    assert read_file_bytes(external) == external_bytes(5)
+    assert sorted(os.listdir(work)) == ["c.0.0.mcc", "r.0.0.mca"]
+
+
+def test_read_only_region_file_fails_and_can_be_retried(work):
+    path = make_region(work)
+    before = snapshot(work)
+
+    region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+    region.write_chunk_raw(0, 0, raw_chunk(external_bytes(6)))
+    region.write_chunk(1, 0, sample_chunk(1, 0))
+    chmod_or_skip(path, 0o444, lambda: not can_write(path))
+
+    # 書き込み禁止のファイルは置き換えず、何も変えない
+    assert_io_error(region.flush)
+    assert snapshot(work) == before
+    assert_io_error(region.close)
+
+    # 原因を取り除けば、もう一度書き出せる
+    os.chmod(path, 0o644)
+    region.close()
+
+    with RegionFile.open(path) as reopened:
+        assert reopened.read_chunk_raw(0, 0).data == external_bytes(6)
+        assert reopened.read_chunk(1, 0).get_int("xPos") == 1
+
+
+def test_directory_in_place_of_a_file_is_an_io_error(work):
+    path = os.path.join(work, "r.0.0.mca")
+    external = os.path.join(work, "c.0.0.mcc")
+
+    region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+    region.write_chunk_raw(0, 0, raw_chunk(external_bytes(7)))
+
+    # .mcaの場所にディレクトリがある
+    os.mkdir(path)
+    assert_io_error(region.flush)
+    assert snapshot(work) == {"r.0.0.mca": None}
+    os.rmdir(path)
+
+    # .mccの場所にディレクトリがある
+    os.mkdir(external)
+    assert_io_error(region.flush)
+    assert snapshot(work) == {"c.0.0.mcc": None}
+    os.rmdir(external)
+
+    region.flush()
+    assert sorted(os.listdir(work)) == ["c.0.0.mcc", "r.0.0.mca"]
+
+    # 消すはずの.mccの場所がディレクトリなら、何も変えない
+    before = read_file_bytes(path)
+    assert region.delete_chunk(0, 0)
+    os.remove(external)
+    os.mkdir(external)
+    assert_io_error(region.flush)
+    assert snapshot(work) == {"c.0.0.mcc": None, "r.0.0.mca": before}
+    os.rmdir(external)
+    region.close()
+
+    # ディレクトリはリージョンファイルとして開けない
+    directory = os.path.join(work, "r.5.0.mca")
+    os.mkdir(directory)
+    assert_io_error(lambda: RegionFile.open(directory, RegionFileMode.READ_WRITE))
+    assert_io_error(lambda: RegionFile.open(directory, RegionFileMode.READ_ONLY))
+
+
+def test_failure_after_writing_temporary_files_leaves_nothing_behind(work):
+    region_directory = os.path.join(work, "region")
+    store = os.path.join(work, "store")
+    os.mkdir(region_directory)
+    os.mkdir(store)
+    path = os.path.join(region_directory, "r.0.0.mca")
+    target = os.path.join(store, "data.mca")
+
+    with RegionFile.open(path, RegionFileMode.READ_WRITE) as region:
+        region.write_chunk(1, 0, sample_chunk(1, 0))
+
+    # .mcaを別のディレクトリへ移し、シンボリックリンクにする
+    os.rename(path, target)
+
+    try:
+        os.symlink(os.path.join("..", "store", "data.mca"), path)
+    except OSError:
+        pytest.skip("シンボリックリンクを作れない")
+
+    original = read_file_bytes(target)
+    region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+    region.write_chunk_raw(0, 0, raw_chunk(external_bytes(8)))
+
+    # .mccの一時ファイルを書いたあと、.mcaの一時ファイルを作れない
+    chmod_or_skip(store, 0o555, lambda: not can_create_in(store))
+    assert_io_error(region.flush)
+    assert os.listdir(region_directory) == ["r.0.0.mca"]
+    assert snapshot(store) == {"data.mca": original}
+
+    os.chmod(store, 0o755)
+    region.close()
+    assert os.path.islink(path)
+    assert sorted(os.listdir(region_directory)) == ["c.0.0.mcc", "r.0.0.mca"]
+    assert os.listdir(store) == ["data.mca"]
+
+    with RegionFile.open(path) as reopened:
+        assert reopened.read_chunk_raw(0, 0).data == external_bytes(8)
+
+
+def test_flush_keeps_permissions_and_symlinks(work):
+    path = make_region(work)
+    external = os.path.join(work, "c.0.0.mcc")
+    os.chmod(path, 0o600)
+    os.chmod(external, 0o640)
+
+    with RegionFile.open(path, RegionFileMode.READ_WRITE) as region:
+        region.write_chunk_raw(0, 0, raw_chunk(external_bytes(9)))
+
+    # POSIXでは、置き換えたファイルが元の権限を引き継ぐ
+    if sys.platform != "win32":
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+        assert stat.S_IMODE(os.stat(external).st_mode) == 0o640
+
+    # .mccもシンボリックリンクならリンク先を置き換える
+    target = os.path.join(work, "data.bin")
+    os.rename(external, target)
+
+    try:
+        os.symlink("data.bin", external)
+    except OSError:
+        pytest.skip("シンボリックリンクを作れない")
+
+    with RegionFile.open(path, RegionFileMode.READ_WRITE) as region:
+        region.write_chunk_raw(0, 0, raw_chunk(external_bytes(10)))
+
+    assert os.path.islink(external)
+    assert read_file_bytes(target) == external_bytes(10)
+
+
+def other_owner(work: str):
+    """新しく作るファイルとは違う所有者とグループを返す
+    用意できない環境ではNone
+    """
+    # 所有者はPOSIXにしか無い
+    if not hasattr(os, "chown"):
+        return None
+
+    probe = os.path.join(work, "owner-probe")
+
+    with open(probe, "wb"):
+        pass
+
+    created = os.stat(probe)
+
+    # rootなら所有者も変えられる
+    if created.st_uid == 0:
+        return 1234, 1234
+
+    # 一般の利用者は、所属している別のグループへだけ変えられる
+    for gid in os.getgroups():
+        # 新しいファイルと同じグループでは確かめられない
+        if gid == created.st_gid:
+            continue
+
+        try:
+            os.chown(probe, -1, gid)
+        except OSError:
+            continue
+
+        return created.st_uid, gid
+
+    return None
+
+
+def test_flush_keeps_owner_and_group(work):
+    path = make_region(work)
+    external = os.path.join(work, "c.0.0.mcc")
+    owner = other_owner(work)
+
+    # 違う所有者やグループを用意できない環境では確かめられない
+    if owner is None:
+        pytest.skip("違う所有者やグループを用意できない")
+
+    os.chown(path, *owner)
+    os.chown(external, *owner)
+    os.chmod(path, 0o660)
+
+    with RegionFile.open(path, RegionFileMode.READ_WRITE) as region:
+        region.write_chunk_raw(0, 0, raw_chunk(external_bytes(9)))
+
+    # 置き換えたファイルが元の所有者とグループを引き継ぐ
+    for target in (path, external):
+        info = os.stat(target)
+        assert (info.st_uid, info.st_gid) == owner
+
+    # 所有者を変えたあとも、権限は元のまま
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o660
+
+
+def test_relative_link_inside_a_linked_directory_is_followed(work):
+    region_directory = os.path.join(work, "real", "region")
+    store = os.path.join(work, "real", "store")
+    os.makedirs(region_directory)
+    os.mkdir(store)
+    target = os.path.join(store, "data.mca")
+
+    with open(target, "wb"):
+        pass
+
+    # ディレクトリのリンクの中に、相対パスで".."を含むリンクを置く
+    try:
+        os.symlink(os.path.join("..", "store", "data.mca"), os.path.join(region_directory, "r.0.0.mca"))
+        os.symlink(os.path.join("real", "region"), os.path.join(work, "link"))
+    except OSError:
+        pytest.skip("シンボリックリンクを作れない")
+
+    path = os.path.join(work, "link", "r.0.0.mca")
+
+    with RegionFile.open(path, RegionFileMode.READ_WRITE) as region:
+        region.write_chunk(1, 0, sample_chunk(1, 0))
+
+    # OSがたどるのと同じファイルを置き換える
+    assert os.path.getsize(target) == 3 * SECTOR_SIZE
+    assert os.path.islink(path)
+    assert os.listdir(store) == ["data.mca"]
+    assert sorted(os.listdir(work)) == ["link", "real"]
+
+
+def test_set_timestamp_accepts_only_i32(work):
+    path = os.path.join(work, "r.0.0.mca")
+
+    with RegionFile.open(path, RegionFileMode.READ_WRITE) as region:
+        region.set_timestamp(0, 0, 2147483647)
+        region.set_timestamp(1, 0, -2147483648)
+
+        # 範囲外の値や整数でない値は、呼んだ時点で弾く
+        for value in (2147483648, -2147483649, 1.0, 1700000000.5, True, None):
+            with pytest.raises(SpringNbtError) as info:
+                region.set_timestamp(0, 0, value)
+
+            assert info.value.code == ErrorCode.INVALID_ARGUMENT
+
+    with RegionFile.open(path) as reopened:
+        assert reopened.timestamp(0, 0) == 2147483647
+        assert reopened.timestamp(1, 0) == -2147483648
+
+
+@pytest.mark.parametrize("length", [0x7FFFFFFF, 0x7FFFFFFC, 0x7FFFFFFB])
+def test_huge_chunk_length_is_malformed(work, length):
+    path = os.path.join(work, "r.0.0.mca")
+
+    with RegionFile.open(path, RegionFileMode.READ_WRITE) as region:
+        region.write_chunk(0, 0, sample_chunk(0, 0))
+
+    # 最初のチャンクはセクタ2から始まる
+    data = bytearray(read_file_bytes(path))
+    struct.pack_into(">I", data, 2 * SECTOR_SIZE, length)
+
+    with open(path, "wb") as handle:
+        handle.write(data)
+
+    with RegionFile.open(path) as region:
+        # 生バイトとNBTのどちらで読んでも同じになる
+        for action in (lambda: region.read_chunk_raw(0, 0), lambda: region.read_chunk(0, 0)):
+            with pytest.raises(SpringNbtError) as info:
+                action()
+
+            assert info.value.code == ErrorCode.MALFORMED_DATA
+
+
+def lz4_block(method: int, compressed: int, original: int, body: bytes) -> bytes:
+    """LZ4Blockのブロックを1つ組み立てる"""
+    header = b"LZ4Block" + bytes([method]) + struct.pack("<iii", compressed, original, 0)
+    return header + body
+
+
+def read_lz4(work: str, payload: bytes):
+    """LZ4の本体を書き込んで、チャンクとして読む"""
+    path = os.path.join(work, "r.0.0.mca")
+
+    with RegionFile.open(path, RegionFileMode.READ_WRITE) as region:
+        region.write_chunk_raw(0, 0, RawChunk(ChunkCompression.LZ4, payload))
+        return region.read_chunk(0, 0)
+
+
+@pytest.mark.parametrize("payload", [
+    lz4_block(0x20, 1, 0x7FFFFFFF, b"\x00"),
+    lz4_block(0x10, 0x7FFFFFFF, 0x7FFFFFFF, b"\x00"),
+    lz4_block(0x20, 0x7FFFFFFF, 1, b"\x00"),
+    lz4_block(0x20, 2, 527, b"\x10A"),
+    # 長さの追加バイトの合計がi32を超える
+    lz4_block(0x20, 8421507, 16, b"\xf0" + b"\xff" * 8421505 + b"\x00"),
+], ids=["original", "stored", "compressed", "ratio", "length-overflow"])
+def test_lz4_huge_declared_lengths_are_malformed(work, payload):
+    with pytest.raises(SpringNbtError) as info:
+        read_lz4(work, payload)
+
+    assert info.value.code == ErrorCode.MALFORMED_DATA
+
+
+def test_lz4_reads_highly_compressible_blocks(work):
+    # 100000バイトの0を持つByteArrayを、1つの長いマッチに詰める
+    head = b"\x0a\x00\x00\x07\x00\x01a" + struct.pack(">i", 100000) + b"\x00"
+    match_length = 100000 - 1
+    extra = match_length - 4 - 15
+    sequence = bytes([(len(head) << 4) | 0x0F]) + head + b"\x01\x00"
+    sequence += b"\xff" * (extra // 255) + bytes([extra % 255])
+    sequence += b"\x10\x00"
+    original = len(head) + match_length + 1
+    chunk = read_lz4(work, lz4_block(0x20, len(sequence), original, sequence))
+
+    assert chunk.get_byte_array("a") == [0] * 100000
+
+
+def test_folder_eviction_failure_keeps_the_region(work):
+    path = os.path.join(work, "r.0.0.mca")
+
+    with RegionFolder.open(work, RegionFileMode.READ_WRITE) as folder:
+        folder.write_chunk(0, 0, sample_chunk(0, 0))
+
+    folder = RegionFolder.open(work, RegionFileMode.READ_WRITE, max_cached_regions=1)
+    changed = sample_chunk(0, 0)
+    changed.set("Status", NbtString("minecraft:noise"))
+    folder.write_chunk(0, 0, changed)
+    chmod_or_skip(path, 0o444, lambda: not can_write(path))
+
+    # 追い出せない間は、何度試してもIOになり、変更はキャッシュに残る
+    assert_io_error(lambda: folder.write_chunk(32, 0, sample_chunk(32, 0)))
+    assert folder.cached_region_count == 1
+    assert_io_error(lambda: folder.region(1, 0))
+    assert folder.cached_region_count == 1
+
+    os.chmod(path, 0o644)
+    folder.write_chunk(32, 0, sample_chunk(32, 0))
+    assert folder.cached_region_count == 1
+
+    with RegionFile.open(path) as reopened:
+        assert reopened.read_chunk(0, 0).get_string("Status") == "minecraft:noise"
+
+    folder.close()
+
+
+def test_folder_flush_and_close_try_every_region(work):
+    blocked = os.path.join(work, "r.0.0.mca")
+
+    folder = RegionFolder.open(work, RegionFileMode.READ_WRITE)
+
+    # 3つのリージョンに1つずつ書く
+    for chunk_x in (0, 32, 64):
+        folder.write_chunk(chunk_x, 0, sample_chunk(chunk_x, 0))
+
+    # 最初のリージョンだけ書けなくする
+    os.mkdir(blocked)
+    assert_io_error(folder.flush)
+    assert os.path.isfile(os.path.join(work, "r.1.0.mca"))
+    assert os.path.isfile(os.path.join(work, "r.2.0.mca"))
+
+    folder.write_chunk(33, 0, sample_chunk(33, 0))
+    assert_io_error(folder.close)
+    assert folder.cached_region_count == 1
+    assert folder.read_chunk(0, 0).get_int("xPos") == 0
+
+    with RegionFile.open(os.path.join(work, "r.1.0.mca")) as reopened:
+        assert reopened.has_chunk(33, 0)
+
+    os.rmdir(blocked)
+    folder.close()
+    folder.close()
+
+    with RegionFile.open(blocked) as reopened:
+        assert reopened.read_chunk(0, 0).get_int("xPos") == 0
+
+
+def test_folder_lists_cached_regions_without_files(work):
+    missing = os.path.join(work, "region")
+
+    with RegionFolder.open(missing, RegionFileMode.READ_WRITE) as folder:
+        folder.write_chunk(40, 40, sample_chunk(40, 40))
+        folder.write_chunk(0, 0, sample_chunk(0, 0))
+        # チャンクの無いリージョンは含めない
+        folder.region(5, 5)
+        folder.write_chunk(-1, -1, sample_chunk(-1, -1))
+        folder.delete_chunk(-1, -1)
+
+        assert folder.region_positions() == [RegionPos(0, 0), RegionPos(1, 1)]
+        assert folder.chunk_positions() == [ChunkPos(0, 0), ChunkPos(40, 40)]
+        assert not os.path.exists(missing)
+
+
+def test_folder_reading_never_creates_files(work):
+    missing = os.path.join(work, "missing", "region")
+
+    # ディレクトリがある場合と無い場合の両方で確かめる
+    for directory in (missing, work):
+        with RegionFolder.open(directory, RegionFileMode.READ_WRITE) as folder:
+            assert not folder.has_chunk(0, 0)
+            assert folder.read_chunk(0, 0) is None
+            assert not folder.delete_chunk(0, 0)
+            assert folder.cached_region_count == 0
+            assert folder.chunk_positions() == []
+            folder.flush()
+
+    assert os.listdir(work) == []
+
+
+def test_folder_requires_a_directory(work):
+    path = os.path.join(work, "region")
+
+    with open(path, "wb"):
+        pass
+
+    # ディレクトリでないパスは開く時点でIOになる
+    for mode in (RegionFileMode.READ_ONLY, RegionFileMode.READ_WRITE):
+        assert_io_error(lambda: RegionFolder.open(path, mode))
+
+
+def test_unreadable_external_file_is_an_io_error(work):
+    path = make_region(work)
+    external = os.path.join(work, "c.0.0.mcc")
+    chmod_or_skip(external, 0o000, lambda: not can_write(external))
+
+    with RegionFile.open(path) as region:
+        assert_io_error(lambda: region.read_chunk_raw(0, 0))
+
+
+def test_read_only_external_file_is_not_replaced(work):
+    path = make_region(work)
+    external = os.path.join(work, "c.0.0.mcc")
+    before = snapshot(work)
+
+    region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+    region.write_chunk_raw(0, 0, raw_chunk(external_bytes(11)))
+    chmod_or_skip(external, 0o444, lambda: not can_write(external))
+
+    assert_io_error(region.flush)
+    assert snapshot(work) == before
+
+    os.chmod(external, 0o644)
+    region.close()
+    assert read_file_bytes(external) == external_bytes(11)
+
+
+def test_read_only_directory_is_an_io_error(work):
+    directory = os.path.join(work, "region")
+    os.mkdir(directory)
+    path = make_region(directory)
+    before = snapshot(directory)
+
+    region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+    assert region.delete_chunk(0, 0)
+    chmod_or_skip(directory, 0o555, lambda: not can_create_in(directory))
+
+    assert_io_error(region.flush)
+    assert snapshot(directory) == before
+
+    os.chmod(directory, 0o755)
+    region.close()
+    assert os.listdir(directory) == ["r.0.0.mca"]
+
+
+def test_folder_without_permission_is_an_io_error(work):
+    directory = os.path.join(work, "region")
+    os.mkdir(directory)
+    make_region(directory)
+    folder = RegionFolder.open(directory)
+    chmod_or_skip(directory, 0o000, lambda: not can_create_in(directory))
+
+    # 読めないフォルダを「チャンクが無い」とみなさない
+    try:
+        assert_io_error(folder.region_positions)
+        assert_io_error(folder.chunk_positions)
+        assert_io_error(lambda: folder.has_chunk(0, 0))
+        assert_io_error(lambda: folder.read_chunk(0, 0))
+        assert_io_error(lambda: RegionFile.open(os.path.join(directory, "r.0.0.mca")))
+    finally:
+        os.chmod(directory, 0o755)
+        folder.close()
+
+
+@pytest.mark.parametrize("name", [
+    "r.+1.0.mca",
+    "r.007.0.mca",
+    "r.0.-0.mca",
+    "r.1.2.mca\n",
+    "r.1.2.mca.",
+    "r.1.2.mca.tmp",
+    "r.\u0661.2.mca",
+    "r. 1.2.mca",
+    "r.2147483648.0.mca",
+    "r.0.-2147483649.mca",
+    "r.0.99999999999999999999.mca",
+    "r." + "1" * 5000 + ".0.mca",
+    "R.1.2.mca",
+])
+def test_region_file_name_must_match_exactly(name):
+    assert RegionPos.from_file_name(name) is None
+
+
+def test_region_file_name_accepts_the_i32_range():
+    position = RegionPos(2147483647, -2147483648)
+    assert RegionPos.from_file_name("r.2147483647.-2147483648.mca") == position
+
+
+# ---------------------------------------------------------------------------
+# 乱数で操作を選ぶテスト
+# ---------------------------------------------------------------------------
+
+
+class SequenceRandom:
+    """5言語で同じ操作の列になる疑似乱数"""
+
+    def __init__(self, seed: int) -> None:
+        self.state = seed
+
+    def below(self, bound: int) -> int:
+        self.state = ((self.state * 1664525) + 1013904223) & 0xFFFFFFFF
+        return (self.state >> 8) % bound
+
+
+#: 内部と外部の境目の前後を含む大きさ
+_SIZES = [1, 100, 4090, 4091, 4092, _MAX_INLINE - 1, _MAX_INLINE, _MAX_INLINE + 1, _MAX_INLINE + 2]
+
+
+def check_model(region: RegionFile, expected: dict) -> None:
+    """読める内容がモデルと一致するかを確かめる"""
+    # 使う座標はすべて調べる
+    for index in range(6):
+        raw = region.read_chunk_raw(index, 0)
+
+        # モデルに無い座標が読めないことを確かめる
+        if index not in expected:
+            assert raw is None
+            continue
+
+        fill, size = expected[index]
+        assert raw.data == bytes([fill]) * size
+        assert raw.external == (size > _MAX_INLINE)
+
+
+def check_files(directory: str, saved: dict) -> None:
+    """ディスク上のファイルが最後に書き出した状態と一致するかを確かめる"""
+    names = ["r.0.0.mca"]
+
+    # 大きいチャンクだけが.mccを持つ
+    for index, (_, size) in saved.items():
+        # 内部に収まらないチャンクの分を足す
+        if size > _MAX_INLINE:
+            names.append("c.%d.0.mcc" % index)
+
+    assert sorted(os.listdir(directory)) == sorted(names)
+
+    with RegionFile.open(os.path.join(directory, "r.0.0.mca")) as reopened:
+        check_model(reopened, saved)
+
+
+def test_random_operations_match_a_model(work):
+    path = os.path.join(work, "r.0.0.mca")
+    random = SequenceRandom(20261229)
+    current: dict = {}
+    saved: dict = {}
+
+    with RegionFile.open(path, RegionFileMode.READ_WRITE) as first:
+        first.flush()
+
+    region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+
+    # 書き込み、削除、詰め直し、書き出し、開き直しを混ぜて繰り返す
+    for step in range(120):
+        operation = random.below(10)
+        index = random.below(6)
+
+        # 10通りのうち4つは書き込み、2つは削除にする
+        if operation < 4:
+            size = _SIZES[random.below(len(_SIZES))]
+            fill = step % 251
+            region.write_chunk_raw(index, 0, raw_chunk(bytes([fill]) * size))
+            current[index] = (fill, size)
+        elif operation < 6:
+            assert region.delete_chunk(index, 0) == (index in current)
+            current.pop(index, None)
+        elif operation == 6:
+            region.optimize()
+        elif operation == 7:
+            region.flush()
+            saved = dict(current)
+            check_files(work, saved)
+        elif operation == 8:
+            region.close()
+            saved = dict(current)
+            check_files(work, saved)
+            region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+        else:
+            # 書き出さずに捨てると、最後に書き出した状態に戻る
+            check_files(work, saved)
+            region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+            current = dict(saved)
+
+        check_model(region, current)
+
+    region.close()
+    check_files(work, current)

@@ -3,20 +3,23 @@
 //! `region/`、`entities/`、`poi/`のいずれかを表す
 //! 開いたリージョンファイルはキャッシュし、[`RegionFolder::close`]でまとめて閉じる
 //! チャンク座標からリージョンを解決するので、利用側はリージョンの存在を意識しなくてよい
+//! ファイルの無いリージョンは読むだけでは開かず、ファイルもフォルダも作らない
 //!
 //! [`RegionFile`]はファイル全体をメモリへ載せるため、キャッシュには[`RegionFolder::max_cached_regions`]件の上限がある
 //! 上限を超えると、最も長く使われていないものから書き出して閉じる
+//! 書き出せなかったリージョンは閉じずに残し、IOエラーになる
 //! 大きなワールドを端から走査してもメモリを使い切らない
 //!
 //! このため[`RegionFolder::region`]が返す参照は`&mut self`の借用に縛られ、別のリージョンへアクセスする前に手放す必要がある
 //! 参照を保持せず、必要なたびに取得すること
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, ErrorCode, Result};
 use crate::nbt::tag::NbtCompound;
 
+use super::files;
 use super::region::{ChunkPos, RegionFile, RegionFileMode, RegionPos};
 
 /// 同時に開いておくリージョンファイル数の既定の上限
@@ -59,7 +62,16 @@ impl RegionFolder {
             ));
         }
 
-        if !directory.is_dir() && mode == RegionFileMode::ReadOnly {
+        let exists = files::exists(&directory)?;
+
+        if exists && !directory.is_dir() {
+            return Err(Error::new(
+                ErrorCode::Io,
+                format!("ディレクトリではない: {}", directory.display()),
+            ));
+        }
+
+        if !exists && mode == RegionFileMode::ReadOnly {
             return Err(Error::new(
                 ErrorCode::Io,
                 format!("リージョンフォルダが存在しない: {}", directory.display()),
@@ -92,37 +104,41 @@ impl RegionFolder {
     }
 
     /// このフォルダに存在するリージョンの座標を返す
+    /// まだファイルの無いリージョンも、チャンクがあれば含める
     pub fn region_positions(&self) -> Result<Vec<RegionPos>> {
         self.ensure_open()?;
+        let mut positions = HashSet::new();
 
-        if !self.directory.is_dir() {
-            return Ok(Vec::new());
-        }
-
-        let entries = match std::fs::read_dir(&self.directory) {
-            Ok(value) => value,
-            Err(error) => {
-                return Err(Error::with_source(
+        // フォルダがまだ無いなら、ファイルは1つも無い
+        if files::exists(&self.directory)? {
+            let scan_error = |error: std::io::Error| {
+                Error::with_source(
                     ErrorCode::Io,
                     format!("リージョンフォルダを走査できない: {}", self.directory.display()),
                     error,
-                ))
-            }
-        };
-
-        let mut found = Vec::new();
-
-        // r.X.Z.mcaとして解釈できるファイルだけを拾う
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+                )
+            };
 
             // r.X.Z.mcaとして解釈できるファイルだけを拾う
-            if let Some(position) = RegionPos::from_file_name(&name) {
-                found.push(position);
+            for entry in std::fs::read_dir(&self.directory).map_err(scan_error)? {
+                let name = entry.map_err(scan_error)?.file_name().to_string_lossy().into_owned();
+
+                // リージョンの名前でないファイルは無視する
+                if let Some(position) = RegionPos::from_file_name(&name) {
+                    positions.insert(position);
+                }
+            }
+        }
+
+        // まだ書き出していない新しいリージョンは、キャッシュから拾う
+        for (position, file) in &self.cache {
+            if file.has_any_chunk() {
+                positions.insert(*position);
             }
         }
 
         // 走査順がファイルシステム依存にならないよう、座標で並べる
+        let mut found: Vec<RegionPos> = positions.into_iter().collect();
         found.sort_by(|left, right| left.z.cmp(&right.z).then(left.x.cmp(&right.x)));
         Ok(found)
     }
@@ -137,7 +153,7 @@ impl RegionFolder {
             let path = self.directory.join(position.file_name());
 
             // 読み取り専用では、存在しないリージョンは「チャンクが無い」としてNoneを返す
-            if !path.exists() && self.mode == RegionFileMode::ReadOnly {
+            if self.mode == RegionFileMode::ReadOnly && !files::exists(&path)? {
                 return Ok(None);
             }
 
@@ -167,16 +183,19 @@ impl RegionFolder {
     fn evict_until_below_limit(&mut self) -> Result<()> {
         // 上限に達している間、いちばん長く使っていないものから閉じる
         while self.cache.len() >= self.max_cached_regions {
-            let oldest = match self.recently_used.pop_front() {
-                Some(position) => position,
+            let oldest = match self.recently_used.front() {
+                Some(position) => *position,
                 None => break,
             };
 
-            if let Some(mut file) = self.cache.remove(&oldest) {
+            if let Some(file) = self.cache.get_mut(&oldest) {
                 // 閉じる前に必ず書き出す
-                // 捨てると変更が失われる
+                // 書き出せなければエラーを返し、キャッシュに残したままにする
                 file.close()?;
             }
+
+            self.recently_used.pop_front();
+            self.cache.remove(&oldest);
         }
 
         Ok(())
@@ -184,9 +203,7 @@ impl RegionFolder {
 
     /// チャンクが存在するか
     pub fn has_chunk(&mut self, chunk_x: i32, chunk_z: i32) -> Result<bool> {
-        let position = ChunkPos::new(chunk_x, chunk_z).region();
-
-        match self.region(position.x, position.z)? {
+        match self.existing_region_for(chunk_x, chunk_z)? {
             Some(file) => file.has_chunk(chunk_x, chunk_z),
             None => Ok(false),
         }
@@ -195,9 +212,7 @@ impl RegionFolder {
     /// チャンクをNBTとして読む
     /// 存在しなければ`None`
     pub fn read_chunk(&mut self, chunk_x: i32, chunk_z: i32) -> Result<Option<NbtCompound>> {
-        let position = ChunkPos::new(chunk_x, chunk_z).region();
-
-        match self.region(position.x, position.z)? {
+        match self.existing_region_for(chunk_x, chunk_z)? {
             Some(file) => file.read_chunk(chunk_x, chunk_z),
             None => Ok(None),
         }
@@ -239,9 +254,7 @@ impl RegionFolder {
     /// チャンクを削除する
     /// 削除できたら`true`
     pub fn delete_chunk(&mut self, chunk_x: i32, chunk_z: i32) -> Result<bool> {
-        let position = ChunkPos::new(chunk_x, chunk_z).region();
-
-        match self.region(position.x, position.z)? {
+        match self.existing_region_for(chunk_x, chunk_z)? {
             Some(file) => file.delete_chunk(chunk_x, chunk_z),
             None => Ok(false),
         }
@@ -264,32 +277,84 @@ impl RegionFolder {
     }
 
     /// 開いている全リージョンの変更を書き出す
+    ///
+    /// 1つ失敗しても残りをすべて試し、最初のエラーを返す
     pub fn flush(&mut self) -> Result<()> {
         self.ensure_open()?;
+        let mut first_error = None;
 
-        // 開いているリージョンをすべて書き出す
-        for file in self.cache.values_mut() {
-            file.flush()?;
+        // 使われていない順に、開いているリージョンをすべて書き出す
+        for position in &self.recently_used {
+            // 列にあるリージョンは、必ずキャッシュにある
+            if let Some(file) = self.cache.get_mut(position) {
+                if let Err(error) = file.flush() {
+                    // 残りを書き出してから、最初のエラーを知らせる
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+            }
         }
 
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// 開いている全リージョンを閉じる
+    ///
+    /// 1つ失敗しても残りをすべて試し、最初のエラーを返す
+    /// 失敗したリージョンは残り、フォルダは閉じないので、もう一度呼べば続きを行える
     pub fn close(&mut self) -> Result<()> {
         if self.closed {
             return Ok(());
         }
 
-        // 開いているリージョンをすべて閉じる
-        for file in self.cache.values_mut() {
-            file.close()?;
+        let mut first_error = None;
+        // 閉じられたものから順にキャッシュから外すので、並びを写してからたどる
+        let positions: Vec<RegionPos> = self.recently_used.iter().copied().collect();
+
+        // 使われていない順に閉じ、閉じられたものをキャッシュから外す
+        for position in positions {
+            // 列にあるリージョンは、必ずキャッシュにある
+            if let Some(file) = self.cache.get_mut(&position) {
+                if let Err(error) = file.close() {
+                    // 残りを閉じてから、最初のエラーを知らせる
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+
+                    continue;
+                }
+            }
+
+            self.cache.remove(&position);
+            self.recently_used.retain(|item| *item != position);
         }
 
-        self.cache.clear();
-        self.recently_used.clear();
+        if let Some(error) = first_error {
+            return Err(error);
+        }
+
         self.closed = true;
         Ok(())
+    }
+
+    /// 読み取りや削除の対象になるリージョンを返す
+    /// ファイルもキャッシュも無ければ、開かずに`None`
+    fn existing_region_for(&mut self, chunk_x: i32, chunk_z: i32) -> Result<Option<&mut RegionFile>> {
+        self.ensure_open()?;
+        let position = ChunkPos::new(chunk_x, chunk_z).region();
+
+        // キャッシュに無いリージョンは、ファイルがあるかを調べる
+        if !self.cache.contains_key(&position)
+            && !files::exists(&self.directory.join(position.file_name()))?
+        {
+            return Ok(None);
+        }
+
+        self.region(position.x, position.z)
     }
 
     fn ensure_open(&self) -> Result<()> {

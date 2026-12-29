@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import io.github.scriptarts.springnbt.ErrorCode;
 import io.github.scriptarts.springnbt.SpringNbt;
@@ -16,12 +17,25 @@ import io.github.scriptarts.springnbt.nbt.NbtCompound;
 import io.github.scriptarts.springnbt.nbt.NbtInt;
 import io.github.scriptarts.springnbt.nbt.NbtString;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.function.BooleanSupplier;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.DisabledOnOs;
+import org.junit.jupiter.api.condition.OS;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -604,5 +618,861 @@ class RegionFileTest {
             assertNull(reopened.readChunk(100, 100));
             assertFalse(reopened.hasChunk(100, 100));
         }
+    }
+
+    // -- 書き出しの安全性 ---------------------------------------------------
+
+    /**
+     * リージョンの中に収まる本体の上限
+     * 超えると.mccへ退避する
+     */
+    private static final int MAX_INLINE = (255 * RegionFile.SECTOR_SIZE) - 5;
+
+    /** .mccへ退避される大きさのデータを作る */
+    private static byte[] externalBytes(int fill) {
+        return filled(1100000, fill);
+    }
+
+    private static byte[] filled(int length, int fill) {
+        byte[] result = new byte[length];
+        Arrays.fill(result, (byte) fill);
+        return result;
+    }
+
+    private static RawChunk raw(byte[] data) {
+        return new RawChunk(ChunkCompression.NONE, data);
+    }
+
+    private static byte[] readData(RegionFile region, int chunkX, int chunkZ) {
+        RawChunk raw = region.readChunkRaw(chunkX, chunkZ);
+        assertNotNull(raw);
+        return raw.data();
+    }
+
+    /** ディレクトリの中身を、名前と内容の組にする */
+    private static List<String> snapshot(Path directory) throws IOException {
+        List<String> result = new ArrayList<>();
+
+        // 直下の要素をすべて調べる
+        for (String name : names(directory)) {
+            Path path = directory.resolve(name);
+
+            // ディレクトリは内容を持たない
+            if (Files.isDirectory(path)) {
+                result.add(name + " directory");
+                continue;
+            }
+
+            result.add(name + " " + Base64.getEncoder().encodeToString(Files.readAllBytes(path)));
+        }
+
+        return result;
+    }
+
+    private static List<String> names(Path directory) throws IOException {
+        try (Stream<Path> files = Files.list(directory)) {
+            return files.map(path -> path.getFileName().toString()).sorted().toList();
+        }
+    }
+
+    private static void assertIo(Executable action) {
+        SpringNbtException error = assertThrows(SpringNbtException.class, action);
+        assertEquals(ErrorCode.IO, error.code());
+    }
+
+    private static boolean canWrite(Path path) {
+        try (FileChannel channel = FileChannel.open(path, StandardOpenOption.WRITE)) {
+            return true;
+        } catch (IOException error) {
+            return false;
+        }
+    }
+
+    private static boolean canCreateIn(Path directory) {
+        Path probe = directory.resolve("probe");
+
+        try {
+            Files.createFile(probe);
+            Files.delete(probe);
+            return true;
+        } catch (IOException error) {
+            return false;
+        }
+    }
+
+    private static void setMode(Path path, String mode) throws IOException {
+        // 権限はPOSIXにしか無い
+        if (path.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+            Files.setPosixFilePermissions(path, PosixFilePermissions.fromString(mode));
+        }
+    }
+
+    private static String mode(Path path) throws IOException {
+        return PosixFilePermissions.toString(Files.getPosixFilePermissions(path));
+    }
+
+    /** 権限を変え、制限が効かない環境（rootやWindowsなど）ではテストを飛ばす */
+    private static void restrict(Path path, String restricted, BooleanSupplier enforced) throws IOException {
+        assumeTrue(path.getFileSystem().supportedFileAttributeViews().contains("posix"));
+        String original = mode(path);
+        setMode(path, restricted);
+
+        if (enforced.getAsBoolean()) {
+            return;
+        }
+
+        setMode(path, original);
+        assumeTrue(false, "この環境では権限による制限が効かない");
+    }
+
+    /** 小さいチャンクと外部のチャンクを1つずつ持つリージョンを作る */
+    private static Path makeRegion(Path directory) {
+        Path path = directory.resolve("r.0.0.mca");
+
+        try (RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE)) {
+            region.writeChunkRaw(0, 0, raw(externalBytes(1)));
+            region.writeChunk(1, 0, sampleChunk(1, 0));
+        }
+
+        return path;
+    }
+
+    @Test
+    void 書き出すまで外部ファイルに触らない() throws IOException {
+        Path path = makeRegion(work);
+        List<String> before = snapshot(work);
+
+        // 削除しても、書き出すまでは.mccが残る
+        RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+        assertTrue(region.deleteChunk(0, 0));
+        assertNull(region.readChunkRaw(0, 0));
+        assertEquals(before, snapshot(work));
+
+        // 小さく書き直しても、書き出すまでは.mccが残る
+        region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+        region.writeChunk(0, 0, sampleChunk(0, 0));
+        assertFalse(region.readChunkRaw(0, 0).external());
+        assertEquals(before, snapshot(work));
+
+        // 大きいまま書き直すと、書き出す前でも新しい内容が読める
+        region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+        region.writeChunkRaw(0, 0, raw(externalBytes(2)));
+        assertArrayEquals(externalBytes(2), readData(region, 0, 0));
+        assertTrue(region.readChunkRaw(0, 0).external());
+        assertEquals(before, snapshot(work));
+
+        // 書き出さずに捨てたので、ディスクには元の内容が残る
+        assertArrayEquals(externalBytes(1), readData(RegionFile.open(path), 0, 0));
+    }
+
+    @Test
+    void 新しい外部ファイルは書き出したときにできる() throws IOException {
+        Path path = work.resolve("r.0.0.mca");
+        Path external = work.resolve("c.0.0.mcc");
+        RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+        byte[] data = externalBytes(3);
+        region.writeChunkRaw(0, 0, raw(data));
+        // 書き込んだあとに呼び出し側の配列を変えても、影響しない
+        Arrays.fill(data, (byte) 0);
+        assertEquals(List.of(), names(work));
+        assertArrayEquals(externalBytes(3), readData(region, 0, 0));
+
+        // 詰め直しても、メモリに置いた内容は失われない
+        region.optimize();
+        assertArrayEquals(externalBytes(3), readData(region, 0, 0));
+        region.flush();
+        assertArrayEquals(externalBytes(3), Files.readAllBytes(external));
+
+        // 書き出す前に消した外部のチャンクは、ファイルを作らない
+        region.writeChunkRaw(1, 0, raw(externalBytes(4)));
+        assertTrue(region.deleteChunk(1, 0));
+        region.close();
+        assertEquals(List.of("c.0.0.mcc", "r.0.0.mca"), names(work));
+    }
+
+    /** 開いたままのファイルを、先頭から読み直す */
+    private static byte[] readHeld(FileChannel channel) throws IOException {
+        ByteBuffer buffer = ByteBuffer.allocate((int) channel.size());
+        channel.position(0);
+
+        // すべて読み終えるまで繰り返す
+        while (buffer.hasRemaining() && channel.read(buffer) >= 0) {
+            continue;
+        }
+
+        return buffer.array();
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void 書き直さずにファイルを置き換える() throws IOException {
+        Path path = makeRegion(work);
+        Path external = work.resolve("c.0.0.mcc");
+        byte[] oldRegion = Files.readAllBytes(path);
+
+        // 置き換え前のファイルを開いたままにすると、上書きされていないことが分かる
+        try (FileChannel heldRegion = FileChannel.open(path, StandardOpenOption.READ);
+             FileChannel heldExternal = FileChannel.open(external, StandardOpenOption.READ)) {
+            try (RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE)) {
+                region.writeChunkRaw(0, 0, raw(externalBytes(5)));
+                region.writeChunk(2, 0, sampleChunk(2, 0));
+            }
+
+            assertArrayEquals(oldRegion, readHeld(heldRegion));
+            assertArrayEquals(externalBytes(1), readHeld(heldExternal));
+        }
+
+        assertArrayEquals(externalBytes(5), Files.readAllBytes(external));
+        assertEquals(List.of("c.0.0.mcc", "r.0.0.mca"), names(work));
+    }
+
+    @Test
+    void 書き込み禁止のリージョンは置き換えずやり直せる() throws IOException {
+        Path path = makeRegion(work);
+        List<String> before = snapshot(work);
+        RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+        region.writeChunkRaw(0, 0, raw(externalBytes(6)));
+        region.writeChunk(1, 0, sampleChunk(1, 0));
+        restrict(path, "r--r--r--", () -> !canWrite(path));
+
+        // 書き込み禁止のファイルは置き換えず、何も変えない
+        assertIo(region::flush);
+        assertEquals(before, snapshot(work));
+        assertIo(region::close);
+
+        // 原因を取り除けば、もう一度書き出せる
+        setMode(path, "rw-r--r--");
+        region.close();
+
+        try (RegionFile reopened = RegionFile.open(path)) {
+            assertArrayEquals(externalBytes(6), readData(reopened, 0, 0));
+            assertEquals(1, reopened.readChunk(1, 0).getInt("xPos"));
+        }
+    }
+
+    @Test
+    void ファイルの場所のディレクトリはIO() throws IOException {
+        Path path = work.resolve("r.0.0.mca");
+        Path external = work.resolve("c.0.0.mcc");
+        RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+        region.writeChunkRaw(0, 0, raw(externalBytes(7)));
+
+        // .mcaの場所にディレクトリがある
+        Files.createDirectory(path);
+        assertIo(region::flush);
+        assertEquals(List.of("r.0.0.mca directory"), snapshot(work));
+        Files.delete(path);
+
+        // .mccの場所にディレクトリがある
+        Files.createDirectory(external);
+        assertIo(region::flush);
+        assertEquals(List.of("c.0.0.mcc directory"), snapshot(work));
+        Files.delete(external);
+
+        region.flush();
+        assertEquals(List.of("c.0.0.mcc", "r.0.0.mca"), names(work));
+
+        // 消すはずの.mccの場所がディレクトリなら、何も変えない
+        String before = Base64.getEncoder().encodeToString(Files.readAllBytes(path));
+        assertTrue(region.deleteChunk(0, 0));
+        Files.delete(external);
+        Files.createDirectory(external);
+        assertIo(region::flush);
+        assertEquals(List.of("c.0.0.mcc directory", "r.0.0.mca " + before), snapshot(work));
+        Files.delete(external);
+        region.close();
+
+        // ディレクトリはリージョンファイルとして開けない
+        Path directory = work.resolve("r.5.0.mca");
+        Files.createDirectory(directory);
+        assertIo(() -> RegionFile.open(directory, RegionFileMode.READ_WRITE));
+        assertIo(() -> RegionFile.open(directory, RegionFileMode.READ_ONLY));
+    }
+
+    @Test
+    void 一時ファイルを書いたあとの失敗では何も残さない() throws IOException {
+        Path regionDirectory = Files.createDirectory(work.resolve("region"));
+        Path store = Files.createDirectory(work.resolve("store"));
+        Path path = regionDirectory.resolve("r.0.0.mca");
+        Path target = store.resolve("data.mca");
+
+        try (RegionFile first = RegionFile.open(path, RegionFileMode.READ_WRITE)) {
+            first.writeChunk(1, 0, sampleChunk(1, 0));
+        }
+
+        // .mcaを別のディレクトリへ移し、シンボリックリンクにする
+        Files.move(path, target);
+
+        try {
+            Files.createSymbolicLink(path, Path.of("..", "store", "data.mca"));
+        } catch (IOException | UnsupportedOperationException error) {
+            assumeTrue(false, "シンボリックリンクを作れない");
+        }
+
+        String original = Base64.getEncoder().encodeToString(Files.readAllBytes(target));
+        RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+        region.writeChunkRaw(0, 0, raw(externalBytes(8)));
+
+        // .mccの一時ファイルを書いたあと、.mcaの一時ファイルを作れない
+        restrict(store, "r-xr-xr-x", () -> !canCreateIn(store));
+        assertIo(region::flush);
+        assertEquals(List.of("r.0.0.mca"), names(regionDirectory));
+        assertEquals(List.of("data.mca " + original), snapshot(store));
+
+        setMode(store, "rwxr-xr-x");
+        region.close();
+        assertTrue(Files.isSymbolicLink(path));
+        assertEquals(List.of("c.0.0.mcc", "r.0.0.mca"), names(regionDirectory));
+        assertEquals(List.of("data.mca"), names(store));
+        assertArrayEquals(externalBytes(8), readData(RegionFile.open(path), 0, 0));
+    }
+
+    /** 所有者とグループの番号を"uid:gid"の形で返す */
+    private static String owner(Path path) throws IOException {
+        return Files.getAttribute(path, "unix:uid") + ":" + Files.getAttribute(path, "unix:gid");
+    }
+
+    private static void setOwner(Path path, int uid, int gid) throws IOException {
+        Files.setAttribute(path, "unix:uid", uid);
+        Files.setAttribute(path, "unix:gid", gid);
+    }
+
+    /**
+     * 新しく作るファイルとは違う所有者とグループを返す
+     * 用意できない環境ではnull
+     */
+    private static int[] otherOwner(Path directory) throws IOException, InterruptedException {
+        Path probe = Files.createFile(directory.resolve("owner-probe"));
+
+        // 所有者はPOSIXにしか無い
+        if (!probe.getFileSystem().supportedFileAttributeViews().contains("unix")) {
+            return null;
+        }
+
+        int uid = (Integer) Files.getAttribute(probe, "unix:uid");
+        int gid = (Integer) Files.getAttribute(probe, "unix:gid");
+
+        // rootなら所有者も変えられる
+        if (uid == 0) {
+            return new int[] {1234, 1234};
+        }
+
+        Process process = new ProcessBuilder("id", "-G").start();
+        String groups = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        process.waitFor();
+
+        // 一般の利用者は、所属している別のグループへだけ変えられる
+        for (String text : groups.trim().split(" ")) {
+            int other = Integer.parseInt(text);
+
+            // 新しいファイルと同じグループでは確かめられない
+            if (other == gid) {
+                continue;
+            }
+
+            try {
+                Files.setAttribute(probe, "unix:gid", other);
+            } catch (IOException error) {
+                continue;
+            }
+
+            return new int[] {uid, other};
+        }
+
+        return null;
+    }
+
+    @Test
+    void 置き換えても所有者とグループを保つ() throws IOException, InterruptedException {
+        Path path = makeRegion(work);
+        Path external = work.resolve("c.0.0.mcc");
+        int[] owner = otherOwner(work);
+        assumeTrue(owner != null, "違う所有者やグループを用意できない");
+        setOwner(path, owner[0], owner[1]);
+        setOwner(external, owner[0], owner[1]);
+        setMode(path, "rw-rw----");
+
+        try (RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE)) {
+            region.writeChunkRaw(0, 0, raw(externalBytes(9)));
+        }
+
+        // 置き換えたファイルが元の所有者とグループを引き継ぐ
+        assertEquals(owner[0] + ":" + owner[1], owner(path));
+        assertEquals(owner[0] + ":" + owner[1], owner(external));
+        // 所有者を変えたあとも、権限は元のまま
+        assertEquals("rw-rw----", mode(path));
+    }
+
+    @Test
+    void 置き換えても権限とシンボリックリンクを保つ() throws IOException {
+        Path path = makeRegion(work);
+        Path external = work.resolve("c.0.0.mcc");
+        setMode(path, "rw-------");
+        setMode(external, "rw-r-----");
+
+        try (RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE)) {
+            region.writeChunkRaw(0, 0, raw(externalBytes(9)));
+        }
+
+        // POSIXでは、置き換えたファイルが元の権限を引き継ぐ
+        if (path.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+            assertEquals("rw-------", mode(path));
+            assertEquals("rw-r-----", mode(external));
+        }
+
+        // .mccもシンボリックリンクならリンク先を置き換える
+        Path target = work.resolve("data.bin");
+        Files.move(external, target);
+
+        try {
+            Files.createSymbolicLink(external, Path.of("data.bin"));
+        } catch (IOException | UnsupportedOperationException error) {
+            assumeTrue(false, "シンボリックリンクを作れない");
+        }
+
+        try (RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE)) {
+            region.writeChunkRaw(0, 0, raw(externalBytes(10)));
+        }
+
+        assertTrue(Files.isSymbolicLink(external));
+        assertArrayEquals(externalBytes(10), Files.readAllBytes(target));
+    }
+
+    @Test
+    void ディレクトリのリンクの中の相対リンクもOSと同じようにたどる() throws IOException {
+        Path regionDirectory = Files.createDirectories(work.resolve("real").resolve("region"));
+        Path store = Files.createDirectory(work.resolve("real").resolve("store"));
+        Path target = Files.createFile(store.resolve("data.mca"));
+
+        // ディレクトリのリンクの中に、相対パスで".."を含むリンクを置く
+        try {
+            Files.createSymbolicLink(regionDirectory.resolve("r.0.0.mca"), Path.of("..", "store", "data.mca"));
+            Files.createSymbolicLink(work.resolve("link"), Path.of("real", "region"));
+        } catch (IOException | UnsupportedOperationException error) {
+            assumeTrue(false, "シンボリックリンクを作れない");
+        }
+
+        Path path = work.resolve("link").resolve("r.0.0.mca");
+
+        try (RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE)) {
+            region.writeChunk(1, 0, sampleChunk(1, 0));
+        }
+
+        // OSがたどるのと同じファイルを置き換える
+        assertEquals(3L * RegionFile.SECTOR_SIZE, Files.size(target));
+        assertTrue(Files.isSymbolicLink(path));
+        assertEquals(List.of("data.mca"), names(store));
+        assertEquals(List.of("link", "real"), names(work));
+    }
+
+    @Test
+    void タイムスタンプはi32の範囲をすべて受け取る() {
+        Path path = work.resolve("r.0.0.mca");
+
+        try (RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE)) {
+            region.setTimestamp(0, 0, Integer.MAX_VALUE);
+            region.setTimestamp(1, 0, Integer.MIN_VALUE);
+        }
+
+        try (RegionFile reopened = RegionFile.open(path)) {
+            assertEquals(Integer.MAX_VALUE, reopened.timestamp(0, 0));
+            assertEquals(Integer.MIN_VALUE, reopened.timestamp(1, 0));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0x7FFFFFFF, 0x7FFFFFFC, 0x7FFFFFFB})
+    void 大きすぎるlengthはMALFORMED_DATA(int length) throws IOException {
+        Path path = work.resolve("r.0.0.mca");
+
+        try (RegionFile writer = RegionFile.open(path, RegionFileMode.READ_WRITE)) {
+            writer.writeChunk(0, 0, sampleChunk(0, 0));
+        }
+
+        // 最初のチャンクはセクタ2から始まる
+        byte[] data = Files.readAllBytes(path);
+        ByteBuffer.wrap(data).putInt(2 * RegionFile.SECTOR_SIZE, length);
+        Files.write(path, data);
+
+        try (RegionFile region = RegionFile.open(path)) {
+            SpringNbtException raw = assertThrows(SpringNbtException.class, () -> region.readChunkRaw(0, 0));
+            assertEquals(ErrorCode.MALFORMED_DATA, raw.code());
+            SpringNbtException chunk = assertThrows(SpringNbtException.class, () -> region.readChunk(0, 0));
+            assertEquals(ErrorCode.MALFORMED_DATA, chunk.code());
+        }
+    }
+
+    /** LZ4Blockのブロックを1つ組み立てる */
+    private static byte[] lz4Block(int method, int compressed, int original, byte[] body) {
+        ByteBuffer buffer = ByteBuffer.allocate(21 + body.length).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        buffer.put("LZ4Block".getBytes(StandardCharsets.US_ASCII));
+        buffer.put((byte) method);
+        buffer.putInt(compressed);
+        buffer.putInt(original);
+        buffer.putInt(0);
+        buffer.put(body);
+        return buffer.array();
+    }
+
+    /** LZ4の本体を書き込んで、チャンクとして読む */
+    private NbtCompound readLz4(byte[] payload) {
+        Path path = work.resolve("r.0.0.mca");
+
+        try (RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE)) {
+            region.writeChunkRaw(0, 0, new RawChunk(ChunkCompression.LZ4, payload));
+            return region.readChunk(0, 0);
+        }
+    }
+
+    @Test
+    void LZ4の大きすぎる長さはMALFORMED_DATA() {
+        // 長さの追加バイトの合計がi32を超えるブロック
+        byte[] overflow = filled(8421507, 0xFF);
+        overflow[0] = (byte) 0xF0;
+        overflow[overflow.length - 1] = 0;
+
+        List<byte[]> payloads = List.of(
+                lz4Block(0x20, 1, Integer.MAX_VALUE, new byte[1]),
+                lz4Block(0x10, Integer.MAX_VALUE, Integer.MAX_VALUE, new byte[1]),
+                lz4Block(0x20, Integer.MAX_VALUE, 1, new byte[1]),
+                lz4Block(0x20, 2, 527, new byte[] {0x10, 0x41}),
+                lz4Block(0x20, overflow.length, 16, overflow));
+
+        // どれもMALFORMED_DATAになる
+        for (byte[] payload : payloads) {
+            SpringNbtException error = assertThrows(SpringNbtException.class, () -> readLz4(payload));
+            assertEquals(ErrorCode.MALFORMED_DATA, error.code());
+        }
+    }
+
+    @Test
+    void よく縮むLZ4ブロックも読める() {
+        // 100000バイトの0を持つByteArrayを、1つの長いマッチに詰める
+        byte[] head = {0x0A, 0x00, 0x00, 0x07, 0x00, 0x01, 0x61, 0x00, 0x01, (byte) 0x86, (byte) 0xA0, 0x00};
+        int matchLength = 100000 - 1;
+        int extra = matchLength - 4 - 15;
+        ByteBuffer sequence = ByteBuffer.allocate(1024);
+        sequence.put((byte) ((head.length << 4) | 0x0F));
+        sequence.put(head);
+        sequence.put((byte) 0x01);
+        sequence.put((byte) 0x00);
+
+        // 追加の長さは255ずつに分ける
+        while (extra >= 255) {
+            sequence.put((byte) 255);
+            extra -= 255;
+        }
+
+        sequence.put((byte) extra);
+        sequence.put((byte) 0x10);
+        sequence.put((byte) 0x00);
+        byte[] body = Arrays.copyOf(sequence.array(), sequence.position());
+        int original = head.length + matchLength + 1;
+        NbtCompound chunk = readLz4(lz4Block(0x20, body.length, original, body));
+
+        assertEquals(100000, chunk.getByteArray("a").length);
+    }
+
+    @Test
+    void 追い出しに失敗したリージョンは残す() throws IOException {
+        Path path = work.resolve("r.0.0.mca");
+
+        try (RegionFolder writer = RegionFolder.open(work, RegionFileMode.READ_WRITE)) {
+            writer.writeChunk(0, 0, sampleChunk(0, 0));
+        }
+
+        RegionFolder folder = RegionFolder.open(work, RegionFileMode.READ_WRITE, 1);
+        NbtCompound changed = sampleChunk(0, 0);
+        changed.set("Status", new NbtString("minecraft:noise"));
+        folder.writeChunk(0, 0, changed);
+        restrict(path, "r--r--r--", () -> !canWrite(path));
+
+        // 追い出せない間は、何度試してもIOになり、変更はキャッシュに残る
+        assertIo(() -> folder.writeChunk(32, 0, sampleChunk(32, 0)));
+        assertEquals(1, folder.cachedRegionCount());
+        assertIo(() -> folder.region(1, 0));
+        assertEquals(1, folder.cachedRegionCount());
+
+        setMode(path, "rw-r--r--");
+        folder.writeChunk(32, 0, sampleChunk(32, 0));
+        assertEquals(1, folder.cachedRegionCount());
+        assertEquals("minecraft:noise", RegionFile.open(path).readChunk(0, 0).getString("Status"));
+        folder.close();
+    }
+
+    @Test
+    void flushとcloseはすべてのリージョンを試す() throws IOException {
+        Path blocked = work.resolve("r.0.0.mca");
+        RegionFolder folder = RegionFolder.open(work, RegionFileMode.READ_WRITE);
+
+        // 3つのリージョンに1つずつ書く
+        for (int chunkX : new int[] {0, 32, 64}) {
+            folder.writeChunk(chunkX, 0, sampleChunk(chunkX, 0));
+        }
+
+        // 最初のリージョンだけ書けなくする
+        Files.createDirectory(blocked);
+        assertIo(folder::flush);
+        assertTrue(Files.isRegularFile(work.resolve("r.1.0.mca")));
+        assertTrue(Files.isRegularFile(work.resolve("r.2.0.mca")));
+
+        folder.writeChunk(33, 0, sampleChunk(33, 0));
+        assertIo(folder::close);
+        assertEquals(1, folder.cachedRegionCount());
+        assertEquals(0, folder.readChunk(0, 0).getInt("xPos"));
+        assertTrue(RegionFile.open(work.resolve("r.1.0.mca")).hasChunk(33, 0));
+
+        Files.delete(blocked);
+        folder.close();
+        folder.close();
+        assertEquals(0, RegionFile.open(blocked).readChunk(0, 0).getInt("xPos"));
+    }
+
+    @Test
+    void ファイルの無いキャッシュ中のリージョンも列挙する() {
+        Path missing = work.resolve("region");
+
+        try (RegionFolder folder = RegionFolder.open(missing, RegionFileMode.READ_WRITE)) {
+            folder.writeChunk(40, 40, sampleChunk(40, 40));
+            folder.writeChunk(0, 0, sampleChunk(0, 0));
+            // チャンクの無いリージョンは含めない
+            folder.region(5, 5);
+            folder.writeChunk(-1, -1, sampleChunk(-1, -1));
+            folder.deleteChunk(-1, -1);
+
+            assertEquals(List.of(new RegionPos(0, 0), new RegionPos(1, 1)), folder.regionPositions());
+            assertEquals(List.of(new ChunkPos(0, 0), new ChunkPos(40, 40)), folder.chunkPositions());
+            assertFalse(Files.exists(missing));
+        }
+    }
+
+    @Test
+    void 読むだけではファイルを作らない() throws IOException {
+        Path missing = work.resolve("missing").resolve("region");
+
+        // ディレクトリがある場合と無い場合の両方で確かめる
+        for (Path directory : List.of(missing, work)) {
+            try (RegionFolder folder = RegionFolder.open(directory, RegionFileMode.READ_WRITE)) {
+                assertFalse(folder.hasChunk(0, 0));
+                assertNull(folder.readChunk(0, 0));
+                assertFalse(folder.deleteChunk(0, 0));
+                assertEquals(0, folder.cachedRegionCount());
+                assertEquals(List.of(), folder.chunkPositions());
+                folder.flush();
+            }
+        }
+
+        assertEquals(List.of(), names(work));
+    }
+
+    @Test
+    void ディレクトリでないパスは開けない() throws IOException {
+        Path path = Files.createFile(work.resolve("region"));
+
+        // ディレクトリでないパスは開く時点でIOになる
+        assertIo(() -> RegionFolder.open(path, RegionFileMode.READ_ONLY));
+        assertIo(() -> RegionFolder.open(path, RegionFileMode.READ_WRITE));
+    }
+
+    @Test
+    void 読めない外部ファイルはIO() throws IOException {
+        Path path = makeRegion(work);
+        Path external = work.resolve("c.0.0.mcc");
+        restrict(external, "---------", () -> !canWrite(external));
+
+        try (RegionFile region = RegionFile.open(path)) {
+            assertIo(() -> region.readChunkRaw(0, 0));
+        }
+    }
+
+    @Test
+    void 書き込み禁止の外部ファイルは置き換えない() throws IOException {
+        Path path = makeRegion(work);
+        Path external = work.resolve("c.0.0.mcc");
+        List<String> before = snapshot(work);
+        RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+        region.writeChunkRaw(0, 0, raw(externalBytes(11)));
+        restrict(external, "r--r--r--", () -> !canWrite(external));
+
+        assertIo(region::flush);
+        assertEquals(before, snapshot(work));
+
+        setMode(external, "rw-r--r--");
+        region.close();
+        assertArrayEquals(externalBytes(11), Files.readAllBytes(external));
+    }
+
+    @Test
+    void 書き込み禁止のディレクトリはIO() throws IOException {
+        Path directory = Files.createDirectory(work.resolve("region"));
+        Path path = makeRegion(directory);
+        List<String> before = snapshot(directory);
+        RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+        assertTrue(region.deleteChunk(0, 0));
+        restrict(directory, "r-xr-xr-x", () -> !canCreateIn(directory));
+
+        assertIo(region::flush);
+        assertEquals(before, snapshot(directory));
+
+        setMode(directory, "rwxr-xr-x");
+        region.close();
+        assertEquals(List.of("r.0.0.mca"), names(directory));
+    }
+
+    @Test
+    void 権限の無いフォルダはIO() throws IOException {
+        Path directory = Files.createDirectory(work.resolve("region"));
+        makeRegion(directory);
+
+        try (RegionFolder folder = RegionFolder.open(directory)) {
+            restrict(directory, "---------", () -> !canCreateIn(directory));
+
+            // 読めないフォルダを「チャンクが無い」とみなさない
+            try {
+                assertIo(folder::regionPositions);
+                assertIo(folder::chunkPositions);
+                assertIo(() -> folder.hasChunk(0, 0));
+                assertIo(() -> folder.readChunk(0, 0));
+                assertIo(() -> RegionFile.open(directory.resolve("r.0.0.mca")));
+            } finally {
+                setMode(directory, "rwxr-xr-x");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "r.+1.0.mca",
+        "r.007.0.mca",
+        "r.0.-0.mca",
+        "r.1.2.mca\n",
+        "r.1.2.mca.",
+        "r.1.2.mca.tmp",
+        "r.\u0661.2.mca",
+        "r. 1.2.mca",
+        "r.2147483648.0.mca",
+        "r.0.-2147483649.mca",
+        "r.0.99999999999999999999.mca",
+        "R.1.2.mca",
+    })
+    void ファイル名はfileNameと同じ形だけを受け付ける(String name) {
+        assertNull(RegionPos.fromFileName(name));
+    }
+
+    @Test
+    void ファイル名はi32の範囲を受け付ける() {
+        assertEquals(new RegionPos(Integer.MAX_VALUE, Integer.MIN_VALUE),
+                RegionPos.fromFileName("r.2147483647.-2147483648.mca"));
+    }
+
+    // -- 乱数で操作を選ぶテスト ---------------------------------------------
+
+    /** 5言語で同じ操作の列になる疑似乱数 */
+    private static final class SequenceRandom {
+        private int state;
+
+        SequenceRandom(int seed) {
+            this.state = seed;
+        }
+
+        int below(int bound) {
+            state = (state * 1664525) + 1013904223;
+            return (state >>> 8) % bound;
+        }
+    }
+
+    /** 内部と外部の境目の前後を含む大きさ */
+    private static final int[] SIZES = {
+        1, 100, 4090, 4091, 4092, MAX_INLINE - 1, MAX_INLINE, MAX_INLINE + 1, MAX_INLINE + 2,
+    };
+
+    /** 同じバイトの繰り返しで表したチャンクの中身 */
+    private record Content(int fill, int size) {
+    }
+
+    /** 読める内容がモデルと一致するかを確かめる */
+    private static void checkModel(RegionFile region, Map<Integer, Content> expected) {
+        // 使う座標はすべて調べる
+        for (int index = 0; index < 6; index++) {
+            RawChunk raw = region.readChunkRaw(index, 0);
+            Content content = expected.get(index);
+
+            // モデルに無い座標が読めないことを確かめる
+            if (content == null) {
+                assertNull(raw);
+                continue;
+            }
+
+            assertNotNull(raw);
+            assertArrayEquals(filled(content.size(), content.fill()), raw.data());
+            assertEquals(content.size() > MAX_INLINE, raw.external());
+        }
+    }
+
+    /** ディスク上のファイルが最後に書き出した状態と一致するかを確かめる */
+    private static void checkFiles(Path directory, Map<Integer, Content> saved) throws IOException {
+        List<String> names = new ArrayList<>();
+        names.add("r.0.0.mca");
+
+        // 大きいチャンクだけが.mccを持つ
+        for (Map.Entry<Integer, Content> entry : saved.entrySet()) {
+            // 内部に収まらないチャンクの分を足す
+            if (entry.getValue().size() > MAX_INLINE) {
+                names.add("c." + entry.getKey() + ".0.mcc");
+            }
+        }
+
+        names.sort(null);
+        assertEquals(names, names(directory));
+        checkModel(RegionFile.open(directory.resolve("r.0.0.mca")), saved);
+    }
+
+    @Test
+    void 乱数で選んだ操作がモデルと一致する() throws IOException {
+        Path path = work.resolve("r.0.0.mca");
+        SequenceRandom random = new SequenceRandom(20261229);
+        Map<Integer, Content> current = new HashMap<>();
+        Map<Integer, Content> saved = new HashMap<>();
+
+        RegionFile.open(path, RegionFileMode.READ_WRITE).flush();
+        RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+
+        // 書き込み、削除、詰め直し、書き出し、開き直しを混ぜて繰り返す
+        for (int step = 0; step < 120; step++) {
+            int operation = random.below(10);
+            int index = random.below(6);
+
+            // 10通りのうち4つは書き込み、2つは削除にする
+            if (operation < 4) {
+                int size = SIZES[random.below(SIZES.length)];
+                int fill = step % 251;
+                region.writeChunkRaw(index, 0, raw(filled(size, fill)));
+                current.put(index, new Content(fill, size));
+            } else if (operation < 6) {
+                assertEquals(current.containsKey(index), region.deleteChunk(index, 0));
+                current.remove(index);
+            } else if (operation == 6) {
+                region.optimize();
+            } else if (operation == 7) {
+                region.flush();
+                saved = new HashMap<>(current);
+                checkFiles(work, saved);
+            } else if (operation == 8) {
+                region.close();
+                saved = new HashMap<>(current);
+                checkFiles(work, saved);
+                region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+            } else {
+                // 書き出さずに捨てると、最後に書き出した状態に戻る
+                checkFiles(work, saved);
+                region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+                current = new HashMap<>(saved);
+            }
+
+            checkModel(region, current);
+        }
+
+        region.close();
+        checkFiles(work, current);
     }
 }

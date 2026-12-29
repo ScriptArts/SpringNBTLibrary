@@ -4,6 +4,7 @@
 //! 共通テストベクタによる言語間比較は`spec/run-conformance.sh`が担当し、
 //! ここではAPIの振る舞いを直接確かめる
 
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use spring_nbt_library::anvil::{
@@ -794,4 +795,883 @@ fn キャッシュ上限が0ならinvalid_argument() {
         Ok(_) => panic!("開けてしまった"),
         Err(error) => assert_eq!(ErrorCode::InvalidArgument, error.code()),
     }
+}
+
+// ---------------------------------------------------------------------------
+// 書き出しの安全性
+// ---------------------------------------------------------------------------
+
+/// リージョンの中に収まる本体の上限
+/// 超えると.mccへ退避する
+const MAX_INLINE: usize = 255 * SECTOR_SIZE - 5;
+
+/// .mccへ退避される大きさのデータを作る
+fn external_bytes(fill: u8) -> Vec<u8> {
+    vec![fill; 1_100_000]
+}
+
+fn raw_chunk(data: Vec<u8>) -> RawChunk {
+    RawChunk::new(ChunkCompression::None, data)
+}
+
+fn open_write(path: &Path) -> RegionFile {
+    RegionFile::open(path, RegionFileMode::ReadWrite).unwrap()
+}
+
+fn open_read(path: &Path) -> RegionFile {
+    RegionFile::open(path, RegionFileMode::ReadOnly).unwrap()
+}
+
+/// チャンクの圧縮されたままの本体を読む
+fn read_data(region: &RegionFile, chunk_x: i32, chunk_z: i32) -> Vec<u8> {
+    region.read_chunk_raw(chunk_x, chunk_z).unwrap().expect("チャンクが無い").data
+}
+
+/// ディレクトリの中身の名前を並べる
+fn names(directory: &Path) -> Vec<String> {
+    let mut result = Vec::new();
+
+    // 直下の要素の名前を集める
+    for entry in std::fs::read_dir(directory).unwrap() {
+        result.push(entry.unwrap().file_name().to_string_lossy().into_owned());
+    }
+
+    result.sort();
+    result
+}
+
+/// ディレクトリの中身を、名前と内容の組にする
+fn snapshot(directory: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+    let mut result = Vec::new();
+
+    // 直下の要素をすべて調べる
+    for name in names(directory) {
+        let path = directory.join(&name);
+
+        // ディレクトリは内容を持たない
+        if path.is_dir() {
+            result.push((name, None));
+            continue;
+        }
+
+        result.push((name, Some(std::fs::read(&path).unwrap())));
+    }
+
+    result
+}
+
+fn assert_code<T>(result: spring_nbt_library::error::Result<T>, expected: ErrorCode) {
+    match result {
+        Ok(_) => panic!("エラーにならなかった（期待 {expected}）"),
+        Err(error) => assert_eq!(expected, error.code(), "{error}"),
+    }
+}
+
+/// 小さいチャンクと外部のチャンクを1つずつ持つリージョンを作る
+fn make_region(directory: &Path) -> PathBuf {
+    let path = directory.join("r.0.0.mca");
+    let mut region = open_write(&path);
+    region.write_chunk_raw(0, 0, &raw_chunk(external_bytes(1))).unwrap();
+    region.write_chunk(1, 0, &sample_chunk(1, 0), ChunkCompression::Zlib).unwrap();
+    region.close().unwrap();
+    path
+}
+
+#[test]
+fn external_file_is_not_touched_before_flush() {
+    let work = WorkDir::new("deferred");
+    let path = make_region(&work.path);
+    let before = snapshot(&work.path);
+
+    // 削除しても、書き出すまでは.mccが残る
+    let mut region = open_write(&path);
+    assert!(region.delete_chunk(0, 0).unwrap());
+    assert!(region.read_chunk_raw(0, 0).unwrap().is_none());
+    assert_eq!(before, snapshot(&work.path));
+    std::mem::forget(region);
+
+    // 小さく書き直しても、書き出すまでは.mccが残る
+    let mut region = open_write(&path);
+    region.write_chunk(0, 0, &sample_chunk(0, 0), ChunkCompression::Zlib).unwrap();
+    assert!(!region.read_chunk_raw(0, 0).unwrap().unwrap().external);
+    assert_eq!(before, snapshot(&work.path));
+    std::mem::forget(region);
+
+    // 大きいまま書き直すと、書き出す前でも新しい内容が読める
+    let mut region = open_write(&path);
+    region.write_chunk_raw(0, 0, &raw_chunk(external_bytes(2))).unwrap();
+    assert_eq!(external_bytes(2), read_data(&region, 0, 0));
+    assert!(region.read_chunk_raw(0, 0).unwrap().unwrap().external);
+    assert_eq!(before, snapshot(&work.path));
+    std::mem::forget(region);
+
+    // 書き出さずに捨てたので、ディスクには元の内容が残る
+    assert_eq!(external_bytes(1), read_data(&open_read(&path), 0, 0));
+}
+
+#[test]
+fn new_external_file_appears_at_flush() {
+    let work = WorkDir::new("new-external");
+    let path = work.join("r.0.0.mca");
+    let external = work.join("c.0.0.mcc");
+    let mut region = open_write(&path);
+    region.write_chunk_raw(0, 0, &raw_chunk(external_bytes(3))).unwrap();
+    assert!(names(&work.path).is_empty());
+    assert_eq!(external_bytes(3), read_data(&region, 0, 0));
+
+    // 詰め直しても、メモリに置いた内容は失われない
+    region.optimize().unwrap();
+    assert_eq!(external_bytes(3), read_data(&region, 0, 0));
+    region.flush().unwrap();
+    assert_eq!(external_bytes(3), std::fs::read(&external).unwrap());
+
+    // 書き出す前に消した外部のチャンクは、ファイルを作らない
+    region.write_chunk_raw(1, 0, &raw_chunk(external_bytes(4))).unwrap();
+    assert!(region.delete_chunk(1, 0).unwrap());
+    region.close().unwrap();
+    assert_eq!(vec!["c.0.0.mcc", "r.0.0.mca"], names(&work.path));
+}
+
+/// 開いたままのファイルを、先頭から読み直す
+fn read_held(file: &mut std::fs::File) -> Vec<u8> {
+    let mut result = Vec::new();
+    file.seek(SeekFrom::Start(0)).unwrap();
+    file.read_to_end(&mut result).unwrap();
+    result
+}
+
+#[test]
+fn flush_replaces_files_instead_of_rewriting_them() {
+    let work = WorkDir::new("replace");
+    let path = make_region(&work.path);
+    let external = work.join("c.0.0.mcc");
+    let old_region = std::fs::read(&path).unwrap();
+
+    // 置き換え前のファイルを開いたままにすると、上書きされていないことが分かる
+    let mut held_region = std::fs::File::open(&path).unwrap();
+    let mut held_external = std::fs::File::open(&external).unwrap();
+    let mut region = open_write(&path);
+    region.write_chunk_raw(0, 0, &raw_chunk(external_bytes(5))).unwrap();
+    region.write_chunk(2, 0, &sample_chunk(2, 0), ChunkCompression::Zlib).unwrap();
+    region.close().unwrap();
+
+    assert_eq!(old_region, read_held(&mut held_region));
+    assert_eq!(external_bytes(1), read_held(&mut held_external));
+    assert_eq!(external_bytes(5), std::fs::read(&external).unwrap());
+    assert_eq!(vec!["c.0.0.mcc", "r.0.0.mca"], names(&work.path));
+}
+
+#[test]
+fn directory_in_place_of_a_file_is_an_io_error() {
+    let work = WorkDir::new("directory");
+    let path = work.join("r.0.0.mca");
+    let external = work.join("c.0.0.mcc");
+    let mut region = open_write(&path);
+    region.write_chunk_raw(0, 0, &raw_chunk(external_bytes(7))).unwrap();
+
+    // .mcaの場所にディレクトリがある
+    std::fs::create_dir(&path).unwrap();
+    assert_code(region.flush(), ErrorCode::Io);
+    assert_eq!(vec![("r.0.0.mca".to_string(), None)], snapshot(&work.path));
+    std::fs::remove_dir(&path).unwrap();
+
+    // .mccの場所にディレクトリがある
+    std::fs::create_dir(&external).unwrap();
+    assert_code(region.flush(), ErrorCode::Io);
+    assert_eq!(vec![("c.0.0.mcc".to_string(), None)], snapshot(&work.path));
+    std::fs::remove_dir(&external).unwrap();
+
+    region.flush().unwrap();
+    assert_eq!(vec!["c.0.0.mcc", "r.0.0.mca"], names(&work.path));
+
+    // 消すはずの.mccの場所がディレクトリなら、何も変えない
+    let before = std::fs::read(&path).unwrap();
+    assert!(region.delete_chunk(0, 0).unwrap());
+    std::fs::remove_file(&external).unwrap();
+    std::fs::create_dir(&external).unwrap();
+    assert_code(region.flush(), ErrorCode::Io);
+    assert_eq!(
+        vec![("c.0.0.mcc".to_string(), None), ("r.0.0.mca".to_string(), Some(before))],
+        snapshot(&work.path)
+    );
+    std::fs::remove_dir(&external).unwrap();
+    region.close().unwrap();
+
+    // ディレクトリはリージョンファイルとして開けない
+    let directory = work.join("r.5.0.mca");
+    std::fs::create_dir(&directory).unwrap();
+    assert_code(RegionFile::open(&directory, RegionFileMode::ReadWrite), ErrorCode::Io);
+    assert_code(RegionFile::open(&directory, RegionFileMode::ReadOnly), ErrorCode::Io);
+}
+
+#[test]
+fn set_timestamp_accepts_the_whole_i32_range() {
+    let work = WorkDir::new("timestamps");
+    let path = work.join("r.0.0.mca");
+    let mut region = open_write(&path);
+    region.set_timestamp(0, 0, i32::MAX).unwrap();
+    region.set_timestamp(1, 0, i32::MIN).unwrap();
+    region.close().unwrap();
+
+    let reopened = open_read(&path);
+    assert_eq!(i32::MAX, reopened.timestamp(0, 0).unwrap());
+    assert_eq!(i32::MIN, reopened.timestamp(1, 0).unwrap());
+}
+
+#[test]
+fn huge_chunk_length_is_malformed() {
+    // 4を足すとi32を超える値と、超えない値の両方を調べる
+    for length in [0x7FFF_FFFFu32, 0x7FFF_FFFC, 0x7FFF_FFFB] {
+        let work = WorkDir::new("length");
+        let path = work.join("r.0.0.mca");
+        let mut writer = open_write(&path);
+        writer.write_chunk(0, 0, &sample_chunk(0, 0), ChunkCompression::Zlib).unwrap();
+        writer.close().unwrap();
+
+        // 最初のチャンクはセクタ2から始まる
+        let mut data = std::fs::read(&path).unwrap();
+        data[2 * SECTOR_SIZE..2 * SECTOR_SIZE + 4].copy_from_slice(&length.to_be_bytes());
+        std::fs::write(&path, data).unwrap();
+
+        let region = open_read(&path);
+        assert_code(region.read_chunk_raw(0, 0), ErrorCode::MalformedData);
+        assert_code(region.read_chunk(0, 0), ErrorCode::MalformedData);
+    }
+}
+
+/// LZ4Blockのブロックを1つ組み立てる
+fn lz4_block(method: u8, compressed: i32, original: i32, body: &[u8]) -> Vec<u8> {
+    let mut block = b"LZ4Block".to_vec();
+    block.push(method);
+    block.extend_from_slice(&compressed.to_le_bytes());
+    block.extend_from_slice(&original.to_le_bytes());
+    block.extend_from_slice(&0i32.to_le_bytes());
+    block.extend_from_slice(body);
+    block
+}
+
+/// LZ4の本体を書き込んで、チャンクとして読む
+fn read_lz4(payload: Vec<u8>) -> spring_nbt_library::error::Result<Option<NbtCompound>> {
+    let work = WorkDir::new("lz4-length");
+    let mut region = open_write(&work.join("r.0.0.mca"));
+    region.write_chunk_raw(0, 0, &RawChunk::new(ChunkCompression::Lz4, payload)).unwrap();
+    let result = region.read_chunk(0, 0);
+    std::mem::forget(region);
+    result
+}
+
+#[test]
+fn lz4_huge_declared_lengths_are_malformed() {
+    // 長さの追加バイトの合計がi32を超えるブロック
+    let mut overflow = vec![0xFFu8; 8_421_507];
+    overflow[0] = 0xF0;
+    overflow[8_421_506] = 0;
+
+    let payloads = vec![
+        lz4_block(0x20, 1, i32::MAX, &[0]),
+        lz4_block(0x10, i32::MAX, i32::MAX, &[0]),
+        lz4_block(0x20, i32::MAX, 1, &[0]),
+        lz4_block(0x20, 2, 527, &[0x10, 0x41]),
+        lz4_block(0x20, 8_421_507, 16, &overflow),
+    ];
+
+    // どれもMALFORMED_DATAになる
+    for payload in payloads {
+        assert_code(read_lz4(payload), ErrorCode::MalformedData);
+    }
+}
+
+#[test]
+fn lz4_reads_highly_compressible_blocks() {
+    // 100000バイトの0を持つByteArrayを、1つの長いマッチに詰める
+    let head: [u8; 12] = [0x0A, 0x00, 0x00, 0x07, 0x00, 0x01, 0x61, 0x00, 0x01, 0x86, 0xA0, 0x00];
+    let match_length = 100_000 - 1;
+    let mut extra = match_length - 4 - 15;
+    let mut sequence = vec![((head.len() as u8) << 4) | 0x0F];
+    sequence.extend_from_slice(&head);
+    sequence.extend_from_slice(&[0x01, 0x00]);
+
+    // 追加の長さは255ずつに分ける
+    while extra >= 255 {
+        sequence.push(255);
+        extra -= 255;
+    }
+
+    sequence.extend_from_slice(&[extra as u8, 0x10, 0x00]);
+    let original = head.len() + match_length + 1;
+    let payload = lz4_block(0x20, sequence.len() as i32, original as i32, &sequence);
+    let chunk = read_lz4(payload).unwrap().expect("チャンクが無い");
+
+    assert_eq!(100_000, chunk.get_byte_array("a").unwrap().len());
+}
+
+#[test]
+fn folder_flush_and_close_try_every_region() {
+    let work = WorkDir::new("try-all");
+    let blocked = work.join("r.0.0.mca");
+    let mut folder = RegionFolder::open(&work.path, RegionFileMode::ReadWrite).unwrap();
+
+    // 3つのリージョンに1つずつ書く
+    for chunk_x in [0, 32, 64] {
+        folder.write_chunk_nbt(chunk_x, 0, &sample_chunk(chunk_x, 0)).unwrap();
+    }
+
+    // 最初のリージョンだけ書けなくする
+    std::fs::create_dir(&blocked).unwrap();
+    assert_code(folder.flush(), ErrorCode::Io);
+    assert!(work.join("r.1.0.mca").is_file());
+    assert!(work.join("r.2.0.mca").is_file());
+
+    folder.write_chunk_nbt(33, 0, &sample_chunk(33, 0)).unwrap();
+    assert_code(folder.close(), ErrorCode::Io);
+    assert_eq!(1, folder.cached_region_count());
+    assert!(folder.read_chunk(0, 0).unwrap().is_some());
+    assert!(open_read(&work.join("r.1.0.mca")).has_chunk(33, 0).unwrap());
+
+    std::fs::remove_dir(&blocked).unwrap();
+    folder.close().unwrap();
+    folder.close().unwrap();
+    assert_eq!(0, read_x_pos(&open_read(&blocked), 0, 0));
+}
+
+#[test]
+fn folder_lists_cached_regions_without_files() {
+    let work = WorkDir::new("cached-list");
+    let missing = work.join("region");
+    let mut folder = RegionFolder::open(&missing, RegionFileMode::ReadWrite).unwrap();
+    folder.write_chunk_nbt(40, 40, &sample_chunk(40, 40)).unwrap();
+    folder.write_chunk_nbt(0, 0, &sample_chunk(0, 0)).unwrap();
+    // チャンクの無いリージョンは含めない
+    folder.region(5, 5).unwrap();
+    folder.write_chunk_nbt(-1, -1, &sample_chunk(-1, -1)).unwrap();
+    folder.delete_chunk(-1, -1).unwrap();
+
+    assert_eq!(
+        vec![RegionPos::new(0, 0), RegionPos::new(1, 1)],
+        folder.region_positions().unwrap()
+    );
+    assert_eq!(
+        vec![ChunkPos::new(0, 0), ChunkPos::new(40, 40)],
+        folder.chunk_positions().unwrap()
+    );
+    assert!(!missing.exists());
+    folder.close().unwrap();
+}
+
+#[test]
+fn folder_reading_never_creates_files() {
+    let work = WorkDir::new("read-only-ops");
+    let missing = work.join("missing").join("region");
+
+    // ディレクトリがある場合と無い場合の両方で確かめる
+    for directory in [missing, work.path.clone()] {
+        let mut folder = RegionFolder::open(&directory, RegionFileMode::ReadWrite).unwrap();
+        assert!(!folder.has_chunk(0, 0).unwrap());
+        assert!(folder.read_chunk(0, 0).unwrap().is_none());
+        assert!(!folder.delete_chunk(0, 0).unwrap());
+        assert_eq!(0, folder.cached_region_count());
+        assert!(folder.chunk_positions().unwrap().is_empty());
+        folder.flush().unwrap();
+        folder.close().unwrap();
+    }
+
+    assert!(names(&work.path).is_empty());
+}
+
+#[test]
+fn folder_requires_a_directory() {
+    let work = WorkDir::new("not-a-directory");
+    let path = work.join("region");
+    std::fs::write(&path, []).unwrap();
+
+    // ディレクトリでないパスは開く時点でIOになる
+    for mode in [RegionFileMode::ReadOnly, RegionFileMode::ReadWrite] {
+        assert_code(RegionFolder::open(&path, mode), ErrorCode::Io);
+    }
+}
+
+#[test]
+fn region_file_name_must_match_exactly() {
+    let long = format!("r.{}.0.mca", "1".repeat(5000));
+    let rejected = [
+        "r.+1.0.mca",
+        "r.007.0.mca",
+        "r.0.-0.mca",
+        "r.1.2.mca\n",
+        "r.1.2.mca.",
+        "r.1.2.mca.tmp",
+        "r.\u{0661}.2.mca",
+        "r. 1.2.mca",
+        "r.2147483648.0.mca",
+        "r.0.-2147483649.mca",
+        "r.0.99999999999999999999.mca",
+        long.as_str(),
+        "R.1.2.mca",
+    ];
+
+    // どれも解釈しない
+    for name in rejected {
+        assert_eq!(None, RegionPos::from_file_name(name), "{name}");
+    }
+
+    assert_eq!(
+        Some(RegionPos::new(i32::MAX, i32::MIN)),
+        RegionPos::from_file_name("r.2147483647.-2147483648.mca")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 権限とシンボリックリンク
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn set_mode(path: &Path, value: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(value)).unwrap();
+    }
+
+    fn can_write(path: &Path) -> bool {
+        std::fs::OpenOptions::new().write(true).open(path).is_ok()
+    }
+
+    fn can_create_in(directory: &Path) -> bool {
+        let probe = directory.join("probe");
+
+        // 作れた場合は片付けてから知らせる
+        if std::fs::write(&probe, []).is_err() {
+            return false;
+        }
+
+        std::fs::remove_file(&probe).unwrap();
+        true
+    }
+
+    /// 権限を変える
+    /// 制限が効かない環境（rootなど）では元へ戻してfalseを返す
+    fn restrict(path: &Path, value: u32, enforced: impl Fn() -> bool) -> bool {
+        let original = mode(path);
+        set_mode(path, value);
+
+        if enforced() {
+            return true;
+        }
+
+        set_mode(path, original);
+        false
+    }
+
+    #[test]
+    fn read_only_region_file_fails_and_can_be_retried() {
+        let work = WorkDir::new("read-only-mca");
+        let path = make_region(&work.path);
+        let before = snapshot(&work.path);
+        let mut region = open_write(&path);
+        region.write_chunk_raw(0, 0, &raw_chunk(external_bytes(6))).unwrap();
+        region.write_chunk(1, 0, &sample_chunk(1, 0), ChunkCompression::Zlib).unwrap();
+
+        // 権限による制限が効かない環境では確かめられない
+        if !restrict(&path, 0o444, || !can_write(&path)) {
+            return;
+        }
+
+        // 書き込み禁止のファイルは置き換えず、何も変えない
+        assert_code(region.flush(), ErrorCode::Io);
+        assert_eq!(before, snapshot(&work.path));
+        assert_code(region.close(), ErrorCode::Io);
+
+        // 原因を取り除けば、もう一度書き出せる
+        set_mode(&path, 0o644);
+        region.close().unwrap();
+
+        let reopened = open_read(&path);
+        assert_eq!(external_bytes(6), read_data(&reopened, 0, 0));
+        assert_eq!(1, read_x_pos(&reopened, 1, 0));
+    }
+
+    #[test]
+    fn failure_after_writing_temporary_files_leaves_nothing_behind() {
+        let work = WorkDir::new("cleanup");
+        let region_directory = work.join("region");
+        let store = work.join("store");
+        std::fs::create_dir(&region_directory).unwrap();
+        std::fs::create_dir(&store).unwrap();
+        let path = region_directory.join("r.0.0.mca");
+        let target = store.join("data.mca");
+
+        let mut first = open_write(&path);
+        first.write_chunk(1, 0, &sample_chunk(1, 0), ChunkCompression::Zlib).unwrap();
+        first.close().unwrap();
+
+        // .mcaを別のディレクトリへ移し、シンボリックリンクにする
+        std::fs::rename(&path, &target).unwrap();
+        std::os::unix::fs::symlink("../store/data.mca", &path).unwrap();
+
+        let original = std::fs::read(&target).unwrap();
+        let mut region = open_write(&path);
+        region.write_chunk_raw(0, 0, &raw_chunk(external_bytes(8))).unwrap();
+
+        // .mccの一時ファイルを書いたあと、.mcaの一時ファイルを作れない
+        if !restrict(&store, 0o555, || !can_create_in(&store)) {
+            return;
+        }
+
+        assert_code(region.flush(), ErrorCode::Io);
+        assert_eq!(vec!["r.0.0.mca"], names(&region_directory));
+        assert_eq!(vec![("data.mca".to_string(), Some(original))], snapshot(&store));
+
+        set_mode(&store, 0o755);
+        region.close().unwrap();
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert_eq!(vec!["c.0.0.mcc", "r.0.0.mca"], names(&region_directory));
+        assert_eq!(vec!["data.mca"], names(&store));
+        assert_eq!(external_bytes(8), read_data(&open_read(&path), 0, 0));
+    }
+
+    /// 新しく作るファイルとは違う所有者とグループを返す
+    /// 用意できない環境では`None`
+    fn other_owner(directory: &Path) -> Option<(u32, u32)> {
+        let probe = directory.join("owner-probe");
+        std::fs::write(&probe, []).unwrap();
+        let created = std::fs::metadata(&probe).unwrap();
+
+        // rootなら所有者も変えられる
+        if created.uid() == 0 {
+            return Some((1234, 1234));
+        }
+
+        let output = std::process::Command::new("id").arg("-G").output().unwrap();
+
+        // 一般の利用者は、所属している別のグループへだけ変えられる
+        for text in String::from_utf8(output.stdout).unwrap().split_whitespace() {
+            let gid: u32 = text.parse().unwrap();
+
+            // 新しいファイルと同じグループでは確かめられない
+            if gid == created.gid() {
+                continue;
+            }
+
+            // 実際に変えられたグループを使う
+            if std::os::unix::fs::chown(&probe, None, Some(gid)).is_ok() {
+                return Some((created.uid(), gid));
+            }
+        }
+
+        None
+    }
+
+    fn owner(path: &Path) -> (u32, u32) {
+        let info = std::fs::metadata(path).unwrap();
+        (info.uid(), info.gid())
+    }
+
+    #[test]
+    fn flush_keeps_owner_and_group() {
+        let work = WorkDir::new("owner");
+        let path = make_region(&work.path);
+        let external = work.join("c.0.0.mcc");
+
+        // 違う所有者やグループを用意できない環境では確かめられない
+        let Some((uid, gid)) = other_owner(&work.path) else {
+            return;
+        };
+
+        std::os::unix::fs::chown(&path, Some(uid), Some(gid)).unwrap();
+        std::os::unix::fs::chown(&external, Some(uid), Some(gid)).unwrap();
+        set_mode(&path, 0o660);
+
+        let mut region = open_write(&path);
+        region.write_chunk_raw(0, 0, &raw_chunk(external_bytes(9))).unwrap();
+        region.close().unwrap();
+
+        // 置き換えたファイルが元の所有者とグループを引き継ぐ
+        assert_eq!((uid, gid), owner(&path));
+        assert_eq!((uid, gid), owner(&external));
+        // 所有者を変えたあとも、権限は元のまま
+        assert_eq!(0o660, mode(&path));
+    }
+
+    #[test]
+    fn flush_keeps_permissions_and_symlinks() {
+        let work = WorkDir::new("permissions");
+        let path = make_region(&work.path);
+        let external = work.join("c.0.0.mcc");
+        set_mode(&path, 0o600);
+        set_mode(&external, 0o640);
+
+        let mut region = open_write(&path);
+        region.write_chunk_raw(0, 0, &raw_chunk(external_bytes(9))).unwrap();
+        region.close().unwrap();
+
+        // 置き換えたファイルが元の権限を引き継ぐ
+        assert_eq!(0o600, mode(&path));
+        assert_eq!(0o640, mode(&external));
+
+        // .mccもシンボリックリンクならリンク先を置き換える
+        let target = work.join("data.bin");
+        std::fs::rename(&external, &target).unwrap();
+        std::os::unix::fs::symlink("data.bin", &external).unwrap();
+
+        let mut region = open_write(&path);
+        region.write_chunk_raw(0, 0, &raw_chunk(external_bytes(10))).unwrap();
+        region.close().unwrap();
+
+        assert!(std::fs::symlink_metadata(&external).unwrap().file_type().is_symlink());
+        assert_eq!(external_bytes(10), std::fs::read(&target).unwrap());
+    }
+
+    #[test]
+    fn relative_link_inside_a_linked_directory_is_followed() {
+        let work = WorkDir::new("linked-directory");
+        let region_directory = work.join("real").join("region");
+        let store = work.join("real").join("store");
+        std::fs::create_dir_all(&region_directory).unwrap();
+        std::fs::create_dir(&store).unwrap();
+        let target = store.join("data.mca");
+        std::fs::write(&target, []).unwrap();
+
+        // ディレクトリのリンクの中に、相対パスで".."を含むリンクを置く
+        let link = region_directory.join("r.0.0.mca");
+        std::os::unix::fs::symlink("../store/data.mca", &link).unwrap();
+        std::os::unix::fs::symlink("real/region", work.join("link")).unwrap();
+
+        let path = work.join("link").join("r.0.0.mca");
+        let mut region = open_write(&path);
+        region.write_chunk(1, 0, &sample_chunk(1, 0), ChunkCompression::Zlib).unwrap();
+        region.close().unwrap();
+
+        // OSがたどるのと同じファイルを置き換える
+        assert_eq!(3 * SECTOR_SIZE as u64, file_len(&target));
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert_eq!(vec!["data.mca"], names(&store));
+        assert_eq!(vec!["link", "real"], names(&work.path));
+    }
+
+    #[test]
+    fn folder_eviction_failure_keeps_the_region() {
+        let work = WorkDir::new("eviction");
+        let path = work.join("r.0.0.mca");
+        let mut writer = RegionFolder::open(&work.path, RegionFileMode::ReadWrite).unwrap();
+        writer.write_chunk_nbt(0, 0, &sample_chunk(0, 0)).unwrap();
+        writer.close().unwrap();
+
+        let mut folder =
+            RegionFolder::open_with_limit(&work.path, RegionFileMode::ReadWrite, 1).unwrap();
+        let mut changed = sample_chunk(0, 0);
+        changed.set("Status", NbtTag::String(NbtString::new("minecraft:noise")));
+        folder.write_chunk_nbt(0, 0, &changed).unwrap();
+
+        // 権限による制限が効かない環境では確かめられない
+        if !restrict(&path, 0o444, || !can_write(&path)) {
+            return;
+        }
+
+        // 追い出せない間は、何度試してもIOになり、変更はキャッシュに残る
+        assert_code(folder.write_chunk_nbt(32, 0, &sample_chunk(32, 0)), ErrorCode::Io);
+        assert_eq!(1, folder.cached_region_count());
+        assert_code(folder.region(1, 0), ErrorCode::Io);
+        assert_eq!(1, folder.cached_region_count());
+
+        set_mode(&path, 0o644);
+        folder.write_chunk_nbt(32, 0, &sample_chunk(32, 0)).unwrap();
+        assert_eq!(1, folder.cached_region_count());
+        let chunk = open_read(&path).read_chunk(0, 0).unwrap().unwrap();
+        assert_eq!("minecraft:noise", chunk.get_string("Status").unwrap());
+        folder.close().unwrap();
+    }
+
+    #[test]
+    fn unreadable_external_file_is_an_io_error() {
+        let work = WorkDir::new("unreadable");
+        let path = make_region(&work.path);
+        let external = work.join("c.0.0.mcc");
+
+        // 権限による制限が効かない環境では確かめられない
+        if !restrict(&external, 0o000, || !can_write(&external)) {
+            return;
+        }
+
+        assert_code(open_read(&path).read_chunk_raw(0, 0), ErrorCode::Io);
+    }
+
+    #[test]
+    fn read_only_external_file_is_not_replaced() {
+        let work = WorkDir::new("read-only-mcc");
+        let path = make_region(&work.path);
+        let external = work.join("c.0.0.mcc");
+        let before = snapshot(&work.path);
+        let mut region = open_write(&path);
+        region.write_chunk_raw(0, 0, &raw_chunk(external_bytes(11))).unwrap();
+
+        // 権限による制限が効かない環境では確かめられない
+        if !restrict(&external, 0o444, || !can_write(&external)) {
+            return;
+        }
+
+        assert_code(region.flush(), ErrorCode::Io);
+        assert_eq!(before, snapshot(&work.path));
+
+        set_mode(&external, 0o644);
+        region.close().unwrap();
+        assert_eq!(external_bytes(11), std::fs::read(&external).unwrap());
+    }
+
+    #[test]
+    fn read_only_directory_is_an_io_error() {
+        let work = WorkDir::new("read-only-directory");
+        let directory = work.join("region");
+        std::fs::create_dir(&directory).unwrap();
+        let path = make_region(&directory);
+        let before = snapshot(&directory);
+        let mut region = open_write(&path);
+        assert!(region.delete_chunk(0, 0).unwrap());
+
+        // 権限による制限が効かない環境では確かめられない
+        if !restrict(&directory, 0o555, || !can_create_in(&directory)) {
+            return;
+        }
+
+        assert_code(region.flush(), ErrorCode::Io);
+        assert_eq!(before, snapshot(&directory));
+
+        set_mode(&directory, 0o755);
+        region.close().unwrap();
+        assert_eq!(vec!["r.0.0.mca"], names(&directory));
+    }
+
+    #[test]
+    fn folder_without_permission_is_an_io_error() {
+        let work = WorkDir::new("no-permission");
+        let directory = work.join("region");
+        std::fs::create_dir(&directory).unwrap();
+        make_region(&directory);
+        let mut folder = RegionFolder::open(&directory, RegionFileMode::ReadOnly).unwrap();
+
+        // 権限による制限が効かない環境では確かめられない
+        if !restrict(&directory, 0o000, || !can_create_in(&directory)) {
+            return;
+        }
+
+        // 読めないフォルダを「チャンクが無い」とみなさない
+        assert_code(folder.region_positions(), ErrorCode::Io);
+        assert_code(folder.chunk_positions(), ErrorCode::Io);
+        assert_code(folder.has_chunk(0, 0), ErrorCode::Io);
+        assert_code(folder.read_chunk(0, 0), ErrorCode::Io);
+        let file = RegionFile::open(directory.join("r.0.0.mca"), RegionFileMode::ReadOnly);
+        assert_code(file, ErrorCode::Io);
+        set_mode(&directory, 0o755);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 乱数で操作を選ぶテスト
+// ---------------------------------------------------------------------------
+
+/// 5言語で同じ操作の列になる疑似乱数
+struct SequenceRandom {
+    state: u32,
+}
+
+impl SequenceRandom {
+    fn below(&mut self, bound: usize) -> usize {
+        self.state = self.state.wrapping_mul(1664525).wrapping_add(1013904223);
+        (self.state >> 8) as usize % bound
+    }
+}
+
+/// 内部と外部の境目の前後を含む大きさ
+const SIZES: [usize; 9] =
+    [1, 100, 4090, 4091, 4092, MAX_INLINE - 1, MAX_INLINE, MAX_INLINE + 1, MAX_INLINE + 2];
+
+/// 同じバイトの繰り返しで表したチャンクの中身を、値と長さで持つ
+type Model = std::collections::BTreeMap<i32, (u8, usize)>;
+
+/// 読める内容がモデルと一致するかを確かめる
+fn check_model(region: &RegionFile, expected: &Model) {
+    // 使う座標はすべて調べる
+    for index in 0..6 {
+        let raw = region.read_chunk_raw(index, 0).unwrap();
+
+        match expected.get(&index) {
+            None => assert!(raw.is_none()),
+            Some((fill, size)) => {
+                let raw = raw.expect("チャンクが無い");
+                assert!(raw.data == vec![*fill; *size], "内容が一致しない");
+                assert_eq!(*size > MAX_INLINE, raw.external);
+            }
+        }
+    }
+}
+
+/// ディスク上のファイルが最後に書き出した状態と一致するかを確かめる
+fn check_files(directory: &Path, saved: &Model) {
+    let mut expected = vec!["r.0.0.mca".to_string()];
+
+    // 大きいチャンクだけが.mccを持つ
+    for (index, (_, size)) in saved {
+        // 内部に収まらないチャンクの分を足す
+        if *size > MAX_INLINE {
+            expected.push(format!("c.{index}.0.mcc"));
+        }
+    }
+
+    expected.sort();
+    assert_eq!(expected, names(directory));
+    check_model(&open_read(&directory.join("r.0.0.mca")), saved);
+}
+
+#[test]
+fn random_operations_match_a_model() {
+    let work = WorkDir::new("model");
+    let path = work.join("r.0.0.mca");
+    let mut random = SequenceRandom { state: 20261229 };
+    let mut current = Model::new();
+    let mut saved = Model::new();
+
+    open_write(&path).flush().unwrap();
+    let mut region = open_write(&path);
+
+    // 書き込み、削除、詰め直し、書き出し、開き直しを混ぜて繰り返す
+    for step in 0..120usize {
+        let operation = random.below(10);
+        let index = random.below(6) as i32;
+
+        // 10通りのうち4つは書き込み、2つは削除にする
+        if operation < 4 {
+            let size = SIZES[random.below(SIZES.len())];
+            let fill = (step % 251) as u8;
+            region.write_chunk_raw(index, 0, &raw_chunk(vec![fill; size])).unwrap();
+            current.insert(index, (fill, size));
+        } else if operation < 6 {
+            assert_eq!(current.contains_key(&index), region.delete_chunk(index, 0).unwrap());
+            current.remove(&index);
+        } else if operation == 6 {
+            region.optimize().unwrap();
+        } else if operation == 7 {
+            region.flush().unwrap();
+            saved = current.clone();
+            check_files(&work.path, &saved);
+        } else if operation == 8 {
+            region.close().unwrap();
+            saved = current.clone();
+            check_files(&work.path, &saved);
+            region = open_write(&path);
+        } else {
+            // 書き出さずに捨てると、最後に書き出した状態に戻る
+            check_files(&work.path, &saved);
+            std::mem::forget(std::mem::replace(&mut region, open_write(&path)));
+            current = saved.clone();
+        }
+
+        check_model(&region, &current);
+    }
+
+    region.close().unwrap();
+    check_files(&work.path, &current);
 }

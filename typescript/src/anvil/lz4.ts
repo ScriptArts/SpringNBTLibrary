@@ -24,9 +24,35 @@ const METHOD_COMPRESSED = 0x20;
 /** マッチの最小長 */
 const MIN_MATCH = 4;
 
+/** 圧縮後の1バイトから作れるバイト数の上限 */
+const MAX_EXPANSION = 255;
+
+/** 展開後の長さの上限を計算するときに足す余裕 */
+const EXPANSION_SLACK = 16;
+
+/**
+ * 展開先を最初に確保する大きさの目安
+ * 圧縮後の長さに対する倍率で、足りなければ伸ばす
+ */
+const INITIAL_EXPANSION = 8;
+
 /** 読み進めた位置を持ち回るための入れ物 */
 interface Cursor {
   position: number;
+}
+
+/**
+ * 展開先
+ * 宣言された長さを先に確保せず、書き込みに合わせて伸ばす
+ */
+interface Output {
+  bytes: Uint8Array;
+  written: number;
+  /**
+   * 宣言された展開後の長さ
+   * これを超えて書くことはできない
+   */
+  readonly limit: number;
 }
 
 /**
@@ -120,13 +146,22 @@ function validateLengths(compressedLength: number, originalLength: number): void
   if ((compressedLength === 0) !== (originalLength === 0)) {
     throw SpringNbtError.malformed("LZ4: ブロックの長さが片方だけ 0");
   }
+
+  // 圧縮後の長さから作れる量を超える宣言は、展開する前に弾く
+  if (originalLength > compressedLength * MAX_EXPANSION + EXPANSION_SLACK) {
+    throw SpringNbtError.malformed(`LZ4: 展開後の長さが大きすぎる: ${originalLength}`);
+  }
 }
 
 /** 素のLZ4ブロックを展開する */
 function decompressRawBlock(source: Uint8Array, originalLength: number): Uint8Array {
-  const output = new Uint8Array(originalLength);
+  const output: Output = {
+    // 宣言された長さではなく、実際にある入力の長さから見積もる
+    bytes: new Uint8Array(Math.min(originalLength, source.length * INITIAL_EXPANSION)),
+    written: 0,
+    limit: originalLength,
+  };
   const cursor: Cursor = { position: 0 };
-  let written = 0;
 
   // シーケンスを順に読む
   while (cursor.position < source.length) {
@@ -140,7 +175,7 @@ function decompressRawBlock(source: Uint8Array, originalLength: number): Uint8Ar
       literalLength += readLength(source, cursor);
     }
 
-    written = copyLiterals(source, cursor, output, written, literalLength);
+    copyLiterals(source, cursor, output, literalLength);
 
     // リテラルを出し切って入力が尽きたら、そこで終わり
     if (cursor.position >= source.length) {
@@ -154,7 +189,7 @@ function decompressRawBlock(source: Uint8Array, originalLength: number): Uint8Ar
     const offset = source[cursor.position] | (source[cursor.position + 1] << 8);
     cursor.position += 2;
 
-    if (offset === 0 || offset > written) {
+    if (offset === 0 || offset > output.written) {
       throw SpringNbtError.malformed(`LZ4: マッチのオフセットが不正: ${offset}`);
     }
 
@@ -165,16 +200,16 @@ function decompressRawBlock(source: Uint8Array, originalLength: number): Uint8Ar
       matchLength += readLength(source, cursor);
     }
 
-    written = copyMatch(output, written, offset, matchLength);
+    copyMatch(output, offset, matchLength);
   }
 
-  if (written !== originalLength) {
+  if (output.written !== originalLength) {
     throw SpringNbtError.malformed(
-      `LZ4: 展開後の長さが合わない（${written} と ${originalLength}）`,
+      `LZ4: 展開後の長さが合わない（${output.written} と ${originalLength}）`,
     );
   }
 
-  return output;
+  return output.bytes.subarray(0, output.written);
 }
 
 /** 255が続く形式の追加長さを読む */
@@ -197,39 +232,52 @@ function readLength(source: Uint8Array, cursor: Cursor): number {
   }
 }
 
-/** リテラルをそのまま出力へ写し、書き込み済みの長さを返す */
-function copyLiterals(
-  source: Uint8Array,
-  cursor: Cursor,
-  output: Uint8Array,
-  written: number,
-  length: number,
-): number {
+/** これから書く分が入るように、展開先を伸ばす */
+function reserve(output: Output, length: number): void {
+  if (output.written + length > output.limit) {
+    throw SpringNbtError.malformed("LZ4: 展開後の長さを超えた");
+  }
+
+  if (output.written + length <= output.bytes.length) {
+    return;
+  }
+
+  // 何度も伸ばさないよう、少なくとも倍にする
+  // 宣言された長さは超えない
+  const size = Math.min(output.limit, Math.max(output.written + length, output.bytes.length * 2));
+  const grown = new Uint8Array(size);
+  grown.set(output.bytes.subarray(0, output.written));
+  output.bytes = grown;
+}
+
+/** リテラルをそのまま出力へ写す */
+function copyLiterals(source: Uint8Array, cursor: Cursor, output: Output, length: number): void {
   if (cursor.position + length > source.length) {
     throw SpringNbtError.malformed("LZ4: リテラルが入力からはみ出している");
   }
 
-  if (written + length > output.length) {
-    throw SpringNbtError.malformed("LZ4: 展開後の長さを超えた");
-  }
-
-  output.set(source.subarray(cursor.position, cursor.position + length), written);
+  reserve(output, length);
+  output.bytes.set(source.subarray(cursor.position, cursor.position + length), output.written);
   cursor.position += length;
-  return written + length;
+  output.written += length;
 }
 
-/** 出力済みのバイト列からマッチを写し、書き込み済みの長さを返す */
-function copyMatch(output: Uint8Array, written: number, offset: number, length: number): number {
-  if (written + length > output.length) {
-    throw SpringNbtError.malformed("LZ4: 展開後の長さを超えた");
+/** 出力済みのバイト列からマッチを写す */
+function copyMatch(output: Output, offset: number, length: number): void {
+  reserve(output, length);
+  const bytes = output.bytes;
+  const to = output.written;
+  const from = to - offset;
+  output.written += length;
+
+  // コピー元と先が重ならなければ、まとめて写せる
+  if (offset >= length) {
+    bytes.copyWithin(to, from, from + length);
+    return;
   }
 
-  const from = written - offset;
-
-  // コピー元と先は重なりうるので1バイトずつ写す
+  // コピー元と先が重なるので1バイトずつ写す
   for (let index = 0; index < length; index++) {
-    output[written + index] = output[from + index];
+    bytes[to + index] = bytes[from + index];
   }
-
-  return written + length;
 }

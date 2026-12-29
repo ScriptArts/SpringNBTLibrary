@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using SpringNBTLibrary.Nbt;
 
 namespace SpringNBTLibrary.Anvil;
@@ -9,10 +10,12 @@ namespace SpringNBTLibrary.Anvil;
 /// <para>
 /// 開いたリージョンファイルはキャッシュし、<see cref="Close"/>でまとめて閉じる
 /// チャンク座標からリージョンを解決するので、利用側はリージョンの存在を意識しなくてよい
+/// ファイルの無いリージョンは読むだけでは開かず、ファイルもフォルダも作らない
 /// </para>
 /// <para>
 /// <see cref="RegionFile"/>はファイル全体をメモリへ載せるため、キャッシュには<see cref="MaxCachedRegions"/>件の上限がある
 /// 上限を超えると、最も長く使われていないものから書き出して閉じる
+/// 書き出せなかったリージョンは閉じずに残し、IOエラーになる
 /// 大きなワールドを端から走査してもメモリを使い切らない
 /// </para>
 /// <para>
@@ -62,7 +65,7 @@ public sealed class RegionFolder : IDisposable
     /// リージョンフォルダを開く
     /// </summary>
     /// <exception cref="SpringNbtException">
-    /// 読み取り専用でディレクトリが存在しない場合（<see cref="ErrorCode.Io"/>）、
+    /// 読み取り専用でディレクトリが存在しない場合とディレクトリでないパスを渡した場合（<see cref="ErrorCode.Io"/>）、
     /// または上限が1未満の場合（<see cref="ErrorCode.InvalidArgument"/>）
     /// </exception>
     /// <param name="directory">リージョンファイルが並ぶディレクトリ</param>
@@ -84,7 +87,14 @@ public sealed class RegionFolder : IDisposable
                 $"maxCachedRegions は 1 以上でなければならない: {maxCachedRegions}");
         }
 
-        if (!System.IO.Directory.Exists(directory) && mode == RegionFileMode.ReadOnly)
+        bool exists = RegionFiles.Exists(directory);
+
+        if (exists && !System.IO.Directory.Exists(directory))
+        {
+            throw new SpringNbtException(ErrorCode.Io, $"ディレクトリではない: {directory}");
+        }
+
+        if (!exists && mode == RegionFileMode.ReadOnly)
         {
             throw new SpringNbtException(
                 ErrorCode.Io, $"リージョンフォルダが存在しない: {directory}");
@@ -94,29 +104,46 @@ public sealed class RegionFolder : IDisposable
     }
 
     /// <summary>このフォルダに存在するリージョンの座標を列挙する</summary>
+    /// <remarks>まだファイルの無いリージョンも、チャンクがあれば含める</remarks>
     public IEnumerable<RegionPos> RegionPositions()
     {
         EnsureOpen();
+        HashSet<RegionPos> positions = new HashSet<RegionPos>();
 
-        // フォルダがまだ無いなら、リージョンは1つも無い
-        if (!System.IO.Directory.Exists(Directory))
+        // フォルダがまだ無いなら、ファイルは1つも無い
+        if (RegionFiles.Exists(Directory))
         {
-            yield break;
-        }
-
-        List<RegionPos> found = new List<RegionPos>();
-
-        // r.X.Z.mcaとして解釈できるファイルだけを拾う
-        foreach (string path in System.IO.Directory.EnumerateFiles(Directory, "r.*.mca"))
-        {
-            RegionPos? position = RegionPos.FromFileName(Path.GetFileName(path));
-
-            // r.X.Z.mcaとして解釈できるファイルだけを拾う
-            if (position is not null)
+            try
             {
-                found.Add(position.Value);
+                // r.X.Z.mcaとして解釈できるファイルだけを拾う
+                foreach (string path in System.IO.Directory.EnumerateFileSystemEntries(Directory, "r.*.mca"))
+                {
+                    RegionPos? position = RegionPos.FromFileName(Path.GetFileName(path));
+
+                    // リージョンの名前でないファイルは無視する
+                    if (position is not null)
+                    {
+                        positions.Add(position.Value);
+                    }
+                }
+            }
+            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
+            {
+                throw new SpringNbtException(ErrorCode.Io, $"リージョンフォルダを走査できない: {Directory}", error);
             }
         }
+
+        // まだ書き出していない新しいリージョンは、キャッシュから拾う
+        foreach ((RegionPos position, RegionFile file) in cache)
+        {
+            // チャンクの無いリージョンは、ファイルが無ければ含めない
+            if (file.HasAnyChunk)
+            {
+                positions.Add(position);
+            }
+        }
+
+        List<RegionPos> found = new List<RegionPos>(positions);
 
         // 走査順がファイルシステム依存にならないよう、座標で並べる
         found.Sort((left, right) =>
@@ -157,7 +184,7 @@ public sealed class RegionFolder : IDisposable
         string path = Path.Combine(Directory, position.FileName);
 
         // 読み取り専用では、存在しないリージョンは「チャンクが無い」としてnullを返す
-        if (!File.Exists(path) && mode == RegionFileMode.ReadOnly)
+        if (mode == RegionFileMode.ReadOnly && !RegionFiles.Exists(path))
         {
             return null;
         }
@@ -193,24 +220,34 @@ public sealed class RegionFolder : IDisposable
         while (cache.Count >= MaxCachedRegions && recentlyUsed.First is not null)
         {
             RegionPos oldest = recentlyUsed.First.Value;
-            recentlyUsed.RemoveFirst();
-            recentlyUsedNodes.Remove(oldest);
 
             if (cache.TryGetValue(oldest, out RegionFile? file))
             {
                 // 閉じる前に必ず書き出す
-                // 捨てると変更が失われる
+                // 書き出せなければ例外が出るので、キャッシュに残したままになる
                 file.Close();
-                cache.Remove(oldest);
             }
+
+            Forget(oldest);
+        }
+    }
+
+    /// <summary>リージョンをキャッシュから外す</summary>
+    private void Forget(RegionPos position)
+    {
+        cache.Remove(position);
+
+        // 最近使った列からも外す
+        if (recentlyUsedNodes.Remove(position, out LinkedListNode<RegionPos>? node))
+        {
+            recentlyUsed.Remove(node);
         }
     }
 
     /// <summary>チャンクが存在するか</summary>
     public bool HasChunk(int chunkX, int chunkZ)
     {
-        RegionPos region = new ChunkPos(chunkX, chunkZ).Region;
-        RegionFile? file = Region(region.X, region.Z);
+        RegionFile? file = ExistingRegionFor(chunkX, chunkZ);
 
         if (file is null)
         {
@@ -224,8 +261,7 @@ public sealed class RegionFolder : IDisposable
     /// 存在しなければnull</summary>
     public NbtCompound? ReadChunk(int chunkX, int chunkZ)
     {
-        RegionPos region = new ChunkPos(chunkX, chunkZ).Region;
-        RegionFile? file = Region(region.X, region.Z);
+        RegionFile? file = ExistingRegionFor(chunkX, chunkZ);
 
         if (file is null)
         {
@@ -254,8 +290,7 @@ public sealed class RegionFolder : IDisposable
     /// 削除できたらtrue</summary>
     public bool DeleteChunk(int chunkX, int chunkZ)
     {
-        RegionPos region = new ChunkPos(chunkX, chunkZ).Region;
-        RegionFile? file = Region(region.X, region.Z);
+        RegionFile? file = ExistingRegionFor(chunkX, chunkZ);
 
         if (file is null)
         {
@@ -287,18 +322,37 @@ public sealed class RegionFolder : IDisposable
     }
 
     /// <summary>開いている全リージョンの変更を書き出す</summary>
+    /// <remarks>1つ失敗しても残りをすべて試し、最初のエラーを返す</remarks>
     public void Flush()
     {
         EnsureOpen();
+        SpringNbtException? firstError = null;
 
-        // 開いているリージョンをすべて書き出す
-        foreach (RegionFile file in cache.Values)
+        // 使われていない順に、開いているリージョンをすべて書き出す
+        foreach (RegionPos position in recentlyUsed)
         {
-            file.Flush();
+            try
+            {
+                cache[position].Flush();
+            }
+            catch (SpringNbtException error)
+            {
+                // 残りを書き出してから、最初のエラーを知らせる
+                if (firstError is null)
+                {
+                    firstError = error;
+                }
+            }
         }
+
+        Rethrow(firstError);
     }
 
     /// <summary>開いている全リージョンを閉じる</summary>
+    /// <remarks>
+    /// 1つ失敗しても残りをすべて試し、最初のエラーを返す
+    /// 失敗したリージョンは残り、フォルダは閉じないので、もう一度呼べば続きを行える
+    /// </remarks>
     public void Close()
     {
         if (closed)
@@ -306,20 +360,60 @@ public sealed class RegionFolder : IDisposable
             return;
         }
 
-        // 開いているリージョンをすべて閉じる
-        foreach (RegionFile file in cache.Values)
+        SpringNbtException? firstError = null;
+
+        // 閉じられたものから順にキャッシュから外すので、並びを写してからたどる
+        foreach (RegionPos position in new List<RegionPos>(recentlyUsed))
         {
-            file.Close();
+            try
+            {
+                cache[position].Close();
+            }
+            catch (SpringNbtException error)
+            {
+                // 残りを閉じてから、最初のエラーを知らせる
+                if (firstError is null)
+                {
+                    firstError = error;
+                }
+
+                continue;
+            }
+
+            Forget(position);
         }
 
-        cache.Clear();
-        recentlyUsed.Clear();
-        recentlyUsedNodes.Clear();
+        Rethrow(firstError);
         closed = true;
+    }
+
+    /// <summary>覚えておいたエラーがあれば、元のスタックトレースのまま送出する</summary>
+    private static void Rethrow(SpringNbtException? error)
+    {
+        // 失敗が1つも無ければ何もしない
+        if (error is not null)
+        {
+            ExceptionDispatchInfo.Throw(error);
+        }
     }
 
     /// <inheritdoc/>
     public void Dispose() => Close();
+
+    /// <summary>読み取りや削除の対象になるリージョンを返す
+    /// ファイルもキャッシュも無ければ、開かずにnull</summary>
+    private RegionFile? ExistingRegionFor(int chunkX, int chunkZ)
+    {
+        EnsureOpen();
+        RegionPos region = new ChunkPos(chunkX, chunkZ).Region;
+
+        if (!cache.ContainsKey(region) && !RegionFiles.Exists(Path.Combine(Directory, region.FileName)))
+        {
+            return null;
+        }
+
+        return Region(region.X, region.Z);
+    }
 
     private void EnsureOpen()
     {

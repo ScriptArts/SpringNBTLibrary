@@ -4,22 +4,25 @@
  *
  * 開いたリージョンファイルはキャッシュし、`close()`でまとめて閉じる
  * チャンク座標からリージョンを解決するので、利用側はリージョンの存在を意識しなくてよい
+ * ファイルの無いリージョンは読むだけでは開かず、ファイルもフォルダも作らない
  *
  * `RegionFile`はファイル全体をメモリへ載せるため、キャッシュには`maxCachedRegions`件の上限がある
  * 上限を超えると、最も長く使われていないものから書き出して閉じる
+ * 書き出せなかったリージョンは閉じずに残し、IOエラーになる
  * 大きなワールドを端から走査してもメモリを使い切らない
  *
  * このため`region()`が返した参照は、**別のリージョンへアクセスすると閉じられている場合がある**
  * 参照を保持せず、必要なたびに取得すること
  */
 
-import { existsSync, readdirSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
 
 import { ErrorCode, SpringNbtError } from "../errors.js";
 import { NbtCompound } from "../nbt/index.js";
-import { ChunkPos, RegionPos } from "./pos.js";
-import { RegionFile, RegionFileMode } from "./regionFile.js";
+import { statIfExists } from "./files.js";
+import { ChunkPos, RegionPos, ensureInt32Coordinates } from "./pos.js";
+import { RegionFile, RegionFileMode, hasAnyChunk } from "./regionFile.js";
 
 /**
  * 同時に開いておくリージョンファイル数の既定の上限
@@ -64,7 +67,8 @@ export class RegionFolder {
   /**
    * リージョンフォルダを開く
    *
-   * @throws {SpringNbtError} 読み取り専用でディレクトリが存在しない場合、または上限が1未満の場合
+   * @throws {SpringNbtError} 読み取り専用でディレクトリが存在しない場合、
+   *   ディレクトリでないパスを渡した場合、または上限が1未満の場合
    */
   static open(
     directory: string,
@@ -77,42 +81,66 @@ export class RegionFolder {
       );
     }
 
-    if (!existsSync(directory) && mode === RegionFileMode.ReadOnly) {
+    const info = statIfExists(directory);
+
+    if (info !== undefined && !info.isDirectory()) {
+      throw new SpringNbtError(ErrorCode.Io, `ディレクトリではない: ${directory}`);
+    }
+
+    if (info === undefined && mode === RegionFileMode.ReadOnly) {
       throw new SpringNbtError(ErrorCode.Io, `リージョンフォルダが存在しない: ${directory}`);
     }
 
     return new RegionFolder(directory, mode, maxCachedRegions);
   }
 
-  /** このフォルダに存在するリージョンの座標を返す */
+  /**
+   * このフォルダに存在するリージョンの座標を返す
+   * まだファイルの無いリージョンも、チャンクがあれば含める
+   */
   regionPositions(): RegionPos[] {
     this.#ensureOpen();
+    const found = new Map<string, RegionPos>();
 
-    if (!existsSync(this.directory)) {
-      return [];
+    // フォルダがまだ無いなら、ファイルは1つも無い
+    if (statIfExists(this.directory) !== undefined) {
+      let names: string[];
+
+      try {
+        names = readdirSync(this.directory);
+      } catch (error) {
+        throw new SpringNbtError(ErrorCode.Io, `リージョンフォルダを走査できない: ${this.directory}`, {
+          cause: error,
+        });
+      }
+
+      // r.X.Z.mcaとして解釈できるファイルだけを拾う
+      for (const name of names) {
+        const position = RegionPos.fromFileName(name);
+
+        if (position !== undefined) {
+          found.set(position.key, position);
+        }
+      }
     }
 
-    const found: RegionPos[] = [];
-
-    // r.X.Z.mcaとして解釈できるファイルだけを拾う
-    for (const name of readdirSync(this.directory)) {
-      const position = RegionPos.fromFileName(name);
-
-      if (position !== undefined) {
-        found.push(position);
+    // まだ書き出していない新しいリージョンは、キャッシュから拾う
+    for (const file of this.#cache.values()) {
+      // チャンクの無いリージョンは、ファイルが無ければ含めない
+      if (hasAnyChunk(file)) {
+        const position = new RegionPos(file.regionX, file.regionZ);
+        found.set(position.key, position);
       }
     }
 
     // 走査順がファイルシステム依存にならないよう、座標で並べる
-    found.sort((left, right) => {
+    return [...found.values()].sort((left, right) => {
       if (left.z !== right.z) {
         return left.z - right.z;
       }
 
       return left.x - right.x;
     });
-
-    return found;
   }
 
   /**
@@ -121,6 +149,8 @@ export class RegionFolder {
    */
   region(regionX: number, regionZ: number): RegionFile | undefined {
     this.#ensureOpen();
+    // ファイル名を作る前に、座標の値を調べる
+    ensureInt32Coordinates(regionX, regionZ);
     const position = new RegionPos(regionX, regionZ);
     const cached = this.#cache.get(position.key);
 
@@ -132,7 +162,7 @@ export class RegionFolder {
     const path = join(this.directory, position.fileName);
 
     // 読み取り専用では、存在しないリージョンは「チャンクが無い」としてundefinedを返す
-    if (!existsSync(path) && this.#mode === RegionFileMode.ReadOnly) {
+    if (this.#mode === RegionFileMode.ReadOnly && statIfExists(path) === undefined) {
       return undefined;
     }
 
@@ -161,26 +191,23 @@ export class RegionFolder {
   #evictUntilBelowLimit(): void {
     // 上限に達している間、いちばん長く使っていないものから閉じる
     while (this.#cache.size >= this.maxCachedRegions && this.#recentlyUsed.length > 0) {
-      const oldest = this.#recentlyUsed.shift();
-
-      if (oldest === undefined) {
-        break;
-      }
-
+      const oldest = this.#recentlyUsed[0];
       const file = this.#cache.get(oldest);
 
       if (file !== undefined) {
         // 閉じる前に必ず書き出す
-        // 捨てると変更が失われる
+        // 書き出せなければ例外が出るので、キャッシュに残したままになる
         file.close();
         this.#cache.delete(oldest);
       }
+
+      this.#recentlyUsed.shift();
     }
   }
 
   /** チャンクが存在するか */
   hasChunk(chunkX: number, chunkZ: number): boolean {
-    const file = this.#regionFor(chunkX, chunkZ);
+    const file = this.#existingRegionFor(chunkX, chunkZ);
 
     if (file === undefined) {
       return false;
@@ -194,7 +221,7 @@ export class RegionFolder {
    * 存在しなければundefined
    */
   readChunk(chunkX: number, chunkZ: number): NbtCompound | undefined {
-    const file = this.#regionFor(chunkX, chunkZ);
+    const file = this.#existingRegionFor(chunkX, chunkZ);
 
     if (file === undefined) {
       return undefined;
@@ -221,7 +248,7 @@ export class RegionFolder {
    * 削除できたらtrue
    */
   deleteChunk(chunkX: number, chunkZ: number): boolean {
-    const file = this.#regionFor(chunkX, chunkZ);
+    const file = this.#existingRegionFor(chunkX, chunkZ);
 
     if (file === undefined) {
       return false;
@@ -248,33 +275,97 @@ export class RegionFolder {
     return result;
   }
 
-  /** 開いている全リージョンの変更を書き出す */
+  /**
+   * 開いている全リージョンの変更を書き出す
+   *
+   * 1つ失敗しても残りをすべて試し、最初のエラーを返す
+   */
   flush(): void {
     this.#ensureOpen();
+    let firstError: SpringNbtError | undefined;
 
-    // 開いているリージョンをすべて書き出す
-    for (const file of this.#cache.values()) {
-      file.flush();
+    // 使われていない順に、開いているリージョンをすべて書き出す
+    for (const key of [...this.#recentlyUsed]) {
+      try {
+        this.#cache.get(key)!.flush();
+      } catch (error) {
+        if (!(error instanceof SpringNbtError)) {
+          throw error;
+        }
+
+        // 残りを書き出してから、最初のエラーを知らせる
+        if (firstError === undefined) {
+          firstError = error;
+        }
+      }
+    }
+
+    if (firstError !== undefined) {
+      throw firstError;
     }
   }
 
-  /** 開いている全リージョンを閉じる */
+  /**
+   * 開いている全リージョンを閉じる
+   *
+   * 1つ失敗しても残りをすべて試し、最初のエラーを返す
+   * 失敗したリージョンは残り、フォルダは閉じないので、もう一度呼べば続きを行える
+   */
   close(): void {
     if (this.#closed) {
       return;
     }
 
-    // 開いているリージョンをすべて閉じる
-    for (const file of this.#cache.values()) {
-      file.close();
+    let firstError: SpringNbtError | undefined;
+
+    // 閉じられたものから順にキャッシュから外すので、並びを写してからたどる
+    for (const key of [...this.#recentlyUsed]) {
+      try {
+        this.#cache.get(key)!.close();
+      } catch (error) {
+        if (!(error instanceof SpringNbtError)) {
+          throw error;
+        }
+
+        // 残りを閉じてから、最初のエラーを知らせる
+        if (firstError === undefined) {
+          firstError = error;
+        }
+
+        continue;
+      }
+
+      this.#cache.delete(key);
+      this.#recentlyUsed.splice(this.#recentlyUsed.indexOf(key), 1);
     }
 
-    this.#cache.clear();
-    this.#recentlyUsed.length = 0;
+    if (firstError !== undefined) {
+      throw firstError;
+    }
+
     this.#closed = true;
   }
 
+  /**
+   * 読み取りや削除の対象になるリージョンを返す
+   * ファイルもキャッシュも無ければ、開かずにundefined
+   */
+  #existingRegionFor(chunkX: number, chunkZ: number): RegionFile | undefined {
+    this.#ensureOpen();
+    // リージョン座標を計算すると値が変わるので、先に調べる
+    ensureInt32Coordinates(chunkX, chunkZ);
+    const position = new ChunkPos(chunkX, chunkZ).region;
+
+    if (!this.#cache.has(position.key) && statIfExists(join(this.directory, position.fileName)) === undefined) {
+      return undefined;
+    }
+
+    return this.region(position.x, position.z);
+  }
+
   #regionFor(chunkX: number, chunkZ: number): RegionFile | undefined {
+    // リージョン座標を計算すると値が変わるので、先に調べる
+    ensureInt32Coordinates(chunkX, chunkZ);
     const position = new ChunkPos(chunkX, chunkZ).region;
     return this.region(position.x, position.z);
   }

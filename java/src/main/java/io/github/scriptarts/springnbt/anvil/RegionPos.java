@@ -21,6 +21,8 @@ public record RegionPos(int x, int z) {
     /**
      * {@code r.X.Z.mca}形式のファイル名から座標を得る
      *
+     * <p>読んだ座標から{@link #fileName()}で作り直した名前が、入力と同じものだけを受け付ける
+     *
      * @param fileName ファイル名
      * @return 座標
      * 解釈できなければnull
@@ -33,10 +35,19 @@ public record RegionPos(int x, int z) {
             return null;
         }
 
+        RegionPos position;
+
         try {
-            return new RegionPos(Integer.parseInt(parts[1]), Integer.parseInt(parts[2]));
+            position = new RegionPos(Integer.parseInt(parts[1]), Integer.parseInt(parts[2]));
         } catch (NumberFormatException error) {
             return null;
         }
+
+        // +1や007のような別の書き方は受け付けない
+        if (!position.fileName().equals(fileName)) {
+            return null;
+        }
+
+        return position;
     }
 }
