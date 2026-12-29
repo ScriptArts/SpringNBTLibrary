@@ -105,6 +105,7 @@ overworld.SetBlock(100, 64, -200, stone);
 ### 付随データは自動で取り除かれる
 
 チェストのあった座標に石を置くと、`block_entities`に残っていたチェストの中身は自動で取り除かれます。
+取り除くのはブロックの種類（ブロックID）が変わるときだけです。チェストの向きや水没を変えても、中身は残ります。
 `block_ticks` / `fluid_ticks`も同様です。
 1.17までのチャンクでは`Level`の中の`TileEntities` / `TileTicks` / `LiquidTicks`から取り除きます。
 
@@ -118,6 +119,8 @@ overworld.SetBlock(100, 64, -200, "minecraft:stone");
 
 同じブロック状態を置き直したときは何も起きません。
 状態が変わっていない以上、付随データを触る理由がないからです。
+
+座標の`x` `y` `z`がそろっていない要素や、`Int`でない要素は、どの座標を指すのか判断できないので残します。
 
 逆に、新しいブロックが必要とする`block_entity`（置いたのがチェストなら空のチェスト）は生成しません。必要なら生のNBTへ直接足してください。
 
@@ -150,6 +153,9 @@ foreach (BlockPos pos in area.Positions())
 overworld.Flush();
 ```
 
+`SizeX`などの長さと`Volume`は64ビット整数です。`Volume`が64ビットに収まらない範囲では`INVALID_ARGUMENT`になります。
+TypeScriptでは、座標に小数や32ビットを超える値を渡すと`INVALID_ARGUMENT`になります。プレイヤーの座標（小数）を使うときは`Math.floor`で切り捨ててから渡してください。
+
 `BlockPos`からはチャンク座標も引けます。
 
 ```csharp
@@ -161,6 +167,7 @@ int localX = pos.LocalX;         // 4
 ### 書き戻される対象
 
 ブロックやバイオームを書き換えたチャンクには変更フラグが立ち、`Flush`は変更フラグの立ったチャンクだけを書き戻します。
+`ChunkSection.BlockStates.Fill`のようにコンテナを直接書き換えた場合や、`Compact`でパレットが縮んだ場合も、変更フラグが立ちます。
 
 ```csharp
 Chunk chunk = overworld.Chunk(6, -13)!;
@@ -170,6 +177,8 @@ chunk.IsModified;   // true
 
 同じ状態を置き直しただけなら何も起きないので、変更フラグも立ちません。
 `Raw`を直接いじったときは変更フラグが立たないので、自分で立ててください。
+
+`Chunk.ToNbt`と`ChunkSection.ToNbt`は、チャンクと何も共有しない複製を返します。返されたNBTを書き換えても、チャンクには反映されません。
 
 ---
 

@@ -80,7 +80,7 @@ WorldOpenOptions options = new WorldOpenOptions { Writable = true };
 using MinecraftWorld world = MinecraftWorld.Open(worldPath, options);
 ```
 
-> 書き込みで開くと`session.lock`を確認します（C# / Java / Python(POSIX)のみ）。
+> 書き込みで開くと`session.lock`を確認します（C# / Java / Python(POSIX)のみ）。Linuxでも、起動中のMinecraftが持つロックを検出します。
 > TypeScriptとRustは確認しないので、Minecraftが起動していないことを呼び出し側で確かめてください。
 
 ---
@@ -116,6 +116,8 @@ NbtCompound data = level.Data;
 - `IsHardcore`は`hardcore`を読みます
 - `SpawnDimension`は、スポーン地点の次元を持つキーが無いので`UNSUPPORTED_FEATURE`になります
 
+1.21.9から1.21.11の`level.dat`は、スポーン地点を`Data.spawn`にまとめて持ちます。`Data.spawn`があれば、`SpawnPos`と`SpawnDimension`はそこから読みます。
+
 ### 分離されたデータファイル
 
 26.xでは、ゲームルールなどは`level.dat`にはもう入っていません。
@@ -145,6 +147,10 @@ Dimension? overworld = world.Dimension("minecraft:overworld");
 存在しない次元（まだ生成されていない、など）は`null`になります。
 
 カスタム次元も同じように扱えます。データパックが作った`dimensions/mypack/mydim/`は`"mypack:mydim"`で開けます。
+次元のパスは`/`を含むこともあります。`dimensions/mypack/sub/dim/`は`"mypack:sub/dim"`です。
+`region` `entities` `poi` `data`のどれかのフォルダを直接持つフォルダを次元とみなします。
+
+閉じた次元は、`Dimension`を呼び直すと新しく開きます。
 
 ### 次元の中身
 
@@ -183,6 +189,11 @@ foreach (string uuid in world.PlayerIds())
 overworld.Flush();     // 変更したチャンクを書き戻す
 world.SaveLevel();     // level.datを書き戻す
 ```
+
+`Flush`は、チャンクを読んだ位置へ書き戻します。書き戻せなかったチャンクは変更の印が残るので、原因を直してもう一度`Flush`を呼んでください。
+
+自分で作ったチャンクや、`RegionFolder`から直接読んだチャンクは`SaveChunk`で書き戻します。書いたあとは、そのチャンクがキャッシュに入ります。
+同じ位置のキャッシュに未保存の変更があるときは`INVALID_ARGUMENT`になるので、先に`Flush`してください。
 
 `SaveLevel`は一時ファイルへ書き、内容をディスクへ確実に書き出してから置き換えます。
 書き込み中に落ちても`level.dat`が破損しないようにするためです。直前の内容は`level.dat_old`へ退避されます。

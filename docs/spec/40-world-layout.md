@@ -70,8 +70,16 @@ Java版のセーブデータのディレクトリ構成と`level.dat`の扱い�
 > | `<world>/stats/<uuid>.json` | `<world>/players/stats/<uuid>.json` |
 > | `<world>/data/*.dat`（雑多） | `<world>/data/minecraft/<用途>.dat`に整理 |
 
+次元のパスは`/`を含むことがあり、そのまま入れ子のフォルダになる（`mypack:sub/dim`は`dimensions/mypack/sub/dim/`）。
+本ライブラリは`dimensions/<名前空間>/`の下を再帰でたどり、`region` `entities` `poi` `data`のどれかのフォルダを直接持つフォルダを次元とする。
+
+- 次元IDは`<名前空間>:<パス>`で、パスの区切りは`/`
+- 次元の中にさらに次元があれば、両方を次元とする
+- `region` `entities` `poi` `data`という名前のフォルダの中へは降りない
+- 上の階層を指すシンボリックリンクは、たどらない。ワールドのフォルダや、さらにその上を指すリンクも同じ
+
 生成されていない次元のディレクトリは存在しないことがある（実データでは`the_nether` / `the_end`に`data/`だけがあり、`region/`は無かった）。
-**ディレクトリの有無で判断し、無い場合は「チャンクが1つも無い次元」として扱う。**
+`region/`が無い次元は「チャンクが1つも無い次元」として扱う。
 
 ---
 
@@ -113,6 +121,8 @@ Gzip圧縮されたNBT。ルートは空名の`TAG_Compound`で、`Data`キー�
 > | `Data.ScheduledEvents` | `data/minecraft/scheduled_events.dat`へ分離 |
 > | `Data.BorderCenterX`ほか | 次元ごとの`data/minecraft/world_border.dat`へ分離 |
 > | `Data.DragonFight` | `the_end`の`data/minecraft/ender_dragon_fight.dat`へ分離 |
+
+スポーン地点の`Data.spawn`への統合は1.21.9で入ったので、1.21.9から1.21.11の`level.dat`にも`Data.spawn`がある（→ 5.2）。
 
 `Chunk`と同様、**未知のキーもすべて保持する**。
 
@@ -169,11 +179,15 @@ Minecraftは起動中、このファイルを排他ロックする（実デー�
 
 | 言語 | 確認する | 手段 |
 |---|:--:|---|
-| C# | ○ | `FileStream`を`FileShare.None`で開く |
+| C# | ○ | `FileStream`を`FileShare.None`で開く。LinuxではPOSIXのレコードロック（`FileStream.Lock`）も試す |
 | Java | ○ | `FileChannel.tryLock()` |
-| Python | △ | `fcntl.flock`。`fcntl`の無い環境（Windows）では確認しない |
+| Python | △ | `fcntl.lockf`と`fcntl.flock`の両方。`fcntl`の無い環境（Windows）では確認しない |
 | TypeScript | ✕ | Nodeに移植性のあるファイルロックAPIが無い |
 | Rust | ✕ | `std`に無い。外部クレートが要る |
+
+Minecraftのロックは、LinuxとmacOSではPOSIXのレコードロックになる。
+Linuxでは`flock`とレコードロックが干渉しないので、C#とPythonはレコードロックも試す。
+macOSでは`flock`がレコードロックと干渉するので、C#は`FileShare.None`だけで確かめる（`FileStream.Lock`はmacOSで使えない）。
 
 確認しない言語でも`ignore_session_lock`は受け取る。APIの形を揃えるためで、効果は無い。**確認しない言語を使う場合、Minecraftが起動していないことは呼び出し側で保証すること。**
 
@@ -212,6 +226,27 @@ Dimension
 `get_block` / `set_block`は**絶対ワールド座標**を取り、リージョン・チャンク・セクションを内部で解決する。存在しないチャンクに対する`get_block`は`None`、`set_block`は`INVALID_ARGUMENT`（チャンクを生成する機能は持たない）。
 
 `dimension()`や`region_folder()`などが`Option`を返すのは、生成されていない次元にはディレクトリ自体が無いため。
+
+`dimension()`は、前に返した次元が閉じられていれば新しく開く。
+`MinecraftWorld`を閉じたあとの`dimension` / `dimension_ids` / `player_ids` / `player` / `data_file` / `save_level`と、閉じた次元の操作は`INVALID_ARGUMENT`。
+
+`player_ids`は、名前が小文字の`.dat`で終わる通常のファイルだけを返す。`player`と`data_file`は、通常のファイルが無ければ`None`を返す。
+シンボリックリンクはリンク先の種類で判定し、リンク先が無ければ通常のファイルとしない。
+C#はFIFOやソケットを通常のファイルと見分けられないので、フォルダとリンク先の無いリンクだけを除く。
+
+### 4.1 チャンクの書き戻しとキャッシュ
+
+`Dimension.chunk`で読んだチャンクは読んだ位置ごとにキャッシュする。
+
+- `flush`は、変更の印が立ったチャンク（[30 1.2](30-chunk-format.md#12-変更の検出と書き出した値の独立)）を、`xPos`と`zPos`ではなく読んだ位置へ書き戻す。`xPos`と`zPos`が位置と食い違うチャンクでも、ほかのチャンクを上書きしない
+- 変更の印はリージョンへ書けたあとに下ろす。`flush`が失敗したら印が残り、もう一度`flush`すれば書き戻せる
+- `save_chunk`は、`chunk`が返したチャンクなら読んだ位置へ、ほかのチャンクなら`xPos`と`zPos`の位置へ書く。書いたあと、キャッシュをそのチャンクに置き換える
+- `chunk`が返したチャンクでも、読んだあとで`xPos`か`zPos`を書き換えていれば、書き換えた位置へ書く。元の位置のディスクの内容は変えず、そのチャンクは元の位置のキャッシュから外す
+- `save_chunk`で書く位置のキャッシュに別のインスタンスがあり、未保存の変更を持つなら、書かずに`INVALID_ARGUMENT`にする
+
+Rustは借用の規則でキャッシュのチャンクをそのまま`save_chunk`へ渡せないので、複製を渡す。
+複製は読んだ位置を引き継ぐが、別のインスタンスとして扱う。
+また、引数が`&Chunk`なので、キャッシュには複製を置き、渡したチャンクの変更の印は下ろさない。
 
 ---
 
@@ -257,7 +292,8 @@ Dimension
 | `minecraft:the_end` | `DIM1/` |
 | `<ns>:<path>`（上の3つ以外） | `dimensions/<ns>/<path>/` |
 
-- オーバーワールドは直下に`region/`があるときだけ存在するとみなす。ほかの次元はディレクトリの有無で判断する
+- オーバーワールドは直下に`region/`があるときだけ存在するとみなす。ネザーとエンドは`DIM-1/` `DIM1/`のディレクトリの有無で判断する
+- `dimensions/`の下の次元は1.1の方法で探す
 - `dimension_ids`は、存在する標準の3次元をオーバーワールド、ネザー、エンドの順に並べ、そのあとに`dimensions/`の下の次元をIDの順に並べる。`dimensions/`の下に標準の3次元のIDと同じ名前のディレクトリがあっても、標準の次元としては数えない
 - `player_ids` / `player`は`playerdata/`を読む
 - `data_file`は`<次元のディレクトリ>/data/<名前>.dat`を読む。`MinecraftWorld.data_file`はワールドの直下の`data/<名前>.dat`を読むので、オーバーワールドの`Dimension.data_file`と同じファイルになる
@@ -271,9 +307,11 @@ Dimension
 
 | 取得子 | L1のキー | 内容 |
 |---|---|---|
-| `spawn_pos` | `Data.SpawnX` / `SpawnY` / `SpawnZ`（`Int`） | `[x, y, z]`にまとめて返す |
+| `spawn_pos` | `Data.spawn.pos`。無ければ`Data.SpawnX` / `SpawnY` / `SpawnZ`（`Int`） | `[x, y, z]`にまとめて返す |
 | `difficulty` | `Data.Difficulty`（`Byte`） | `0` `peaceful`、`1` `easy`、`2` `normal`、`3` `hard`に直して返す。ほかの値は`MALFORMED_DATA` |
 | `is_hardcore` | `Data.hardcore`（`Byte`） | |
-| `spawn_dimension` | 無し | `UNSUPPORTED_FEATURE` |
+| `spawn_dimension` | `Data.spawn.dimension` | `Data.spawn`が無ければ`UNSUPPORTED_FEATURE` |
+
+`Data.spawn`は1.21.9から使われている。1.21.9から1.21.11の`level.dat`はL1だが、`SpawnX`などを持たない。
 
 `data_version`、`version_name`、`level_name`、`time`、`game_type`はL2と同じキーを読む。

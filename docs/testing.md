@@ -24,6 +24,7 @@ python3 spec/tools/check_comments.py
 ```
 
 適合性テストは`spec/testdata/`のテストベクタを全言語の検証ツールに通し、出力を突き合わせます。
+SNBTと`BlockState.parse`のベクタは、1行に1件の入力を16進で書いたファイルです。期待する出力は`spec/tools/build_testdata.py`が仕様から組み立てます。
 
 手元のワールドで確かめるときは、Minecraftを終了させてから次を実行します。
 このツールはワールドに書き込みません。

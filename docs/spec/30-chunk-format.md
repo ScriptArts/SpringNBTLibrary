@@ -56,6 +56,21 @@
 
 `Chunk`型は解釈済みの値（`sections`など）と元の`NbtCompound`の両方を持ち、書き出し時は「解釈した部分（各セクションの`block_states`と`biomes`）を元のCompoundへ書き戻し、解釈していないキーはそのまま残す」方式をとる。
 
+### 1.2 変更の検出と書き出した値の独立
+
+`Chunk.is_modified`は、次のどれかがあれば真を返す。
+
+- `set_block` / `set_biome` / `set_biome_id` / `clear_heightmaps` / `invalidate_lighting`でチャンクを書き換えた
+- セクションの`PalettedContainer`を`set` / `fill` / `compact`で直接書き換えて、中身が変わった。`Chunk.compact`でパレット要素が減った場合も含む
+- 利用者が`is_modified`を真にした
+
+同じ値を書いただけのコンテナは変更とみなさない。
+`is_modified`を偽にすると、コンテナの変更の印もすべて下ろす。
+生のNBTを直接書き換えても印は立たないので、利用者が立てる。
+
+`Chunk.to_nbt`と`ChunkSection.to_nbt`は、元のNBTと何も共有しない複製を返す。
+返された値を書き換えても、チャンクは変わらない。
+
 ---
 
 ## 2. セクション
@@ -150,9 +165,11 @@ NBTレイヤの`NbtList`は包みを扱わない。
 ```
 
 - **プロパティは必ず名前の昇順に並べて出力する。** これにより、同じブロック状態は内部の並び順に関係なく常に同じ文字列になり、全言語で一致する
+- 昇順はUTF-16のコード単位の順で比べる。サロゲートペアになる文字は`U+E000`〜`U+FFFF`より前になる。パレットへ書くプロパティも同じ順にする
+- Rustの`properties`が返す`BTreeMap`はコードポイントの順なので、上の2種類の文字が名前に混じる場合だけ、文字列表現と順が違う
 - プロパティが空のときは角括弧ごと省略する
-- 解析時は名前空間の省略を許し、`minecraft:`を補う
-- 解析時のみ、`=`の前後と`,`の直後の空白を読み飛ばす。出力側は空白を入れない
+- 解析時は名前空間の省略を許し、`minecraft:`を補う。名前空間とパスのどちらも空にはできない
+- 解析時のみ、キーと値の前後の空白を取り除く。空白の文字は[11 1.1](11-snbt.md#11-空白)の表と同じ。出力側は空白を入れない
 
 解析の失敗はすべて`INVALID_ARGUMENT`（呼び出し側が渡した文字列の誤りであり、ファイルの中身の破損ではないため）。
 
@@ -162,6 +179,8 @@ NBTレイヤの`NbtList`は包みを扱わない。
 | `minecraft:oak_stairs[half=top,facing=north]` | `minecraft:oak_stairs[facing=north,half=top]` |
 | `minecraft:oak_stairs[]` | `minecraft:oak_stairs` |
 | `` （空文字列） | `INVALID_ARGUMENT` |
+| `[]` `[facing=north]` `minecraft:` `:stone` | `INVALID_ARGUMENT`（名前空間かパスが空） |
+| `minecraft:oak_stairs[facing=north,]` `minecraft:oak_stairs[,]` | `INVALID_ARGUMENT`（空の指定） |
 | `minecraft:oak_stairs[facing=north` | `INVALID_ARGUMENT`（閉じ括弧が無い） |
 | `minecraft:oak_stairs[]extra` | `INVALID_ARGUMENT`（`]`で終わっていない） |
 | `minecraft:oak_stairs[facing]` | `INVALID_ARGUMENT`（`=`が無い） |
@@ -207,6 +226,8 @@ block_ticks:    {i:"minecraft:cave_air", x:-36, y:55, z:-311, t:0, p:0}
 ### 2.4 ブロックを置き換えたときの掃除
 
 **ブロックを別の種類へ置き換えたら、その座標を指す2.3の要素をすべて取り除く。**
+種類はブロックIDで比べる。プロパティだけを変えた場合は、同じ種類とみなして取り除かない。
+チェストの向きや水没を変えても、中身は残る。Minecraftも同じ扱いである。
 
 取り除かないと、たとえばチェストのあった座標に石を置いたとき、`block_entities`にチェストの中身が残る。
 ブロックと中身が食い違った状態になり、Minecraft側で警告やアイテムの復活といった予期しない挙動を招く。
@@ -215,8 +236,10 @@ block_ticks:    {i:"minecraft:cave_air", x:-36, y:55, z:-311, t:0, p:0}
 | 状況 | 動作 |
 |---|---|
 | 別の種類のブロックを置いた | その座標の要素を3つのリストすべてから取り除く |
+| 同じ種類で、プロパティの違う状態を置いた | ブロックだけを置き換え、要素は残す |
 | 同じブロック状態を置き直した | 何もしない（状態が変わっていないので掃除する理由がない） |
-| 要素が`x` `y` `z`を持たない | 対象か判断できないので触らない |
+| 要素の`x` `y` `z`のどれかが無いか、`Int`でない | 対象か判断できないので触らない。エラーにもしない |
+| 3つのどれかがリストでない | 別の種類を置くときは`UNEXPECTED_TAG_TYPE`。チャンクは変えない |
 
 新しいブロックが本来必要とする`block_entity`（置いたのがチェストなら空のチェスト）は**生成しない**。
 どのブロックがblock entityを必要とするかを判定するにはブロック定義テーブルが要り、それ自体が別の成果物になるため。
@@ -309,6 +332,11 @@ Cuboid { min_x, min_y, min_z, max_x, max_y, max_z }
 ```
 
 `Cuboid`は**両端を含む**。`of(0, 0, 0, 0, 0, 0)`は1ブロックで、`volume()`は1。
+
+- `size_x` `size_y` `size_z`は64ビット整数で返す。両端が`i32`の下限と上限なら4294967296になる（C#とJavaは`long`、Rustは`i64`）
+- `volume`が64ビット整数に収まらなければ`INVALID_ARGUMENT`。Rustの`volume`は`Result`を返す
+- `positions`は、座標が`i32`の上限に達していても桁あふれせずに終わる
+- TypeScriptの`number`は小数や32ビットを超える値も持てる。そのままでは別のブロックを指すので、座標を受け取る`world`のメソッドは`i32`に収まる整数でない値を`INVALID_ARGUMENT`にする
 
 `positions()`の並びは**Y、Z、Xの順**とし、Xをいちばん内側で動かす。
 Xはチャンク内で連続するので、同じセクションに続けてアクセスできる。

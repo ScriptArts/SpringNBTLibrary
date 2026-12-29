@@ -18,13 +18,13 @@ NBTのタグ型・読み書き・SNBT。バージョンに依存しない純粋�
 | `byte` | `Byte` | `BYTE` | `Byte` | `BYTE` | `Byte` | TAG_Byte (1) |
 | `byte_array` | `ByteArray` | `BYTE_ARRAY` | `ByteArray` | `BYTE_ARRAY` | `ByteArray` | TAG_Byte_Array (7) |
 | `compound` | `Compound` | `COMPOUND` | `Compound` | `COMPOUND` | `Compound` | TAG_Compound (10) |
-| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
+| `copy` | — | — | — | — | `clone()` |  |
 | `double` | `Double` | `DOUBLE` | `Double` | `DOUBLE` | `Double` | TAG_Double (6) |
 | `end` | `End` | `END` | `End` | `END` | `End` |  |
-| `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
+| `equals` | `Equals()` | `equals()` | `===` | `==` | `==` |  |
 | `float` | `Float` | `FLOAT` | `Float` | `FLOAT` | `Float` | TAG_Float (5) |
 | `from_id` | `FromId()` | `fromId()` | `tagTypeFromId()` | `from_id()` | `from_id()` | タグIDからTagTypeを得る |
-| `id` | `Id` | `id()` | `id` | `id()` | `id()` |  |
+| `id` | — | `id()` | — | — | `id()` |  |
 | `int` | `Int` | `INT` | `Int` | `INT` | `Int` | TAG_Int (3) |
 | `int_array` | `IntArray` | `INT_ARRAY` | `IntArray` | `INT_ARRAY` | `IntArray` | TAG_Int_Array (11) |
 | `list` | `List` | `LIST` | `List` | `LIST` | `List` | TAG_List (9) |
@@ -33,77 +33,77 @@ NBTのタグ型・読み書き・SNBT。バージョンに依存しない純粋�
 | `short` | `Short` | `SHORT` | `Short` | `SHORT` | `Short` | TAG_Short (2) |
 | `string` | `String` | `STRING` | `String` | `STRING` | `String` | TAG_String (8) |
 | **NbtTag** | `NbtTag` | `NbtTag` | — | `NbtTag` | `NbtTag` | NBTのタグ |
-| `byte` | `Byte` | `BYTE` | `Byte` | `BYTE` | `Byte` |  |
-| `byte_array` | `ByteArray` | `BYTE_ARRAY` | `ByteArray` | `BYTE_ARRAY` | `ByteArray` |  |
-| `compound` | `Compound` | `COMPOUND` | `Compound` | `COMPOUND` | `Compound` |  |
-| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` | このタグの深いコピーを作る |
-| `double` | `Double` | `DOUBLE` | `Double` | `DOUBLE` | `Double` |  |
-| `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
-| `float` | `Float` | `FLOAT` | `Float` | `FLOAT` | `Float` |  |
-| `int` | `Int` | `INT` | `Int` | `INT` | `Int` |  |
-| `int_array` | `IntArray` | `INT_ARRAY` | `IntArray` | `INT_ARRAY` | `IntArray` |  |
-| `list` | `List` | `LIST` | `List` | `LIST` | `List` |  |
-| `long` | `Long` | `LONG` | `Long` | `LONG` | `Long` |  |
-| `long_array` | `LongArray` | `LONG_ARRAY` | `LongArray` | `LONG_ARRAY` | `LongArray` |  |
-| `short` | `Short` | `SHORT` | `Short` | `SHORT` | `Short` |  |
-| `string` | `String` | `STRING` | `String` | `STRING` | `String` |  |
-| `type` | `Type` | `type()` | `type` | `type` | `tag_type()` | このタグの型 |
+| `byte` | — | — | — | — | `Byte` |  |
+| `byte_array` | — | — | — | — | `ByteArray` |  |
+| `compound` | — | — | — | — | `Compound` |  |
+| `copy` | `Copy()` | `copy()` | — | `copy()` | `clone()` | このタグの深いコピーを作る |
+| `double` | — | — | — | — | `Double` |  |
+| `equals` | `Equals()` | `equals()` | — | `==` | `==` |  |
+| `float` | — | — | — | — | `Float` |  |
+| `int` | — | — | — | — | `Int` |  |
+| `int_array` | — | — | — | — | `IntArray` |  |
+| `list` | — | — | — | — | `List` |  |
+| `long` | — | — | — | — | `Long` |  |
+| `long_array` | — | — | — | — | `LongArray` |  |
+| `short` | — | — | — | — | `Short` |  |
+| `string` | — | — | — | — | `String` |  |
+| `type` | `Type` | `type()` | — | `type` | `tag_type()` | このタグの型 |
 | **NbtByte** | `NbtByte` | `NbtByte` | `NbtByte` | `NbtByte` | — |  |
-| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
-| `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
-| `to_string` | `ToString()` | `toString()` | `toString()` | `==` | `to_string()` |  |
-| `type` | `Type` | `type()` | `type` | `type` | `tag_type()` |  |
+| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | — |  |
+| `equals` | `Equals()` | `equals()` | `equals()` | `==` | — |  |
+| `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | — |  |
+| `type` | `Type` | `type()` | `type` | `type` | — |  |
 | `value` | `Value` | `value()` | `value()` | `value` | — | 保持している値 |
 | **NbtShort** | `NbtShort` | `NbtShort` | `NbtShort` | `NbtShort` | — |  |
-| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
-| `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
-| `to_string` | `ToString()` | `toString()` | `toString()` | `==` | `to_string()` |  |
-| `type` | `Type` | `type()` | `type` | `type` | `tag_type()` |  |
+| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | — |  |
+| `equals` | `Equals()` | `equals()` | `equals()` | `==` | — |  |
+| `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | — |  |
+| `type` | `Type` | `type()` | `type` | `type` | — |  |
 | `value` | `Value` | `value()` | `value()` | `value` | — | 保持している値 |
 | **NbtInt** | `NbtInt` | `NbtInt` | `NbtInt` | `NbtInt` | — |  |
-| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
-| `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
-| `to_string` | `ToString()` | `toString()` | `toString()` | `==` | `to_string()` |  |
-| `type` | `Type` | `type()` | `type` | `type` | `tag_type()` |  |
+| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | — |  |
+| `equals` | `Equals()` | `equals()` | `equals()` | `==` | — |  |
+| `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | — |  |
+| `type` | `Type` | `type()` | `type` | `type` | — |  |
 | `value` | `Value` | `value()` | `value()` | `value` | — | 保持している値 |
 | **NbtLong** | `NbtLong` | `NbtLong` | `NbtLong` | `NbtLong` | — |  |
-| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
-| `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
-| `to_string` | `ToString()` | `toString()` | `toString()` | `==` | `to_string()` |  |
-| `type` | `Type` | `type()` | `type` | `type` | `tag_type()` |  |
+| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | — |  |
+| `equals` | `Equals()` | `equals()` | `equals()` | `==` | — |  |
+| `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | — |  |
+| `type` | `Type` | `type()` | `type` | `type` | — |  |
 | `value` | `Value` | `value()` | `value()` | `value` | — | 保持している値 |
 | **NbtFloat** | `NbtFloat` | `NbtFloat` | `NbtFloat` | `NbtFloat` | — |  |
-| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
-| `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
-| `to_string` | `ToString()` | `toString()` | `toString()` | `==` | `to_string()` |  |
-| `type` | `Type` | `type()` | `type` | `type` | `tag_type()` |  |
+| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | — |  |
+| `equals` | `Equals()` | `equals()` | `equals()` | `==` | — |  |
+| `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | — |  |
+| `type` | `Type` | `type()` | `type` | `type` | — |  |
 | `value` | `Value` | `value()` | `value()` | `value` | — | 保持している値 |
 | **NbtDouble** | `NbtDouble` | `NbtDouble` | `NbtDouble` | `NbtDouble` | — |  |
-| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
-| `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
-| `to_string` | `ToString()` | `toString()` | `toString()` | `==` | `to_string()` |  |
-| `type` | `Type` | `type()` | `type` | `type` | `tag_type()` |  |
+| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | — |  |
+| `equals` | `Equals()` | `equals()` | `equals()` | `==` | — |  |
+| `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | — |  |
+| `type` | `Type` | `type()` | `type` | `type` | — |  |
 | `value` | `Value` | `value()` | `value` | `value` | — | 保持している値 |
 | **NbtByteArray** | `NbtByteArray` | `NbtByteArray` | `NbtByteArray` | `NbtByteArray` | — |  |
-| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
-| `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
-| `to_string` | `ToString()` | `toString()` | `toString()` | `==` | `to_string()` |  |
-| `type` | `Type` | `type()` | `type` | `type` | `tag_type()` |  |
+| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | — |  |
+| `equals` | `Equals()` | `equals()` | `equals()` | `==` | — |  |
+| `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | — |  |
+| `type` | `Type` | `type()` | `type` | `type` | — |  |
 | `value` | `Value` | `value()` | `value` | `value` | — | 保持している配列 |
 | **NbtIntArray** | `NbtIntArray` | `NbtIntArray` | `NbtIntArray` | `NbtIntArray` | — |  |
-| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
-| `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
-| `to_string` | `ToString()` | `toString()` | `toString()` | `==` | `to_string()` |  |
-| `type` | `Type` | `type()` | `type` | `type` | `tag_type()` |  |
+| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | — |  |
+| `equals` | `Equals()` | `equals()` | `equals()` | `==` | — |  |
+| `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | — |  |
+| `type` | `Type` | `type()` | `type` | `type` | — |  |
 | `value` | `Value` | `value()` | `value` | `value` | — | 保持している配列 |
 | **NbtLongArray** | `NbtLongArray` | `NbtLongArray` | `NbtLongArray` | `NbtLongArray` | — |  |
-| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
-| `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
-| `to_string` | `ToString()` | `toString()` | `toString()` | `==` | `to_string()` |  |
-| `type` | `Type` | `type()` | `type` | `type` | `tag_type()` |  |
+| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | — |  |
+| `equals` | `Equals()` | `equals()` | `equals()` | `==` | — |  |
+| `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | — |  |
+| `type` | `Type` | `type()` | `type` | `type` | — |  |
 | `value` | `Value` | `value()` | `value` | `value` | — | 保持している配列 |
 | **NbtString** | `NbtString` | `NbtString` | `NbtString` | `NbtString` | `NbtString` |  |
-| `as_string` | `AsString()` | `asString()` | `chunkCompressionAsString()` | `as_string()` | `as_str()` |  |
+| `as_string` | — | — | — | — | `as_str()` |  |
 | `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
 | `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
 | `from_utf16` | — | — | — | — | `from_utf16()` |  |
@@ -111,20 +111,20 @@ NBTのタグ型・読み書き・SNBT。バージョンに依存しない純粋�
 | `surrogates` | — | — | — | — | `Surrogates` |  |
 | `text` | — | — | — | — | `Text` |  |
 | `to_mutf8` | — | — | — | — | `to_mutf8()` |  |
-| `to_string` | `ToString()` | `toString()` | `toString()` | `==` | `to_string()` |  |
+| `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | `to_string()` |  |
 | `to_utf16` | — | — | — | — | `to_utf16()` |  |
-| `type` | `Type` | `type()` | `type` | `type` | `tag_type()` |  |
+| `type` | `Type` | `type()` | `type` | `type` | — |  |
 | `value` | `Value` | `value()` | `value()` | `value` | — | 保持している値 |
 | **NbtList** | `NbtList` | `NbtList` | `NbtList` | `NbtList` | `NbtList` | TAG_List |
 | `clear` | `Clear()` | `clear()` | `clear()` | `clear()` | `clear()` |  |
 | `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
 | `element_type` | `ElementType` | `elementType()` | `elementType()` | `element_type` | `element_type()` |  |
 | `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
-| `get` | `Get()` | `get()` | `get()` | `get()` | `get()` |  |
-| `remove` | `Remove()` | `remove()` | `remove()` | `remove()` | `remove()` |  |
-| `set` | `Set()` | `set()` | `set()` | `set()` | `set()` |  |
-| `to_string` | `ToString()` | `toString()` | `toString()` | `==` | `to_string()` |  |
-| `type` | `Type` | `type()` | `type` | `type` | `tag_type()` |  |
+| `get` | — | `get()` | `get()` | — | `get()` |  |
+| `remove` | `Remove()` | — | — | — | — |  |
+| `set` | — | `set()` | `set()` | — | `set()` |  |
+| `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | `to_string()` |  |
+| `type` | `Type` | `type()` | `type` | `type` | — |  |
 | `with_element_type` | — | — | — | — | `with_element_type()` |  |
 | **NbtCompound** | `NbtCompound` | `NbtCompound` | `NbtCompound` | `NbtCompound` | `NbtCompound` | TAG_Compound |
 | `clear` | `Clear()` | `clear()` | `clear()` | `clear()` | `clear()` | 全要素を削除する |
@@ -174,43 +174,44 @@ NBTのタグ型・読み書き・SNBT。バージョンに依存しない純粋�
 | `set_long_array` | `SetLongArray()` | `setLongArray()` | `setLongArray()` | `set_long_array()` | `set_long_array()` | TAG_Long_Arrayとして設定する |
 | `set_short` | `SetShort()` | `setShort()` | `setShort()` | `set_short()` | `set_short()` | TAG_Shortとして設定する |
 | `set_string` | `SetString()` | `setString()` | `setString()` | `set_string()` | `set_string()` | TAG_Stringとして設定する |
-| `to_string` | `ToString()` | `toString()` | `toString()` | `==` | `to_string()` |  |
-| `type` | `Type` | `type()` | `type` | `type` | `tag_type()` |  |
+| `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | `to_string()` |  |
+| `type` | `Type` | `type()` | `type` | `type` | — |  |
 | **NamedTag** | `NamedTag` | `NamedTag` | `NamedTag` | `NamedTag` | `NamedTag` | ルート名とルートタグの組 |
-| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
-| `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
+| `copy` | — | — | — | — | `clone()` |  |
+| `equals` | — | `equals()` | — | — | `==` |  |
 | `name` | `Name` | `name()` | `name` | `name` | `name` | ルート名 |
 | `tag` | `Tag` | `tag()` | `tag` | `tag` | `tag` | ルートタグ |
-| `to_string` | `ToString()` | `toString()` | `toString()` | `==` | `to_string()` |  |
+| `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | `to_string()` |  |
 | **Compression** | `Compression` | `Compression` | `Compression` | `Compression` | `Compression` | 圧縮方式 |
 | `auto` | `Auto` | `AUTO` | `Auto` | `AUTO` | `Auto` | 先頭バイトから自動判定する |
-| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
-| `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
+| `copy` | — | — | — | — | `clone()` |  |
+| `equals` | `Equals()` | `equals()` | `===` | `==` | `==` |  |
 | `gzip` | `Gzip` | `GZIP` | `Gzip` | `GZIP` | `Gzip` | GZip (RFC 1952) |
 | `none` | `None` | `NONE` | `None` | `NONE` | `None` | 無圧縮 |
 | `zlib` | `Zlib` | `ZLIB` | `Zlib` | `ZLIB` | `Zlib` | Zlib (RFC 1950) |
 | **NbtFormat** | `NbtFormat` | `NbtFormat` | `NbtFormat` | `NbtFormat` | `NbtFormat` | NBTのルートタグの並び方 |
-| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
-| `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
+| `copy` | — | — | — | — | `clone()` |  |
+| `equals` | `Equals()` | `equals()` | `===` | `==` | `==` |  |
 | `java` | `Java` | `JAVA` | `Java` | `JAVA` | `Java` | ファイル形式 |
 | `network` | `Network` | `NETWORK` | `Network` | `NETWORK` | `Network` | ネットワーク形式 (1.20.2以降) |
 | **NbtReadOptions** | `NbtReadOptions` | `NbtReadOptions` | `NbtReadOptions` | `NbtReadOptions` | `NbtReadOptions` | NBT読み込みのオプション |
 | `compression` | `Compression` | `compression()` | `compression` | `compression` | `compression` |  |
-| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
+| `copy` | — | — | — | — | `clone()` |  |
 | `default_max_depth` | — | `DEFAULT_MAX_DEPTH` | — | — | — |  |
 | `format` | `Format` | `format()` | `format` | `format` | `format` |  |
 | `max_decompressed_size` | `MaxDecompressedSize` | `maxDecompressedSize()` | `maxDecompressedSize` | `max_decompressed_size` | `max_decompressed_size` |  |
 | `max_depth` | `MaxDepth` | `maxDepth()` | `maxDepth` | `max_depth` | `max_depth` |  |
 | **NbtReadResult** | `NbtReadResult` | `NbtReadResult` | `NbtReadResult` | `NbtReadResult` | `NbtReadResult` | 位置を指定した読み込みの結果 |
-| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
+| `copy` | — | — | — | — | `clone()` |  |
 | `end` | `End` | `end()` | `end` | `end` | `end` | 読み終わった直後の位置 |
-| `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
+| `equals` | — | `equals()` | — | — | `==` |  |
 | `tag` | `Tag` | `tag()` | `tag` | `tag` | `tag` | 読んだタグ |
-| `to_string` | `ToString()` | `toString()` | `toString()` | `==` | `to_string()` |  |
+| `to_string` | — | `toString()` | — | `repr()` | — |  |
 | **NbtWriteOptions** | `NbtWriteOptions` | `NbtWriteOptions` | `NbtWriteOptions` | `NbtWriteOptions` | `NbtWriteOptions` | NBT書き込みのオプション |
 | `compression` | `Compression` | `compression()` | `compression` | `compression` | `compression` |  |
-| `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
+| `copy` | — | — | — | — | `clone()` |  |
 | `format` | `Format` | `format()` | `format` | `format` | `format` |  |
+| `max_depth` | `MaxDepth` | `maxDepth()` | `maxDepth` | `max_depth` | `max_depth` |  |
 | `uncompressed` | `Uncompressed` | `uncompressed()` | — | `uncompressed()` | `uncompressed()` | 無圧縮で書き出すオプション |
 | （モジュール関数） | — | — | — | — | — | 自由関数。C# / Java には自由関数が無いので静的クラスに置く |
 | `biome_index` | `BiomeIndex()` | `biomeIndex()` | `biomeIndex()` | `biome_index()` | `biome_index()` |  |
