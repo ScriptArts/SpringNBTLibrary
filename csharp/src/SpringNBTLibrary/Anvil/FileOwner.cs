@@ -34,10 +34,31 @@ internal static class FileOwner
     private const uint AttrObjectType = 0x00000008;
     private const uint RegularVnodeType = 1;
 
+    // errnoのうち、何も無いことを表す値（LinuxとmacOSで同じ）
+    private const int NoSuchEntry = 2;
+    private const int NotDirectory = 20;
+
+    // Linuxのerrnoで、システムコールが無いことと、許可されていないことを表す値
+    private const int NotImplemented = 38;
+    private const int NotPermitted = 1;
+
+    /// <summary>テストで、statxの呼び出しを差し替える
+    /// 呼んだスレッドにだけ効く</summary>
+    [ThreadStatic]
+    internal static Func<int>? StatxForTests;
+
     /// <summary>リンクをたどった先が通常のファイルか
     /// 調べられなければnull</summary>
-    internal static bool? IsRegularFile(string path)
+    internal static bool? IsRegularFile(string path) => IsRegularFile(path, out _);
+
+    /// <summary>リンクをたどった先が通常のファイルか
+    /// 調べられなければnull</summary>
+    /// <param name="path">調べるパス</param>
+    /// <param name="errorNumber">調べようとして失敗した理由のerrno
+    /// 調べられた場合と、調べる方法が無い場合は0</param>
+    internal static bool? IsRegularFile(string path, out int errorNumber)
     {
+        errorNumber = 0;
         byte[] name = Encoding.UTF8.GetBytes(Path.GetFullPath(path) + "\0");
 
         try
@@ -45,12 +66,12 @@ internal static class FileOwner
             // LinuxとmacOSでは呼ぶ関数が違う
             if (OperatingSystem.IsLinux())
             {
-                return IsRegularFileLinux(name);
+                return IsRegularFileLinux(name, out errorNumber);
             }
 
             if (OperatingSystem.IsMacOS())
             {
-                return IsRegularFileMacOs(name);
+                return IsRegularFileMacOs(name, out errorNumber);
             }
 
             return null;
@@ -105,22 +126,92 @@ internal static class FileOwner
         }
     }
 
-    private static bool? IsRegularFileLinux(byte[] name)
+    /// <summary>errnoが、そのパスに何も無いことを表すか</summary>
+    internal static bool IsNothingThere(int error) => error is NoSuchEntry or NotDirectory;
+
+    /// <summary>statxのシステムコールの番号
+    /// x64とarm64のほかのCPUではnull</summary>
+    internal static nint? StatxSystemCallNumber(Architecture architecture)
     {
+        // 番号はCPUごとに違う
+        if (architecture == Architecture.X64)
+        {
+            return 332;
+        }
+
+        // arm64は別の番号を使う
+        if (architecture == Architecture.Arm64)
+        {
+            return 291;
+        }
+
+        return null;
+    }
+
+    private static bool? IsRegularFileLinux(byte[] name, out int errorNumber)
+    {
+        errorNumber = 0;
+
         // struct statxは256バイトで、先頭から28バイトの位置に2バイトのmodeがある
         byte[] buffer = new byte[256];
+        int? result = StatxTypeOf(name, buffer);
+
+        // 呼ぶ方法が無ければ、種類は分からないとする
+        if (result is null)
+        {
+            return null;
+        }
 
         // 調べられなければ、種類は分からないとする
-        if (statx(CurrentDirectory, name, 0, StatxType, buffer) != 0)
+        if (result.Value != 0)
         {
+            int reason = Marshal.GetLastWin32Error();
+
+            // システムコールが無いか許可されていない場合は、ファイルを調べられない理由ではないので残さない
+            if (reason != NotImplemented && reason != NotPermitted)
+            {
+                errorNumber = reason;
+            }
+
             return null;
         }
 
         return (BitConverter.ToUInt16(buffer, 28) & FileTypeMask) == RegularFileType;
     }
 
-    private static bool? IsRegularFileMacOs(byte[] name)
+    /// <summary>種類を求めるstatxを呼んで、戻り値を返す
+    /// 呼ぶ方法が無ければnull</summary>
+    private static int? StatxTypeOf(byte[] name, byte[] buffer)
     {
+        try
+        {
+            // テストで差し替えている場合はそちらを呼ぶ
+            if (StatxForTests is not null)
+            {
+                return StatxForTests();
+            }
+
+            return statx(CurrentDirectory, name, 0, StatxType, buffer);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            // glibcにstatxが無い古い環境でもFIFOで止まらないように、システムコールを直接呼ぶ
+            nint? number = StatxSystemCallNumber(RuntimeInformation.ProcessArchitecture);
+
+            // 番号の分からないCPUでは呼ばない
+            if (number is null)
+            {
+                return null;
+            }
+
+            return (int)syscall(number.Value, CurrentDirectory, name, 0, (nint)StatxType, buffer);
+        }
+    }
+
+    private static bool? IsRegularFileMacOs(byte[] name, out int errorNumber)
+    {
+        errorNumber = 0;
+
         // struct attrlistは24バイトで、先頭に組の数の5、4バイトの位置に求める項目を置く
         byte[] request = new byte[24];
         BitConverter.TryWriteBytes(request.AsSpan(0), (ushort)5);
@@ -129,9 +220,10 @@ internal static class FileOwner
         // 結果は全体の長さと種類が4バイトずつ
         byte[] buffer = new byte[8];
 
-        // 調べられなければ、種類は分からないとする
+        // 調べられなければ、理由を残して、種類は分からないとする
         if (getattrlist(name, request, buffer, (nuint)buffer.Length, 0) != 0)
         {
+            errorNumber = Marshal.GetLastWin32Error();
             return null;
         }
 
@@ -171,10 +263,14 @@ internal static class FileOwner
         return (BitConverter.ToUInt32(buffer, 4), BitConverter.ToUInt32(buffer, 8));
     }
 
-    [DllImport("libc")]
+    [DllImport("libc", SetLastError = true)]
     private static extern int statx(int directory, byte[] path, int flags, uint mask, byte[] buffer);
 
-    [DllImport("libc")]
+    // syscallは可変長の引数を取るので、どの値もレジスタの幅で渡す
+    [DllImport("libc", SetLastError = true)]
+    private static extern nint syscall(nint number, nint directory, byte[] path, nint flags, nint mask, byte[] buffer);
+
+    [DllImport("libc", SetLastError = true)]
     private static extern int getattrlist(byte[] path, byte[] request, byte[] buffer, nuint size, nuint options);
 
     [DllImport("libc")]

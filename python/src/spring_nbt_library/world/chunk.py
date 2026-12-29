@@ -878,7 +878,8 @@ class Chunk:
 
         パレットには、チャンクを読んだときの世代の形式で入れる
 
-        :raises SpringNbtError: 対象のセクションが無い、またはblock_statesを持たない場合、
+        :raises SpringNbtError: 対象のセクションが無い、またはblock_statesを持たない場合と、
+            ブロックやプロパティの名前、値がMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）、
             元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）
         """
         x, y, z = to_block_coordinates(x, y, z)
@@ -981,7 +982,8 @@ class Chunk:
         """バイオームを設定する
         26.4以降の形式は指定した1ブロックだけ、26.3までの形式はその座標を含む4×4×4の枠を変える
 
-        :raises SpringNbtError: 対象のセクションが無い、またはバイオームを持たない場合、
+        :raises SpringNbtError: 対象のセクションが無い、またはバイオームを持たない場合と、
+            バイオーム名がMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）、
             元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）、
             バイオームを数値のIDで持つ1.17までの形式の場合（UNSUPPORTED_FEATURE）
         """

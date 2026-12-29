@@ -80,7 +80,6 @@ const SIMPLE_ESCAPES = new Map<string, string>([
   ["r", "\r"],
 ]);
 
-const LONG_MIN = -9223372036854775808n;
 const LONG_MAX = 9223372036854775807n;
 
 /** 引用符なしで書ける文字か */

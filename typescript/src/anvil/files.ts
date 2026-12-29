@@ -32,7 +32,7 @@ import { ErrorCode, SpringNbtError } from "../errors.js";
 const MAX_LINKS = 40;
 
 /**
- * 名前の変更をやり直すときの決まり
+ * 名前の変更、書き込み用に開く確認、削除をやり直すときの決まり
  * テストでOSの判定と待ち方を差し替えられるように、1つにまとめる
  *
  * @internal
@@ -215,7 +215,8 @@ export function ensureReplaceable(path: string): void {
   }
 
   // 書き込み禁止のファイルは置き換えないので、書き込み用に開けることを確かめる
-  closeSync(openSync(path, constants.O_WRONLY));
+  // 書き込み禁止のファイルはいつもアクセス拒否になるので、ほかのプロセスが共有を許していない場合だけ待つ
+  closeSync(retryOnWindows(isSharingFailure, () => openSync(path, constants.O_WRONLY)));
 }
 
 /**
@@ -253,7 +254,8 @@ export function ensureRemovable(path: string): void {
  */
 export function removeIfExists(path: string): void {
   try {
-    unlinkSync(path);
+    // ほかのプロセスが開いていて消せない場合は、時間をおいてやり直す
+    retryOnWindows(isTemporaryFailure, () => unlinkSync(path));
   } catch (error) {
     if (!isNotFound(error)) {
       throw error;
@@ -331,7 +333,8 @@ export function replaceFiles(writes: FileWrite[]): void {
 
     // 書き終えた順に名前を本来の名前に変えて置き換える
     while (temporaries.length > 0) {
-      renameWithRetry(temporaries[0].temporary, temporaries[0].path);
+      const { temporary, path } = temporaries[0];
+      retryOnWindows(isTemporaryFailure, () => renameSync(temporary, path));
       temporaries.shift();
     }
 
@@ -348,20 +351,21 @@ export function replaceFiles(writes: FileWrite[]): void {
 }
 
 /**
- * 名前を変えて置き換える
+ * ファイルの操作を実行する
  * Windowsでは、ウイルス対策ソフトなどがファイルを一瞬開いているだけで失敗するので、時間をおいてやり直す
  *
  * やり直しても失敗すれば、最後の例外を投げる
+ *
+ * @param isTemporary 時間をおけば直りうる種類の失敗かを調べる関数
  */
-function renameWithRetry(from: string, to: string): void {
+function retryOnWindows<T>(isTemporary: (error: unknown) => boolean, action: () => T): T {
   // 失敗するたびに待ち時間を延ばし、使い切ったら次の1回を最後にする
   for (const delay of renameRetry.delays) {
     try {
-      renameSync(from, to);
-      return;
+      return action();
     } catch (error) {
       // Windows以外での失敗と、時間をおいても直らない種類の失敗はやり直さない
-      if (!renameRetry.isWindows() || !isTemporaryFailure(error)) {
+      if (!renameRetry.isWindows() || !isTemporary(error)) {
         throw error;
       }
     }
@@ -369,14 +373,18 @@ function renameWithRetry(from: string, to: string): void {
     renameRetry.wait(delay);
   }
 
-  renameSync(from, to);
+  return action();
 }
 
-/** ほかのプロセスがファイルを開いているときに起こりうる種類の失敗か */
+/** 名前の変更と削除で、ほかのプロセスがファイルを開いているときに起こりうる種類の失敗か */
 function isTemporaryFailure(error: unknown): boolean {
   // Nodeは、Windowsのアクセス拒否（5）をEPERMに、共有違反（32）とロック違反（33）をEBUSYにする
-  const code = (error as NodeJS.ErrnoException).code;
-  return code === "EPERM" || code === "EBUSY";
+  return (error as NodeJS.ErrnoException).code === "EPERM" || isSharingFailure(error);
+}
+
+/** ほかのプロセスが共有を許さずにファイルを開いているときの失敗か */
+function isSharingFailure(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === "EBUSY";
 }
 
 /** 置き換え先と同じフォルダにある、ほかと重ならない一時ファイルの名前 */

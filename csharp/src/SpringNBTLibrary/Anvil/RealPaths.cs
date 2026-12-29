@@ -88,9 +88,12 @@ internal static class RealPaths
 
     private static string? ResolveWindows(string path)
     {
+        // 260文字を超えるパスは、完全なパスに前置きを付けないと開けない
+        string name = AddDevicePrefix(Path.GetFullPath(path));
+
         // 中身は読まないので、読み書きの権限を求めずに開く
         using SafeFileHandle handle = CreateFileW(
-            path, 0, ShareAll, IntPtr.Zero, OpenExisting, BackupSemantics, IntPtr.Zero);
+            name, 0, ShareAll, IntPtr.Zero, OpenExisting, BackupSemantics, IntPtr.Zero);
 
         // 開けなければ分からないとする
         if (handle.IsInvalid)
@@ -136,6 +139,25 @@ internal static class RealPaths
         }
 
         return path;
+    }
+
+    /// <summary>260文字を超えるパスもWindowsの関数へ渡せるように、完全なパスに<c>\\?\</c>を付ける
+    /// ネットワーク上のパスには<c>\\?\UNC\</c>を付け、すでに前置きのあるパスはそのまま返す</summary>
+    internal static string AddDevicePrefix(string path)
+    {
+        // デバイスを指す\\.\も前置きの1つなので、\\?\と同じく変えない
+        if (path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal))
+        {
+            return path;
+        }
+
+        // ネットワーク上のパスは、先頭の\\を置き換える
+        if (path.StartsWith(@"\\", StringComparison.Ordinal))
+        {
+            return @"\\?\UNC\" + path.Substring(2);
+        }
+
+        return @"\\?\" + path;
     }
 
     [DllImport("libc", SetLastError = true)]

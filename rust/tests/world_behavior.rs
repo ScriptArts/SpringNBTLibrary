@@ -14,6 +14,7 @@ use spring_nbt_library::world::{
     BitStorage, BlockState, Chunk, ChunkReadOptions, ChunkWriteOptions, Cuboid, Dimension,
     MinecraftWorld, PalettedContainer, VersionMismatchAction, WorldOpenOptions,
 };
+use spring_nbt_library::TARGET_DATA_VERSION;
 
 fn block(text: &str) -> BlockState {
     BlockState::parse(text).unwrap()
@@ -2051,27 +2052,55 @@ fn block_name_of_length(length: usize) -> String {
     format!("minecraft:{}", "a".repeat(length - "minecraft:".len()))
 }
 
+/// `minecraft:stone`にプロパティを1つ付けた状態
+fn stone_with(key: &str, value: &str) -> BlockState {
+    BlockState::of("minecraft:stone").with(key, value)
+}
+
+/// ブロック名、プロパティの名前、値のどれかが、MUTF-8で65535バイトを超える状態
+fn states_with_too_long_text() -> Vec<BlockState> {
+    let too_long = "a".repeat(65536);
+    // UTF-8では短くても、MUTF-8で65535バイトを超える名前
+    // 3バイトの文字と、MUTF-8では6バイトになる補助文字
+    let wide = format!("minecraft:{}", "あ".repeat(21842));
+    let supplementary = format!("minecraft:{}", "\u{1F600}".repeat(10921));
+    vec![
+        BlockState::of(block_name_of_length(65536)),
+        BlockState::of(wide),
+        BlockState::of(supplementary),
+        stone_with(&too_long, "x"),
+        stone_with("x", &too_long),
+        // NULはUTF-8では1バイトだが、MUTF-8では2バイトになる
+        stone_with("x", &"\0".repeat(32768)),
+    ]
+}
+
+#[test]
+fn 長すぎる名前はto_nbt_for_data_versionがinvalid_argumentにする() {
+    let states = states_with_too_long_text();
+    let name = block_name_of_length(65535);
+    let longest = BlockState::of(name.as_str()).with("k".repeat(65535), "v".repeat(65535));
+
+    // Name / Propertiesの形式と、id / propertiesの形式の境目をまたいで確かめる
+    for data_version in [1519, 5005, 5006, TARGET_DATA_VERSION] {
+        // 名前、プロパティ名、値のどれが長くても断る
+        for state in &states {
+            let code = code_of(state.to_nbt_for_data_version(data_version));
+            assert_eq!(ErrorCode::InvalidArgument, code, "{data_version}");
+        }
+
+        // ちょうど65535バイトなら変換できる
+        longest.to_nbt_for_data_version(data_version).unwrap();
+        BlockState::of(name.as_str()).to_nbt_for_data_version(data_version).unwrap();
+    }
+}
+
 #[test]
 fn 長すぎる名前はset_blockとset_biomeがその場でinvalid_argumentにする() {
     let mut chunk = load(chunk_nbt(0, 0));
     let before = written(&chunk);
     let too_long = "a".repeat(65536);
-    let property = |key: &str, value: &str| {
-        BlockState::of("minecraft:stone").with(key, value)
-    };
-    // UTF-8では短くても、MUTF-8で65535バイトを超える名前
-    // 3バイトの文字と、MUTF-8では6バイトになる補助文字
-    let wide = format!("minecraft:{}", "あ".repeat(21842));
-    let supplementary = format!("minecraft:{}", "\u{1F600}".repeat(10921));
-    let states = [
-        BlockState::of(block_name_of_length(65536)),
-        BlockState::of(wide),
-        BlockState::of(supplementary),
-        property(&too_long, "x"),
-        property("x", &too_long),
-        // NULはUTF-8では1バイトだが、MUTF-8では2バイトになる
-        property("x", &"\0".repeat(32768)),
-    ];
+    let states = states_with_too_long_text();
 
     // 名前、プロパティ名、値のどれが長くても断る
     for state in &states {
@@ -2086,7 +2115,7 @@ fn 長すぎる名前はset_blockとset_biomeがその場でinvalid_argumentに�
 
     // ちょうど65535バイトなら置けて、書き出せる
     let limit = block_name_of_length(65535);
-    chunk.set_block(0, 0, 0, &property(&"k".repeat(65535), &"v".repeat(65535))).unwrap();
+    chunk.set_block(0, 0, 0, &stone_with(&"k".repeat(65535), &"v".repeat(65535))).unwrap();
     chunk.set_block(1, 0, 0, limit.as_str()).unwrap();
     chunk.set_biome(0, 0, 0, &limit).unwrap();
     write_bytes(&NamedTag::new("", written(&chunk)), &NbtWriteOptions::default()).unwrap();

@@ -2142,6 +2142,23 @@ class WorldBehaviorTest {
         assertEquals(ErrorCode.INVALID_ARGUMENT, codeOf(() -> state.toNbtForDataVersion(dataVersion)));
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {1519, 5023})
+    void 長すぎるブロック名と値はパレット要素にできない(int dataVersion) {
+        String tooLong = "a".repeat(65536);
+        // ブロック名はプロパティの有無で書く形が変わる
+        List<BlockState> states = List.of(
+                new BlockState("minecraft:" + tooLong),
+                new BlockState("minecraft:" + tooLong, Map.of("a", "a")),
+                new BlockState("minecraft:stone", Map.of("a", tooLong)));
+
+        // DataVersionを指定しない変換も同じ結果になる
+        for (BlockState state : states) {
+            assertEquals(ErrorCode.INVALID_ARGUMENT, codeOf(() -> state.toNbtForDataVersion(dataVersion)));
+            assertEquals(ErrorCode.INVALID_ARGUMENT, codeOf(state::toNbt));
+        }
+    }
+
     // ------------------------------------------------------------------
     // 要素数とメモリの確保
     // ------------------------------------------------------------------

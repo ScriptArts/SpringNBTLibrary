@@ -14,6 +14,7 @@ use crate::error::{Error, ErrorCode, Result};
 use crate::nbt::snbt::is_whitespace;
 use crate::nbt::tag::{NbtCompound, NbtString, NbtTag};
 
+use super::chunk::check_state_lengths;
 use super::chunk_format::{OLDEST_FORMAT_DATA_VERSION, PALETTE_ID_FORMAT_DATA_VERSION};
 use super::paletted_container::unwrap_list_element;
 
@@ -193,9 +194,11 @@ impl BlockState {
     /// いずれもMinecraftと同じ振る舞い
     ///
     /// `data_version`は書き込み先のチャンクのDataVersionで、1519以上でなければならない
-    /// 1519未満の場合はエラー（`InvalidArgument`）
+    /// 1519未満の場合と、ブロック名かプロパティの名前か値がMUTF-8で65535バイトを超える場合はエラー（`InvalidArgument`）
     pub fn to_nbt_for_data_version(&self, data_version: i32) -> Result<NbtTag> {
         check_data_version(data_version)?;
+        // NBTに書けない長さの文字列は、タグを作る前に断る
+        check_state_lengths(self)?;
 
         // 26.3より前は、Name / Propertiesの形式で書く
         if data_version < PALETTE_ID_FORMAT_DATA_VERSION {

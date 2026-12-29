@@ -46,6 +46,9 @@ pub(crate) fn check_entry_count(entry_count: usize) -> Result<()> {
 /// ゼロで埋めた配列を作る
 /// 確保できない大きさは、異常終了する代わりに引数の誤りとして返す
 fn zeroed(length: usize) -> Result<Vec<i64>> {
+    // テストで確保の失敗を指示されていれば、確保できない長さに差し替える
+    #[cfg(test)]
+    let length = allocation::requested(length);
     let mut data = Vec::new();
 
     data.try_reserve_exact(length).map_err(|error| {
@@ -57,6 +60,27 @@ fn zeroed(length: usize) -> Result<Vec<i64>> {
     })?;
     data.resize(length, 0);
     Ok(data)
+}
+
+/// 大きなメモリを実際には使わずに、配列の確保の失敗を確かめるための差し替え口
+#[cfg(test)]
+pub(crate) mod allocation {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// このスレッドの確保を失敗させるか
+        pub(crate) static FAILS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// 失敗を指示されていれば、確保できない長さを返す
+    pub(super) fn requested(length: usize) -> usize {
+        // 指示があれば、確保できない長さを要求させる
+        if FAILS.with(Cell::get) {
+            return usize::MAX;
+        }
+
+        length
+    }
 }
 
 /// packedな添字の並び

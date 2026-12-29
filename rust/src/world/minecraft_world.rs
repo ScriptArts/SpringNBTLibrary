@@ -363,6 +363,7 @@ impl Dimension {
     ///
     /// 変更したチャンクには印が付き、[`Dimension::flush`]でまとめて書き戻される
     /// 本ライブラリはチャンクを新規生成しないので、チャンクが存在しない座標はエラーになる
+    /// ブロックやプロパティの名前、値がMUTF-8で65535バイトを超える場合は[`ErrorCode::InvalidArgument`]
     pub fn set_block<S>(&mut self, x: i32, y: i32, z: i32, state: &S) -> Result<()>
     where
         S: IntoBlockState + ?Sized,
@@ -398,6 +399,8 @@ impl Dimension {
 
     /// 絶対座標でバイオームを設定する
     /// 26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位
+    ///
+    /// バイオーム名がMUTF-8で65535バイトを超える場合は[`ErrorCode::InvalidArgument`]
     pub fn set_biome(&mut self, x: i32, y: i32, z: i32, biome: &str) -> Result<()> {
         self.ensure_writable()?;
         let chunk_x = x >> 4;
@@ -667,6 +670,7 @@ impl MinecraftWorld {
     /// ワールドを開く
     ///
     /// `format_data_version`が1519未満なら`InvalidArgument`
+    /// `level.dat`が無い場合と、通常のファイルでない場合は`Io`
     pub fn open(directory: impl AsRef<Path>, mut options: WorldOpenOptions) -> Result<MinecraftWorld> {
         let directory = directory.as_ref().to_path_buf();
 

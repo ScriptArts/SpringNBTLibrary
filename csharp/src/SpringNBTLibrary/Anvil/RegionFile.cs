@@ -775,7 +775,7 @@ public sealed class RegionFile : IDisposable
         // 新しい.mcaから参照されなくなった.mccを消す
         foreach (string external in removals)
         {
-            File.Delete(external);
+            RegionFiles.Remove(external);
         }
     }
 

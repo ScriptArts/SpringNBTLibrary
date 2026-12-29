@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.ExceptionServices;
+using System.Runtime.InteropServices;
 using SpringNBTLibrary.Anvil;
 using SpringNBTLibrary.Nbt;
 
@@ -2172,6 +2173,202 @@ public class RegionFileTests : IDisposable
         Assert.Equal(before, Names(workDirectory));
     }
 
+    /// <summary>pathに、たどった先を調べられないリンクか、何も指さないリンクを作る
+    /// 作れない環境ではfalse</summary>
+    /// <remarks>kindは、自分を指すloop、権限の無いフォルダの中を指すlocked、
+    /// 指す先の無いmissing、ファイルの下を指すthroughFile</remarks>
+    private bool MakeLink(string path, string kind)
+    {
+        // ファイルの種類を調べる関数を呼ばないWindowsでは確かめない
+        if (OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        // 自分の名前を指すと、たどる先が終わらない
+        if (kind == "loop")
+        {
+            File.CreateSymbolicLink(path, Path.GetFileName(path));
+            return true;
+        }
+
+        // 無い名前を指すリンクにする
+        if (kind == "missing")
+        {
+            File.CreateSymbolicLink(path, "nowhere");
+            return true;
+        }
+
+        // 通常のファイルの下は、何も置けない場所になる
+        if (kind == "throughFile")
+        {
+            File.WriteAllBytes(Path.Combine(workDirectory, "plain"), Array.Empty<byte>());
+            File.CreateSymbolicLink(path, Path.Combine(workDirectory, "plain", "below"));
+            return true;
+        }
+
+        // 管理者は権限の制限を受けないので確かめない
+        if (Environment.IsPrivilegedProcess)
+        {
+            return false;
+        }
+
+        string locked = Path.Combine(workDirectory, "locked");
+        Directory.CreateDirectory(locked);
+        File.WriteAllBytes(Path.Combine(locked, "data.mcc"), new byte[] { 1 });
+        File.CreateSymbolicLink(path, Path.Combine(locked, "data.mcc"));
+        SetMode(locked, 0);
+        return true;
+    }
+
+    /// <summary>後片付けで消せるように、権限を戻す</summary>
+    private void UnlockFolder()
+    {
+        string locked = Path.Combine(workDirectory, "locked");
+
+        // 権限を外したフォルダがある場合だけ戻す
+        if (Directory.Exists(locked))
+        {
+            SetMode(locked, 0b111_000_000);
+        }
+    }
+
+    [Theory]
+    [InlineData("loop", true)]
+    [InlineData("locked", true)]
+    [InlineData("missing", false)]
+    [InlineData("throughFile", false)]
+    public void UncheckableKindsAreIoErrorsUnlessNothingIsThere(string kind, bool fails)
+    {
+        string path = Path.Combine(workDirectory, "c.0.0.mcc");
+
+        // リンクを作れない環境では確かめない
+        if (!MakeLink(path, kind))
+        {
+            return;
+        }
+
+        try
+        {
+            // 何も無い場合を除き、種類を調べられなければIOになる
+            if (fails)
+            {
+                AssertIo(() => RegionFiles.EnsureRegular(path));
+            }
+            else
+            {
+                RegionFiles.EnsureRegular(path);
+            }
+        }
+        finally
+        {
+            UnlockFolder();
+        }
+    }
+
+    [Theory]
+    [InlineData("loop")]
+    [InlineData("locked")]
+    public void UncheckableExternalFilesAreNotRemoved(string kind)
+    {
+        string path = MakeRegion(workDirectory);
+        string external = Path.Combine(workDirectory, "c.0.0.mcc");
+        byte[] original = File.ReadAllBytes(path);
+        File.Delete(external);
+
+        // リンクを作れない環境では確かめない
+        if (!MakeLink(external, kind))
+        {
+            return;
+        }
+
+        try
+        {
+            // 内部に収まるチャンクを書くと.mccを消すので、調べられなければ何も変えない
+            RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite);
+            region.WriteChunk(0, 0, SampleChunk(0, 0));
+            AssertIo(region.Flush);
+        }
+        finally
+        {
+            UnlockFolder();
+        }
+
+        Assert.Equal(original, File.ReadAllBytes(path));
+        Assert.NotNull(new FileInfo(external).LinkTarget);
+    }
+
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("throughFile")]
+    public void LinksToNothingAreRemovedAsExternalFiles(string kind)
+    {
+        string path = MakeRegion(workDirectory);
+        string external = Path.Combine(workDirectory, "c.0.0.mcc");
+        File.Delete(external);
+
+        // リンクを作れない環境では確かめない
+        if (!MakeLink(external, kind))
+        {
+            return;
+        }
+
+        using (RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite))
+        {
+            region.WriteChunk(0, 0, SampleChunk(0, 0));
+        }
+
+        Assert.Null(new FileInfo(external).LinkTarget);
+    }
+
+    // -- statxの無い古いLinux ----------------------------------------------
+
+    [Theory]
+    [InlineData(Architecture.X64, 332)]
+    [InlineData(Architecture.Arm64, 291)]
+    [InlineData(Architecture.X86, null)]
+    [InlineData(Architecture.Arm, null)]
+    public void StatxSystemCallNumbersDependOnTheProcessor(Architecture processor, int? expected)
+    {
+        Assert.Equal(expected, (int?)FileOwner.StatxSystemCallNumber(processor));
+    }
+
+    [Fact]
+    public void KindsAreCheckedByTheSystemCallWhenStatxIsMissing()
+    {
+        // システムコールの番号はLinuxのものなので、ほかでは確かめない
+        if (!OperatingSystem.IsLinux()
+            || FileOwner.StatxSystemCallNumber(RuntimeInformation.ProcessArchitecture) is null)
+        {
+            return;
+        }
+
+        string plain = Path.Combine(workDirectory, "plain");
+        File.WriteAllBytes(plain, Array.Empty<byte>());
+        string fifo = Path.Combine(workDirectory, "fifo");
+
+        // FIFOを作れなければ確かめない
+        if (!SpecialFiles.MakeFifo(fifo))
+        {
+            return;
+        }
+
+        // statxの呼び出しを、古いglibcのように関数が見つからないものにする
+        FileOwner.StatxForTests = () => throw new EntryPointNotFoundException();
+
+        try
+        {
+            Assert.True(FileOwner.IsRegularFile(plain));
+            Assert.False(FileOwner.IsRegularFile(fifo));
+            Assert.Null(FileOwner.IsRegularFile(Path.Combine(workDirectory, "nothing"), out int error));
+            Assert.Equal(2, error);
+        }
+        finally
+        {
+            FileOwner.StatxForTests = null;
+        }
+    }
+
     [Theory]
     [InlineData(@"\\?\C:\world\region", @"C:\world\region")]
     [InlineData(@"\\?\UNC\server\share\world", @"\\server\share\world")]
@@ -2439,6 +2636,306 @@ public class RegionFileTests : IDisposable
         region.Flush();
         closer.Join();
         Assert.True(RegionFile.Open(path).HasChunk(2, 0));
+    }
+
+    [Fact]
+    public void FlushWaitsForAFileSharedOnlyForReadingOnWindows()
+    {
+        // 書き込みの共有を許さない指定は、ほかのOSでは妨げにならない
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        string path = MakeRegion(workDirectory);
+        RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite);
+        region.WriteChunk(2, 0, SampleChunk(2, 0));
+
+        // 読み取りだけを共有している間は、書き込み用に開けない
+        FileStream held = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        Thread closer = new Thread(() =>
+        {
+            Thread.Sleep(100);
+            held.Dispose();
+        });
+        closer.Start();
+
+        region.Flush();
+        closer.Join();
+        Assert.True(RegionFile.Open(path).HasChunk(2, 0));
+    }
+
+    /// <summary>OSの判定と一部の操作を差し替えて処理し、待った時間を返す</summary>
+    private static List<int> WithReplaced(
+        bool windows, Func<ReplaceOperations, ReplaceOperations> change, Action body)
+    {
+        List<int> waits = new List<int>();
+        RegionFiles.OperationsForTests = change(ReplaceOperations.Default with
+        {
+            IsWindows = windows,
+            Wait = waits.Add,
+        });
+
+        try
+        {
+            body();
+        }
+        finally
+        {
+            RegionFiles.OperationsForTests = null;
+        }
+
+        return waits;
+    }
+
+    [Theory]
+    [InlineData(0x80070020u)]
+    [InlineData(0x80070021u)]
+    public void OpeningForWriteIsRetriedWhileTheFileIsSharedOnWindows(uint hresult)
+    {
+        string path = MakeRegion(workDirectory);
+        RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite);
+        region.WriteChunk(2, 0, SampleChunk(2, 0));
+        int attempts = 0;
+
+        List<int> waits = WithReplaced(
+            true,
+            operations => operations with
+            {
+                OpenForWrite = target =>
+                {
+                    attempts += 1;
+
+                    // 2回だけ失敗させる
+                    if (attempts <= 2)
+                    {
+                        throw Held(hresult);
+                    }
+
+                    ReplaceOperations.Default.OpenForWrite(target);
+                },
+            },
+            region.Flush);
+
+        Assert.Equal(new[] { 10, 20 }, waits);
+        Assert.Equal(3, attempts);
+        Assert.True(RegionFile.Open(path).HasChunk(2, 0));
+    }
+
+    [Fact]
+    public void OpeningForWriteGivesUpAfterSevenAttempts()
+    {
+        string path = MakeRegion(workDirectory);
+        List<string> before = Snapshot(workDirectory);
+        RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite);
+        region.WriteChunk(2, 0, SampleChunk(2, 0));
+        List<Exception> failures = new List<Exception>();
+        SpringNbtException? error = null;
+
+        List<int> waits = WithReplaced(
+            true,
+            operations => operations with
+            {
+                OpenForWrite = _ =>
+                {
+                    Exception failure = Held(0x80070020);
+                    failures.Add(failure);
+                    throw failure;
+                },
+            },
+            () => error = Assert.Throws<SpringNbtException>(region.Flush));
+
+        Assert.Equal(new[] { 10, 20, 40, 80, 160, 320 }, waits);
+        Assert.Equal(7, failures.Count);
+        Assert.Equal(ErrorCode.Io, error!.Code);
+        Assert.Same(failures[^1], error.InnerException);
+        Assert.Equal(before, Snapshot(workDirectory));
+
+        region.Flush();
+        Assert.True(RegionFile.Open(path).HasChunk(2, 0));
+    }
+
+    [Theory]
+    [InlineData(true, 0x80070005u)]
+    [InlineData(true, 0x80070070u)]
+    [InlineData(false, 0x80070020u)]
+    [InlineData(false, 0x80070021u)]
+    public void OtherOpenFailuresAreNotRetried(bool windows, uint hresult)
+    {
+        string path = MakeRegion(workDirectory);
+        List<string> before = Snapshot(workDirectory);
+        RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite);
+        region.WriteChunk(2, 0, SampleChunk(2, 0));
+        int attempts = 0;
+
+        List<int> waits = WithReplaced(
+            windows,
+            operations => operations with
+            {
+                OpenForWrite = _ =>
+                {
+                    attempts += 1;
+                    throw Held(hresult);
+                },
+            },
+            () => AssertIo(region.Flush));
+
+        Assert.Empty(waits);
+        Assert.Equal(1, attempts);
+        Assert.Equal(before, Snapshot(workDirectory));
+    }
+
+    [Fact]
+    public void ChangingARegionWaitsForASharedFileOnWindows()
+    {
+        MakeRegion(workDirectory);
+        RegionFolder folder = RegionFolder.Open(workDirectory, RegionFileMode.ReadWrite);
+        int attempts = 0;
+
+        // 変更の無いリージョンを初めて変える前の確認も、同じように試し直す
+        List<int> waits = WithReplaced(
+            true,
+            operations => operations with
+            {
+                OpenForWrite = target =>
+                {
+                    attempts += 1;
+
+                    // 2回だけ失敗させる
+                    if (attempts <= 2)
+                    {
+                        throw Held(0x80070020);
+                    }
+
+                    ReplaceOperations.Default.OpenForWrite(target);
+                },
+            },
+            () => folder.WriteChunk(2, 0, SampleChunk(2, 0)));
+
+        Assert.Equal(new[] { 10, 20 }, waits);
+        folder.Close();
+        Assert.True(RegionFile.Open(Path.Combine(workDirectory, "r.0.0.mca")).HasChunk(2, 0));
+    }
+
+    [Theory]
+    [InlineData(0x80070005u)]
+    [InlineData(0x80070020u)]
+    [InlineData(0x80070021u)]
+    public void RemovingAnExternalFileIsRetriedWhileItIsHeldOnWindows(uint hresult)
+    {
+        string path = MakeRegion(workDirectory);
+        RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite);
+        // 内部に収まる大きさへ書き直すと、c.0.0.mccは要らなくなる
+        region.WriteChunk(0, 0, SampleChunk(0, 0));
+        int attempts = 0;
+
+        List<int> waits = WithReplaced(
+            true,
+            operations => operations with
+            {
+                Delete = target =>
+                {
+                    attempts += 1;
+
+                    // 2回だけ失敗させる
+                    if (attempts <= 2)
+                    {
+                        throw Held(hresult);
+                    }
+
+                    File.Delete(target);
+                },
+            },
+            region.Flush);
+
+        Assert.Equal(new[] { 10, 20 }, waits);
+        Assert.Equal(3, attempts);
+        Assert.Equal(new[] { "r.0.0.mca" }, Names(workDirectory));
+    }
+
+    [Fact]
+    public void RemovingAnExternalFileGivesUpAfterSevenAttempts()
+    {
+        string path = MakeRegion(workDirectory);
+        RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite);
+        region.WriteChunk(0, 0, SampleChunk(0, 0));
+        List<Exception> failures = new List<Exception>();
+        SpringNbtException? error = null;
+
+        List<int> waits = WithReplaced(
+            true,
+            operations => operations with
+            {
+                Delete = _ =>
+                {
+                    Exception failure = Held(0x80070020);
+                    failures.Add(failure);
+                    throw failure;
+                },
+            },
+            () => error = Assert.Throws<SpringNbtException>(region.Flush));
+
+        Assert.Equal(new[] { 10, 20, 40, 80, 160, 320 }, waits);
+        Assert.Equal(7, failures.Count);
+        Assert.Equal(ErrorCode.Io, error!.Code);
+        Assert.Same(failures[^1], error.InnerException);
+
+        // 原因を取り除けば、もう一度書き出して消せる
+        region.Flush();
+        Assert.Equal(new[] { "r.0.0.mca" }, Names(workDirectory));
+    }
+
+    [Theory]
+    [InlineData(true, 0x80070070u)]
+    [InlineData(false, 0x80070020u)]
+    [InlineData(false, 0x80070005u)]
+    public void OtherRemovalFailuresAreNotRetried(bool windows, uint hresult)
+    {
+        string path = MakeRegion(workDirectory);
+        RegionFile region = RegionFile.Open(path, RegionFileMode.ReadWrite);
+        region.WriteChunk(0, 0, SampleChunk(0, 0));
+        int attempts = 0;
+
+        List<int> waits = WithReplaced(
+            windows,
+            operations => operations with
+            {
+                Delete = _ =>
+                {
+                    attempts += 1;
+                    throw Held(hresult);
+                },
+            },
+            () => AssertIo(region.Flush));
+
+        Assert.Empty(waits);
+        Assert.Equal(1, attempts);
+    }
+
+    // -- 長いパス ----------------------------------------------------------
+
+    [Theory]
+    [InlineData(@"C:\world\region", @"\\?\C:\world\region")]
+    [InlineData(@"\\server\share\world", @"\\?\UNC\server\share\world")]
+    [InlineData(@"\\?\C:\world\region", @"\\?\C:\world\region")]
+    [InlineData(@"\\?\UNC\server\share\world", @"\\?\UNC\server\share\world")]
+    [InlineData(@"\\.\NUL", @"\\.\NUL")]
+    public void DevicePrefixesAreAddedToFullPaths(string given, string expected)
+    {
+        // 260文字を超えるパスをWindowsの関数へ渡せるように、前置きを付ける
+        Assert.Equal(expected, RealPaths.AddDevicePrefix(given));
+    }
+
+    [Fact]
+    public void RealPathsOfLongPathsAreResolved()
+    {
+        string deep = Path.Combine(workDirectory, new string('a', 100), new string('b', 100), new string('c', 100));
+        Directory.CreateDirectory(deep);
+
+        string? real = RealPaths.TryResolve(deep);
+
+        Assert.NotNull(real);
+        Assert.EndsWith(Path.Combine(new string('b', 100), new string('c', 100)), real, StringComparison.Ordinal);
     }
 
     // -- リンク ------------------------------------------------------------

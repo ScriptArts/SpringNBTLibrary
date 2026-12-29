@@ -8,7 +8,8 @@ namespace SpringNBTLibrary.Anvil;
 /// 新しい内容は同じフォルダの一時ファイルに書いてディスクへ同期し、名前を本来の名前に変えて元のファイルを置き換える
 /// 名前を変えたあとは、置いたフォルダもディスクへ同期する
 /// 元のファイルを直接は書き換えないので、途中で失敗しても元の内容が残る
-/// Windowsで名前の変更が、ほかのプログラムがファイルを開いているために失敗した場合は、少し待って試し直す
+/// Windowsで、ほかのプログラムがファイルを開いているために、書き込み用に開く確認、名前の変更、
+/// 要らないファイルの削除が失敗した場合は、少し待って試し直す
 /// </para>
 /// </remarks>
 internal static class RegionFiles
@@ -21,7 +22,7 @@ internal static class RegionFiles
     private const int WindowsSharingViolation = unchecked((int)0x80070020);
     private const int WindowsLockViolation = unchecked((int)0x80070021);
 
-    /// <summary>名前の変更を試し直すまで待つ時間（ミリ秒）
+    /// <summary>失敗した操作を試し直すまで待つ時間（ミリ秒）
     /// この数だけ試し直すので、合わせて7回まで試す</summary>
     private static readonly int[] RetryDelays = { 10, 20, 40, 80, 160, 320 };
 
@@ -33,6 +34,21 @@ internal static class RegionFiles
     /// 呼んだスレッドの置き換えにだけ効く</summary>
     [ThreadStatic]
     internal static ReplaceOperations? OperationsForTests;
+
+    /// <summary>今のスレッドで使う置き換えの操作</summary>
+    private static ReplaceOperations Operations
+    {
+        get
+        {
+            // テストで差し替えている場合はそちらを使う
+            if (OperationsForTests is not null)
+            {
+                return OperationsForTests;
+            }
+
+            return ReplaceOperations.Default;
+        }
+    }
 
     /// <summary>
     /// ファイルやディレクトリがあるかを調べる
@@ -176,17 +192,27 @@ internal static class RegionFiles
 
     /// <summary>通常のファイルでないもの（フォルダ、FIFO、ソケット、デバイス）があるかを調べる
     /// リンクはたどり、何も無ければ偽</summary>
+    /// <exception cref="SpringNbtException">
+    /// 自分を指すリンクや権限の無いフォルダの中を指すリンクなど、種類を調べられない場合（<see cref="ErrorCode.Io"/>）
+    /// </exception>
     private static bool IsSpecial(string path)
     {
-        bool? regular = FileOwner.IsRegularFile(path);
+        bool? regular = FileOwner.IsRegularFile(path, out int error);
 
-        // 種類を調べられない環境や何も無いパスでは、フォルダかだけを確かめる
-        if (regular is null)
+        // 種類が分かれば、それで決める
+        if (regular is not null)
         {
-            return Directory.Exists(path);
+            return !regular.Value;
         }
 
-        return !regular.Value;
+        // 何も無い場合のほかの理由で調べられないときは、開くと止まることがあるのでIOにする
+        if (error != 0 && !FileOwner.IsNothingThere(error))
+        {
+            throw new SpringNbtException(ErrorCode.Io, $"ファイルを調べられない: {path}");
+        }
+
+        // 種類を調べられない環境や何も無いパスでは、フォルダかだけを確かめる
+        return Directory.Exists(path);
     }
 
     /// <summary>通常のファイルでないものがあればIOにする</summary>
@@ -211,12 +237,23 @@ internal static class RegionFiles
         EnsureRegular(path);
 
         // 書き込み禁止のファイルは置き換えないので、書き込み用に開けることを確かめる
-        using FileStream probe = new FileStream(
-            path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
+        // 書き込み禁止のファイルはいつもアクセス拒否になるので、待たずに失敗にする
+        // ほかのプログラムが書き込みを許さずに開いているか、範囲をロックしている場合だけ試し直す
+        ReplaceOperations operations = Operations;
+        WithRetry(() => operations.OpenForWrite(path), IsSharedByAnother, operations);
     }
 
     /// <summary>消すファイルの場所に、通常のファイルでないものが無いことを確かめる</summary>
     internal static void EnsureRemovable(string path) => EnsureRegular(path);
+
+    /// <summary>置き換えたあとに要らなくなったファイルを消す
+    /// 無ければ何もしない
+    /// Windowsで、ほかのプログラムが開いているために失敗した場合は、名前の変更と同じように試し直す</summary>
+    internal static void Remove(string path)
+    {
+        ReplaceOperations operations = Operations;
+        WithRetry(() => operations.Delete(path), IsHeldByAnother, operations);
+    }
 
     /// <summary>置き換え先のフォルダに一時ファイルを作れることを、空のファイルを作ってすぐに消して確かめる
     /// フォルダがまだ無ければ、書き出すときに作るので確かめない</summary>
@@ -316,13 +353,7 @@ internal static class RegionFiles
     private static void Rename(string temporary, string path)
     {
         FileAttributes? readOnly = null;
-        ReplaceOperations operations = ReplaceOperations.Default;
-
-        // テストで差し替えている場合はそちらを使う
-        if (OperationsForTests is not null)
-        {
-            operations = OperationsForTests;
-        }
+        ReplaceOperations operations = Operations;
 
         // 読み取り専用の置き換え先は、属性を覚えてから外す
         if (operations.IsWindows && File.Exists(path))
@@ -339,7 +370,8 @@ internal static class RegionFiles
 
         try
         {
-            MoveWithRetry(temporary, path, operations);
+            // ウイルス対策ソフトなどがファイルを一瞬開いているだけで、保存に失敗しないようにする
+            WithRetry(() => operations.Move(temporary, path), IsHeldByAnother, operations);
         }
         finally
         {
@@ -351,33 +383,36 @@ internal static class RegionFiles
         }
     }
 
-    /// <summary>名前を変える
-    /// Windowsで、ほかのプログラムが開いているために失敗した場合は、間隔を延ばしながら試し直す</summary>
-    /// <remarks>ウイルス対策ソフトなどがファイルを一瞬開いているだけで、保存に失敗しないようにする</remarks>
-    private static void MoveWithRetry(string temporary, string path, ReplaceOperations operations)
+    /// <summary>操作を行う
+    /// Windowsで、失敗が<paramref name="retryable"/>の条件に当たる場合は、間隔を延ばしながら試し直す</summary>
+    private static void WithRetry(Action action, Func<Exception, bool> retryable, ReplaceOperations operations)
     {
         // 失敗するたびに次の時間だけ待って、試し直す
         foreach (int delay in RetryDelays)
         {
             try
             {
-                operations.Move(temporary, path);
+                action();
                 return;
             }
-            catch (Exception error) when (operations.IsWindows && IsHeldByAnother(error))
+            catch (Exception error) when (operations.IsWindows && retryable(error))
             {
                 operations.Wait(delay);
             }
         }
 
         // 最後の1回の失敗は、そのまま呼び出し元へ返す
-        operations.Move(temporary, path);
+        action();
     }
 
-    /// <summary>ほかのプログラムが開いているときに起きる失敗か</summary>
+    /// <summary>ほかのプログラムが開いているときに、名前の変更や削除で起きる失敗か</summary>
     private static bool IsHeldByAnother(Exception error) =>
-        (error is IOException || error is UnauthorizedAccessException)
-        && error.HResult is WindowsAccessDenied or WindowsSharingViolation or WindowsLockViolation;
+        IsSharedByAnother(error)
+        || ((error is IOException || error is UnauthorizedAccessException) && error.HResult == WindowsAccessDenied);
+
+    /// <summary>ほかのプログラムが共有を許さずに開いているか、範囲をロックしているときの失敗か</summary>
+    private static bool IsSharedByAnother(Exception error) =>
+        error is IOException && error.HResult is WindowsSharingViolation or WindowsLockViolation;
 
     /// <summary>置き換える前に外した属性を付け直す</summary>
     private static void RestoreAttributes(string path, FileAttributes attributes, ReplaceOperations operations)
@@ -466,20 +501,27 @@ internal static class RegionFiles
 
 /// <summary>ファイルの置き換えで使う、OSの判定と操作
 /// テストでは差し替えて、Windowsでの動きをほかの環境でも確かめる</summary>
-/// <param name="IsWindows">読み取り専用の属性を外し、名前の変更を試し直すか</param>
+/// <param name="IsWindows">読み取り専用の属性を外し、失敗した操作を試し直すか</param>
 /// <param name="Wait">指定のミリ秒だけ待つ</param>
 /// <param name="Move">一時ファイルの名前を変えて、置き換え先を置き換える</param>
 /// <param name="SetAttributes">ファイルの属性を変える</param>
+/// <param name="OpenForWrite">書き込み用に開けることを確かめて、すぐに閉じる</param>
+/// <param name="Delete">ファイルを消す
+/// 無ければ何もしない</param>
 internal sealed record ReplaceOperations(
     bool IsWindows,
     Action<int> Wait,
     Action<string, string> Move,
-    Action<string, FileAttributes> SetAttributes)
+    Action<string, FileAttributes> SetAttributes,
+    Action<string> OpenForWrite,
+    Action<string> Delete)
 {
     /// <summary>実際のOSで行う操作</summary>
     internal static ReplaceOperations Default { get; } = new ReplaceOperations(
         OperatingSystem.IsWindows(),
         Thread.Sleep,
         (temporary, path) => File.Move(temporary, path, overwrite: true),
-        File.SetAttributes);
+        File.SetAttributes,
+        path => new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete).Dispose(),
+        File.Delete);
 }

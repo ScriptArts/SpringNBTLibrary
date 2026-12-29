@@ -800,7 +800,8 @@ public sealed class Chunk
     /// <c>minecraft:oak_stairs[facing=north]</c>の形の文字列で指定する
     /// </summary>
     /// <exception cref="SpringNbtException">
-    /// 文字列を解釈できない場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// 文字列を解釈できない場合と、
+    /// ブロックやプロパティの名前、値がMUTF-8で65535バイトを超える場合（<see cref="ErrorCode.InvalidArgument"/>）
     /// </exception>
     public void SetBlock(int x, int y, int z, string state)
     {
@@ -824,7 +825,8 @@ public sealed class Chunk
     /// </para>
     /// </remarks>
     /// <exception cref="SpringNbtException">
-    /// 対象のセクションが無い、またはblock_statesを持たない場合
+    /// 対象のセクションが無い、またはblock_statesを持たない場合と、
+    /// ブロックやプロパティの名前、値がMUTF-8で65535バイトを超える場合
     /// （<see cref="ErrorCode.InvalidArgument"/>）、
     /// 元のNBTだけを持つチャンクの場合（<see cref="ErrorCode.UnsupportedDataVersion"/>）
     /// </exception>
@@ -986,7 +988,8 @@ public sealed class Chunk
     /// <summary>バイオームを設定する
     /// 26.4以降の形式は指定した1ブロックだけ、26.3までの形式はその座標を含む4×4×4の枠を変える</summary>
     /// <exception cref="SpringNbtException">
-    /// 対象のセクションが無い、またはバイオームを持たない場合（<see cref="ErrorCode.InvalidArgument"/>）、
+    /// 対象のセクションが無い、またはバイオームを持たない場合と、
+    /// バイオーム名がMUTF-8で65535バイトを超える場合（<see cref="ErrorCode.InvalidArgument"/>）、
     /// 元のNBTだけを持つチャンクの場合（<see cref="ErrorCode.UnsupportedDataVersion"/>）、
     /// バイオームを数値のIDで持つ1.17までの形式の場合（<see cref="ErrorCode.UnsupportedFeature"/>）
     /// </exception>

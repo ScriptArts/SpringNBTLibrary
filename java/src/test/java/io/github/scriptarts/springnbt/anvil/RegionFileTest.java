@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import com.sun.nio.file.ExtendedOpenOption;
 import io.github.scriptarts.springnbt.ErrorCode;
 import io.github.scriptarts.springnbt.SpringNbt;
 import io.github.scriptarts.springnbt.SpringNbtException;
@@ -2085,9 +2086,10 @@ class RegionFileTest {
 
     // -- Windowsでの置き換えのやり直し ---------------------------------------
 
-    /** 名前の変更を指定の回数だけ失敗させ、待った時間を記録する */
+    /** 名前の変更、書き込み用に開く確認、削除のどれかを指定の回数だけ失敗させ、待った時間を記録する */
     private static final class Busy implements SafeFiles.Operations {
 
+        private final String operation;
         private final boolean windows;
         private final Supplier<IOException> failure;
         private final List<Long> pauses = new ArrayList<>();
@@ -2096,6 +2098,11 @@ class RegionFileTest {
         private int attempts;
 
         Busy(boolean windows, int failures, Supplier<IOException> failure) {
+            this("rename", windows, failures, failure);
+        }
+
+        Busy(String operation, boolean windows, int failures, Supplier<IOException> failure) {
+            this.operation = operation;
             this.windows = windows;
             this.failures = failures;
             this.failure = failure;
@@ -2103,6 +2110,28 @@ class RegionFileTest {
 
         @Override
         public void rename(Path temporary, Path target) throws IOException {
+            failIfBusy("rename");
+            SafeFiles.Operations.super.rename(temporary, target);
+        }
+
+        @Override
+        public void openForWrite(Path path) throws IOException {
+            failIfBusy("open");
+            SafeFiles.Operations.super.openForWrite(path);
+        }
+
+        @Override
+        public void delete(Path path) throws IOException {
+            failIfBusy("delete");
+            SafeFiles.Operations.super.delete(path);
+        }
+
+        private void failIfBusy(String called) throws IOException {
+            // 失敗させる操作だけを数える
+            if (!called.equals(operation)) {
+                return;
+            }
+
             attempts++;
 
             // 指定の回数を使い切るまでは失敗させる
@@ -2111,8 +2140,6 @@ class RegionFileTest {
                 last = failure.get();
                 throw last;
             }
-
-            SafeFiles.Operations.super.rename(temporary, target);
         }
 
         @Override
@@ -2230,6 +2257,154 @@ class RegionFileTest {
         assertTrue(Thread.interrupted());
         assertEquals(1, busy.attempts);
         assertEquals(List.of(), names(work));
+    }
+
+    @Test
+    void Windowsでは書き込み用に開く確認が共有違反ならやり直す() {
+        Path path = makeTwoChunkRegion();
+        Busy busy = new Busy("open", true, 2, renameFailure("sharing"));
+
+        try (RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE)) {
+            region.fileOperations = busy;
+            region.writeChunk(2, 0, sampleChunk(2, 0));
+            region.flush();
+        }
+
+        assertEquals(3, busy.attempts);
+        assertEquals(RETRY_PAUSES.subList(0, 2), busy.pauses);
+        assertTrue(RegionFile.open(path).hasChunk(2, 0));
+    }
+
+    @Test
+    void Windowsでは変更の前の確認も共有違反ならやり直す() {
+        Path path = makeTwoChunkRegion();
+        Busy busy = new Busy("open", true, 2, renameFailure("sharing"));
+
+        try (RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE)) {
+            region.fileOperations = busy;
+            region.ensureReplaceableBeforeChange();
+        }
+
+        assertEquals(3, busy.attempts);
+        assertEquals(RETRY_PAUSES.subList(0, 2), busy.pauses);
+    }
+
+    @Test
+    void Windowsで確認が7回とも失敗すればIOになり何も変えない() throws IOException {
+        Path path = makeTwoChunkRegion();
+        List<String> before = snapshot(work);
+        Busy busy = new Busy("open", true, 7, renameFailure("sharing"));
+        RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+        region.fileOperations = busy;
+        region.writeChunk(2, 0, sampleChunk(2, 0));
+
+        SpringNbtException error = assertThrows(SpringNbtException.class, region::flush);
+
+        assertEquals(ErrorCode.IO, error.code());
+        assertSame(busy.last, error.getCause());
+        assertEquals(7, busy.attempts);
+        assertEquals(RETRY_PAUSES, busy.pauses);
+        assertEquals(before, snapshot(work));
+
+        // 変更は残っているので、あとから書き出せる
+        region.close();
+        assertTrue(RegionFile.open(path).hasChunk(2, 0));
+    }
+
+    @Test
+    void Windowsでも書き込み用に開く確認のアクセス拒否は待たずにIOになる() throws IOException {
+        Path path = makeTwoChunkRegion();
+        List<String> before = snapshot(work);
+        Busy busy = new Busy("open", true, 1, renameFailure("access"));
+        RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+        region.fileOperations = busy;
+        region.writeChunk(2, 0, sampleChunk(2, 0));
+
+        assertIo(region::flush);
+
+        assertEquals(1, busy.attempts);
+        assertEquals(List.of(), busy.pauses);
+        assertEquals(before, snapshot(work));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"access", "sharing"})
+    void Windowsでは要らないmccの削除もやり直す(String kind) {
+        Path path = makeRegion(work);
+        Busy busy = new Busy("delete", true, 2, renameFailure(kind));
+
+        try (RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE)) {
+            region.fileOperations = busy;
+            // 内部に収まるチャンクに置き換えると、.mccが要らなくなる
+            region.writeChunk(0, 0, sampleChunk(0, 0));
+            region.flush();
+        }
+
+        assertEquals(3, busy.attempts);
+        assertEquals(RETRY_PAUSES.subList(0, 2), busy.pauses);
+        assertFalse(Files.exists(work.resolve("c.0.0.mcc")));
+    }
+
+    @Test
+    void Windowsで削除が7回とも失敗すればIOになり次の書き出しで消える() {
+        Path path = makeRegion(work);
+        Path external = work.resolve("c.0.0.mcc");
+        Busy busy = new Busy("delete", true, 7, renameFailure("access"));
+        RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+        region.fileOperations = busy;
+        region.writeChunk(0, 0, sampleChunk(0, 0));
+
+        SpringNbtException error = assertThrows(SpringNbtException.class, region::flush);
+
+        assertEquals(ErrorCode.IO, error.code());
+        assertSame(busy.last, error.getCause());
+        assertEquals(7, busy.attempts);
+        assertEquals(RETRY_PAUSES, busy.pauses);
+        assertTrue(Files.exists(external));
+
+        region.close();
+        assertFalse(Files.exists(external));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"open, sharing", "delete, access", "delete, sharing"})
+    void ほかの環境では確認と削除をやり直さない(String operation, String kind) {
+        Path path = makeRegion(work);
+        Busy busy = new Busy(operation, false, 1, renameFailure(kind));
+        RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+        region.fileOperations = busy;
+        region.writeChunk(0, 0, sampleChunk(0, 0));
+
+        assertIo(region::flush);
+
+        assertEquals(1, busy.attempts);
+        assertEquals(List.of(), busy.pauses);
+    }
+
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    void Windowsで書き込みを共有せずに開かれているリージョンは閉じられるのを待って置き換える()
+            throws IOException, InterruptedException {
+        Path path = makeTwoChunkRegion();
+        RegionFile region = RegionFile.open(path, RegionFileMode.READ_WRITE);
+        region.writeChunk(2, 0, sampleChunk(2, 0));
+        // 書き込みを共有せずに開くと、閉じるまで書き込み用に開けない
+        FileChannel held = FileChannel.open(path, StandardOpenOption.READ, ExtendedOpenOption.NOSHARE_WRITE);
+        Thread closer = new Thread(() -> {
+            try {
+                Thread.sleep(100);
+                held.close();
+            } catch (IOException | InterruptedException error) {
+                throw new IllegalStateException(error);
+            }
+        });
+        closer.start();
+
+        region.flush();
+
+        closer.join();
+        region.close();
+        assertTrue(RegionFile.open(path).hasChunk(2, 0));
     }
 
     @Test

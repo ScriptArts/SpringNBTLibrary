@@ -10,7 +10,6 @@ import { MIN_SUPPORTED_DATA_VERSION } from "../index.js";
 import { ChunkPos } from "../anvil/index.js";
 import { ErrorCode, SpringNbtError } from "../errors.js";
 import {
-  NbtByte,
   NbtCompound,
   NbtInt,
   NbtIntArray,
@@ -20,9 +19,8 @@ import {
   TagType,
   tagTypeAsString,
 } from "../nbt/index.js";
-import { MAX_BYTE_LENGTH, byteLength } from "../nbt/mutf8.js";
 import { checkCoordinates } from "./blockPos.js";
-import { BlockState } from "./blockState.js";
+import { BlockState, checkPropertyNames } from "./blockState.js";
 import {
   BiomeStorage,
   BlockStorage,
@@ -160,22 +158,6 @@ function paletteEntryFor(container: PalettedContainer, state: BlockState, dataVe
   }
 
   return state.toNbtForDataVersion(dataVersion);
-}
-
-/**
- * プロパティの名前がNBTに書ける長さであることを確かめる
- * ブロックの名前とプロパティの値は、文字列のタグを作るときに確かめる
- *
- * @throws SpringNbtError MUTF-8で65535バイトを超える名前がある場合（INVALID_ARGUMENT）
- */
-function checkPropertyNames(state: BlockState): void {
-  // 長い名前のまま置くと、そのチャンクを書き出せなくなる
-  for (const key of state.properties.keys()) {
-    // 長さはMUTF-8のバイト数で数える
-    if (byteLength(key) > MAX_BYTE_LENGTH) {
-      throw SpringNbtError.invalidArgument(`プロパティの名前が長すぎる: MUTF-8で${MAX_BYTE_LENGTH}バイトを超える`);
-    }
-  }
 }
 
 /** DataVersionが扱える形式より古いときの動作 */

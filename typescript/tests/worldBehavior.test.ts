@@ -1897,6 +1897,32 @@ test("ビット幅が1から31の外ならINVALID_ARGUMENT", () => {
   }
 });
 
+test("ビット幅が整数でなければINVALID_ARGUMENT", () => {
+  const container = new NbtCompound();
+  container.set("palette", stringList("minecraft:air"));
+  const air = new NbtString("minecraft:air");
+  const storage = BitStorage.create(4, 16);
+
+  // 型の合わない値は、型を偽って渡す
+  for (const bad of [true, 4.5, "4", null, undefined] as unknown[]) {
+    const bits = bad as number;
+    const actions: (() => unknown)[] = [
+      () => BitStorage.create(bits, 16),
+      () => BitStorage.fromLongs(new BigInt64Array(1), bits, 16),
+      () => BitStorage.fromLongs(new BigInt64Array(1), bits, 16, true),
+      () => BitStorage.longCount(bits, 16),
+      () => storage.resize(bits),
+      () => PalettedContainer.filled(air, 16, bits),
+      () => PalettedContainer.fromNbt(container, 16, bits),
+    ];
+
+    // 失敗した呼び出しが分かるように番号を付ける
+    for (const [index, action] of actions.entries()) {
+      assert.equal(codeOf(action), ErrorCode.InvalidArgument, `${String(bad)} ${index}`);
+    }
+  }
+});
+
 test("longCountはビット幅と要素数を確かめる", () => {
   const actions: (() => unknown)[] = [
     () => BitStorage.longCount(0, 4096),
@@ -1957,13 +1983,9 @@ test("要素数が0から2147483647の外ならINVALID_ARGUMENT", () => {
   assert.equal(PalettedContainer.fromNbt(single, 0, 4).entryCount, 0);
 });
 
-test("記憶域のメモリを確保できなければINVALID_ARGUMENT", () => {
+/** 記憶域の配列を確保できない環境を作って処理を実行する */
+function withoutAllocation(action: () => void): void {
   const original = globalThis.BigInt64Array;
-  const single = PalettedContainer.filled(new NbtString("minecraft:air"), 16, 4);
-  const nbt = new NbtCompound();
-  nbt.set("palette", stringList("minecraft:air", "minecraft:stone"));
-  nbt.setLongArray("data", new BigInt64Array(1));
-  const storage = BitStorage.fromLongs(new BigInt64Array(1), 4, 16);
 
   // 確保に失敗する環境を作り、大きなメモリは実際には確保しない
   globalThis.BigInt64Array = class extends original {
@@ -1981,6 +2003,21 @@ test("記憶域のメモリを確保できなければINVALID_ARGUMENT", () => {
   });
 
   try {
+    action();
+  } finally {
+    globalThis.BigInt64Array = original;
+    delete (original.prototype as { slice?: unknown }).slice;
+  }
+}
+
+test("記憶域のメモリを確保できなければINVALID_ARGUMENT", () => {
+  const single = PalettedContainer.filled(new NbtString("minecraft:air"), 16, 4);
+  const nbt = new NbtCompound();
+  nbt.set("palette", stringList("minecraft:air", "minecraft:stone"));
+  nbt.setLongArray("data", new BigInt64Array(1));
+  const storage = BitStorage.fromLongs(new BigInt64Array(1), 4, 16);
+
+  withoutAllocation(() => {
     const actions: (() => unknown)[] = [
       () => BitStorage.create(4, 16),
       () => storage.resize(5),
@@ -1992,9 +2029,47 @@ test("記憶域のメモリを確保できなければINVALID_ARGUMENT", () => {
     for (const [index, action] of actions.entries()) {
       assert.equal(codeOf(action), ErrorCode.InvalidArgument, `${index}`);
     }
-  } finally {
-    globalThis.BigInt64Array = original;
-    delete (original.prototype as { slice?: unknown }).slice;
+  });
+});
+
+test("setで記憶域を確保できなければ、足した要素を取り除いて呼ぶ前のままにする", () => {
+  const air = new NbtString("minecraft:air");
+  const stone = new NbtString("minecraft:stone");
+  const dirt = new NbtString("minecraft:dirt");
+
+  // 記憶域を新しく作る場合
+  const single = PalettedContainer.filled(air, 16, 1);
+  // 記憶域の幅を広げる場合
+  const widening = PalettedContainer.filled(air, 16, 1);
+  widening.set(1, stone);
+  // 共有している配列を複製する場合
+  const sharing = PalettedContainer.filled(air, 16, 4);
+  sharing.set(1, stone);
+
+  const cases = [single, widening, sharing].map((container) => {
+    container.clearModified();
+    return { container, before: container.toNbt(), size: container.palette.length, bits: container.bitsPerEntry };
+  });
+  sharing.toNbtShared();
+
+  withoutAllocation(() => {
+    // どの場合も、確保できなければ書き込めない
+    for (const { container } of cases) {
+      assert.equal(codeOf(() => container.set(2, dirt)), ErrorCode.InvalidArgument);
+    }
+  });
+
+  // 失敗した呼び出しが分かるように番号を付ける
+  for (const [index, { container, before, size, bits }] of cases.entries()) {
+    assert.equal(container.palette.length, size, `${index}`);
+    assert.equal(container.bitsPerEntry, bits, `${index}`);
+    assert.equal(container.isModified, false, `${index}`);
+    assert.ok(container.toNbt().equals(before), `${index}`);
+
+    // 確保できるようになれば、同じ呼び出しが成功する
+    container.set(2, dirt);
+    assert.equal(container.palette.length, size + 1, `${index}`);
+    assert.ok(container.get(2).equals(dirt), `${index}`);
   }
 });
 

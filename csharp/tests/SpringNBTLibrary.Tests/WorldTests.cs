@@ -430,6 +430,37 @@ public class WorldTests
             Assert.Equal(BlockState.FromNbt(wrapper), BlockState.FromNbtForDataVersion(wrapper, dataVersion));
         }
 
+        [Theory]
+        [InlineData(2844)]
+        [InlineData(5023)]
+        public void 長すぎる名前と値はNBTにするとINVALID_ARGUMENT(int dataVersion)
+        {
+            // MUTF-8で65535バイトを超えるものは、ワールドを通さず変換だけでもエラーになる
+            string longName = "minecraft:" + new string('a', 65536);
+            string longText = new string('a', 65536);
+            string wide = new string('あ', 22000);
+            BlockState plain = BlockState.Parse("minecraft:dirt");
+            BlockState[] states =
+            {
+                new BlockState(longName),
+                new BlockState(longName).With("k", "v"),
+                plain.With(longText, "v"),
+                plain.With(wide, "v"),
+                plain.With("k", longText),
+                plain.With("k", wide),
+            };
+
+            // どれも同じエラーになる
+            foreach (BlockState state in states)
+            {
+                SpringNbtException pinned = Assert.Throws<SpringNbtException>(
+                    () => state.ToNbtForDataVersion(dataVersion));
+                Assert.Equal(ErrorCode.InvalidArgument, pinned.Code);
+                SpringNbtException current = Assert.Throws<SpringNbtException>(() => state.ToNbt());
+                Assert.Equal(ErrorCode.InvalidArgument, current.Code);
+            }
+        }
+
         [Fact]
         public void DataVersion1519で境界の形式を扱える()
         {

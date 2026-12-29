@@ -303,6 +303,29 @@ test("BlockState: プロパティ無しのブロックは文字列になる", ()
   assert.ok(BlockState.parse("minecraft:air").toNbt().equals(new NbtString("minecraft:air")));
 });
 
+test("BlockState: 65535バイトを超える名前と値は、NBTにするときにINVALID_ARGUMENT", () => {
+  // MUTF-8では1文字が2バイトになる
+  const long = "\u00e9".repeat(32768);
+  const states = [
+    new BlockState(`minecraft:${long}`),
+    new BlockState(`minecraft:${long}`, [["facing", "north"]]),
+    new BlockState("minecraft:chest", [[long, "north"]]),
+    new BlockState("minecraft:chest", [["facing", long]]),
+  ];
+
+  // 26.2までと26.3以降の、どちらの形式でも書けない
+  for (const state of states) {
+    assertErrorCode(ErrorCode.InvalidArgument, () => state.toNbt());
+    assertErrorCode(ErrorCode.InvalidArgument, () => state.toNbtForDataVersion(2844));
+  }
+
+  // ちょうど65535バイトなら書ける
+  const longest = "a".repeat(65535);
+  const widest = new BlockState(`minecraft:${"a".repeat(65525)}`, [[longest, longest]]);
+  assert.ok(BlockState.fromNbt(widest.toNbt()).equals(widest));
+  assert.ok(BlockState.fromNbtForDataVersion(widest.toNbtForDataVersion(2844), 2844).equals(widest));
+});
+
 test("BlockState: 文字列のパレット要素を読める", () => {
   const state = BlockState.fromNbt(new NbtString("minecraft:stone"));
   assert.equal(state.name, "minecraft:stone");

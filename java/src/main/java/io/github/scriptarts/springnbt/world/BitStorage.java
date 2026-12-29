@@ -122,7 +122,7 @@ public final class BitStorage {
      * 合う幅が2つ以上あっても、どれで読んでも値が同じなら、いちばん小さい幅で読む
      * @return 記憶域
      * @throws SpringNbtException ビット幅が1〜31の外か、エントリ数が負の場合（INVALID_ARGUMENT）、
-     * 配列長が期待値と一致しない場合と、lenientでも値が1つに決まらない場合（MALFORMED_DATA）
+     * 配列長が期待値と一致しない場合と、lenientでも長さに合う幅が無いか幅によって中身が変わる場合（MALFORMED_DATA）
      */
     public static BitStorage fromLongs(long[] data, int bitsPerEntry, int entryCount, boolean lenient) {
         return fromLongs(data, bitsPerEntry, entryCount, lenient, false);

@@ -277,6 +277,8 @@ public final class Dimension implements AutoCloseable {
      * @param y     Y座標
      * @param z     Z座標
      * @param state ブロック
+     * @throws SpringNbtException チャンクが無い場合と、
+     * ブロックやプロパティの名前、値がMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）
      */
     public void setBlock(int x, int y, int z, String state) {
         Objects.requireNonNull(state, "state");
@@ -292,7 +294,8 @@ public final class Dimension implements AutoCloseable {
      * @param y     絶対Y座標
      * @param z     絶対Z座標
      * @param state ブロック
-     * @throws SpringNbtException チャンクが無い場合
+     * @throws SpringNbtException チャンクが無い場合と、
+     * ブロックやプロパティの名前、値がMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）
      */
     public void setBlock(int x, int y, int z, BlockState state) {
         Objects.requireNonNull(state, "state");
@@ -338,6 +341,8 @@ public final class Dimension implements AutoCloseable {
      * @param y     Y座標
      * @param z     Z座標
      * @param biome バイオームID
+     * @throws SpringNbtException チャンクが無い場合と、
+     * バイオーム名がMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）
      */
     public void setBiome(int x, int y, int z, String biome) {
         Objects.requireNonNull(biome, "biome");

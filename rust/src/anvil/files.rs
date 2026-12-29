@@ -20,24 +20,29 @@ const MAX_LINKS: usize = 40;
 /// 一時ファイルの名前が同じプロセスの中で重ならないように数える
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-/// 名前の変更を試し直す前に待つ時間（ミリ秒）
+/// 失敗した操作を試し直す前に待つ時間（ミリ秒）
 /// 合わせて約0.6秒で、最初の1回と合わせて7回まで試す
-const RENAME_RETRY_WAITS: [u64; 6] = [10, 20, 40, 80, 160, 320];
+const RETRY_WAITS: [u64; 6] = [10, 20, 40, 80, 160, 320];
 
-/// Windowsで、ほかのプログラムがファイルを開いている間に名前の変更が返すエラー
+/// Windowsで、ほかのプログラムがファイルを開いている間に名前の変更や削除が返すエラー
 /// アクセス拒否、共有違反、ロック違反
 const WINDOWS_BUSY_ERRORS: [i32; 3] = [5, 32, 33];
+
+/// Windowsで、ほかのプログラムがファイルを開いている間に、書き込み用に開こうとすると返るエラー
+/// 共有違反、ロック違反
+/// アクセス拒否は書き込み禁止のファイルでいつも起き、試し直すと書き込みのたびに待つので含めない
+const WINDOWS_LOCKED_ERRORS: [i32; 2] = [32, 33];
 
 /// 置き換えで使うファイル操作
 /// テストでは順番を記録したり失敗させたりするために差し替える
 pub(crate) trait FileOps {
     /// Windowsで動いているか
-    /// 名前の変更を試し直すかどうかと、新しいファイルの読み取り専用の属性を外すかどうかを、これで決める
+    /// 失敗した操作を試し直すかどうかと、新しいファイルの読み取り専用の属性を外すかどうかを、これで決める
     fn is_windows(&self) -> bool {
         cfg!(windows)
     }
 
-    /// 名前の変更を試し直す前に待つ
+    /// 失敗した操作を試し直す前に待つ
     fn wait(&self, duration: Duration) {
         std::thread::sleep(duration)
     }
@@ -45,6 +50,13 @@ pub(crate) trait FileOps {
     /// 名前を変えて置き換える
     fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
         rename_over(from, to)
+    }
+
+    /// 書き込み用に開けることを確かめる
+    /// 開くだけで、内容は変えない
+    fn open_for_write(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::OpenOptions::new().write(true).open(path)?;
+        Ok(())
     }
 
     /// ファイルを消す
@@ -104,16 +116,21 @@ fn clear_read_only(path: &Path) -> std::io::Result<Option<std::fs::Permissions>>
     Ok(Some(original))
 }
 
-/// 名前を変えて置き換える
-/// Windowsではウイルス対策ソフトなどがファイルを一瞬開いているだけで失敗するので、少し待って試し直す
-fn rename_retrying(from: &Path, to: &Path, ops: &dyn FileOps) -> std::io::Result<()> {
+/// `operation`を行う
+/// Windowsではウイルス対策ソフトなどがファイルを一瞬開いているだけで失敗するので、
+/// `busy_errors`の番号で失敗した場合は、少し待って試し直す
+fn retrying(
+    ops: &dyn FileOps,
+    busy_errors: &[i32],
+    mut operation: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
     // 待つ時間を延ばしながら試し直す
-    for wait in RENAME_RETRY_WAITS {
-        let error = match ops.rename(from, to) {
+    for wait in RETRY_WAITS {
+        let error = match operation() {
             Ok(()) => return Ok(()),
             Err(error) => error,
         };
-        let busy = error.raw_os_error().is_some_and(|code| WINDOWS_BUSY_ERRORS.contains(&code));
+        let busy = error.raw_os_error().is_some_and(|code| busy_errors.contains(&code));
 
         // ほかの環境やほかの種類の失敗は、待っても変わらない
         if !ops.is_windows() || !busy {
@@ -124,7 +141,7 @@ fn rename_retrying(from: &Path, to: &Path, ops: &dyn FileOps) -> std::io::Result
     }
 
     // 最後に待ったあとの1回
-    ops.rename(from, to)
+    operation()
 }
 
 /// 置き換え先と書き込む内容
@@ -248,14 +265,15 @@ pub(crate) fn resolve_link(path: &Path) -> Result<PathBuf> {
 }
 
 /// 既にあるファイルを置き換えてよいかを確かめる
-pub(super) fn ensure_replaceable(path: &Path) -> Result<()> {
+/// Windowsでは、ほかのプログラムが書き込みを共有せずに開いている場合は、少し待って試し直す
+pub(super) fn ensure_replaceable(path: &Path, ops: &dyn FileOps) -> Result<()> {
     // まだ無いファイルは、そのまま作れる
     if !regular_file_exists(path)? {
         return Ok(());
     }
 
     // 書き込み禁止のファイルは置き換えないので、書き込み用に開けることを確かめる
-    std::fs::OpenOptions::new().write(true).open(path)?;
+    retrying(ops, &WINDOWS_LOCKED_ERRORS, || ops.open_for_write(path))?;
     Ok(())
 }
 
@@ -276,9 +294,10 @@ pub(super) fn ensure_temporary_creatable(path: &Path) -> Result<()> {
 }
 
 /// ファイルがあれば消す
+/// Windowsでは、ほかのプログラムが開いているための失敗は、少し待って試し直す
 pub(super) fn remove_if_exists(path: &Path, ops: &dyn FileOps) -> Result<()> {
     // もう無いファイルは、消せたものとする
-    match ops.remove_file(path) {
+    match retrying(ops, &WINDOWS_BUSY_ERRORS, || ops.remove_file(path)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
@@ -349,7 +368,7 @@ fn write_and_rename<'a>(
 
     // 書き終えた順に名前を本来の名前に変えて置き換える
     while let Some((temporary, path)) = temporaries.front() {
-        rename_retrying(temporary, path, ops)?;
+        retrying(ops, &WINDOWS_BUSY_ERRORS, || ops.rename(temporary, path))?;
         let directory = parent_of(path);
 
         // 同じフォルダは一度だけ同期する

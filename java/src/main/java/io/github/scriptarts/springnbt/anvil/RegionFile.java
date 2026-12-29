@@ -75,7 +75,7 @@ public final class RegionFile implements AutoCloseable {
     // 直前の書き出しに失敗し、そのあと成功していないか
     private boolean writeFailed;
 
-    // ファイルの名前を変える操作とフォルダの同期
+    // ファイルの名前の変更や削除、フォルダの同期などの操作
     // テストで失敗や順番を確かめるときに差し替える
     SafeFiles.Operations fileOperations = SafeFiles.DEFAULT_OPERATIONS;
 
@@ -755,12 +755,12 @@ public final class RegionFile implements AutoCloseable {
             }
 
             Path target = SafeFiles.resolveLink(external);
-            SafeFiles.ensureReplaceable(target);
+            SafeFiles.ensureReplaceable(target, fileOperations);
             writes.add(new SafeFiles.FileWrite(target, entry.getValue()));
         }
 
         Path regionTarget = SafeFiles.resolveLink(path);
-        SafeFiles.ensureReplaceable(regionTarget);
+        SafeFiles.ensureReplaceable(regionTarget, fileOperations);
         // .mccを先に置き換え、.mcaを最後にする
         writes.add(new SafeFiles.FileWrite(regionTarget, data));
         SafeFiles.replace(writes, fileOperations);
@@ -768,7 +768,7 @@ public final class RegionFile implements AutoCloseable {
         // 新しい.mcaから参照されなくなった.mccを消す
         // 名前の変更がディスクへ届いてから消すので、途中で電源が切れても、消した.mccを指す.mcaは残らない
         for (Path external : removals) {
-            Files.deleteIfExists(external);
+            SafeFiles.delete(external, fileOperations);
         }
     }
 
@@ -824,7 +824,7 @@ public final class RegionFile implements AutoCloseable {
 
         try {
             Path target = SafeFiles.resolveLink(path);
-            SafeFiles.ensureReplaceable(target);
+            SafeFiles.ensureReplaceable(target, fileOperations);
             SafeFiles.ensureTemporaryCreatable(target);
         } catch (IOException error) {
             throw new SpringNbtException(ErrorCode.IO, "ファイルを置き換えられない: " + path, error);

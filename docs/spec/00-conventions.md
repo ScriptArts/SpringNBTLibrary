@@ -138,9 +138,11 @@ Javaは検査例外を使わず、`IOException`を`ErrorCode.IO`でラップし�
 | C# / Java | 既定のスタック（1MiB前後）で512段を扱える | 対応不要 |
 | TypeScript | V8の既定コールスタックで512段を扱える | 対応不要 |
 | Python | **既定の再帰上限1000では512段に届かない** | 読み書きの間だけ再帰上限を引き上げる。上限はプロセス全体の設定なので、実行中の読み書きを数え、すべて終わったときに元へ戻す |
-| Rust | releaseビルドは1段あたり約1 KB。**debugビルドは約8 KB** | 既定の512はreleaseで安全。debugビルドや小さいスレッドスタックでは注意 |
+| Rust | 512段の読み込みに、releaseビルドは約0.5 MiB、debugビルドは約1 MiBのスタックを使う | 標準ライブラリで作るスレッドの既定（2 MiB）で扱える。1 MiB以下のスタックでdebugビルドを動かすときは注意 |
 
-`max_depth`を既定より大きくする場合、Rustでは実行スレッドのスタックを増やすこと（`std::thread::Builder::stack_size(...)`、または環境変数`RUST_MIN_STACK`）。
+`max_depth`を既定より大きくすると、深いデータでスタックが尽きることがある。
+C#とRustではプロセスが終わり、例外としては捕まえられない。
+大きくするときは、スタックの大きいスレッドで処理する（C#は`new Thread(..., maxStackSize)`、Javaは`Thread`のコンストラクタの`stackSize`、Rustは`std::thread::Builder::stack_size(...)`か環境変数`RUST_MIN_STACK`、TypeScriptは`node --stack-size`）。
 Minecraftの実データのネストは10段程度なので、既定値を触る必要は通常ない。
 
 ---

@@ -905,14 +905,14 @@ impl RegionFile {
                 }
                 Some(bytes) => {
                     let target = files::resolve_link(&external)?;
-                    files::ensure_replaceable(&target)?;
+                    files::ensure_replaceable(&target, ops)?;
                     writes.push(files::Replacement::new(target, bytes.as_slice()));
                 }
             }
         }
 
         let region_target = files::resolve_link(&self.path)?;
-        files::ensure_replaceable(&region_target)?;
+        files::ensure_replaceable(&region_target, ops)?;
         // .mccを先に置き換え、.mcaを最後にする
         writes.push(files::Replacement::new(region_target, self.data.as_slice()));
         files::replace(&writes, ops)?;
@@ -948,7 +948,7 @@ impl RegionFile {
 
         // リンクなら、実際に置き換える先を調べる
         let checked = files::resolve_link(&self.path).and_then(|target| {
-            files::ensure_replaceable(&target)?;
+            files::ensure_replaceable(&target, &files::Disk)?;
             files::ensure_temporary_creatable(&target)
         });
         checked.map_err(|error| {
@@ -1147,8 +1147,12 @@ impl fmt::Display for RawChunk {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::time::Duration;
+
     use super::*;
     use crate::anvil::files::recording::Recorder;
+    use crate::anvil::files::FileOps;
 
     /// テストごとの一時フォルダを空にして作る
     fn work_directory(name: &str) -> PathBuf {
@@ -1320,5 +1324,202 @@ mod tests {
             drop(region);
             std::fs::remove_dir_all(&work).unwrap();
         }
+    }
+
+    /// Windowsかどうかを指定し、書き込み用に開く確認と削除を決めた回数だけ失敗させる
+    /// 待った時間も記録する
+    struct BusyTarget {
+        windows: bool,
+        /// 失敗で返すエラーの番号
+        code: i32,
+        /// 書き込み用に開く確認を失敗させる回数
+        open_failures: usize,
+        /// 削除を失敗させる回数
+        remove_failures: usize,
+        opens: Cell<usize>,
+        removes: Cell<usize>,
+        waits: RefCell<Vec<u128>>,
+    }
+
+    impl BusyTarget {
+        fn new(windows: bool, code: i32, open_failures: usize, remove_failures: usize) -> BusyTarget {
+            BusyTarget {
+                windows,
+                code,
+                open_failures,
+                remove_failures,
+                opens: Cell::new(0),
+                removes: Cell::new(0),
+                waits: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl FileOps for BusyTarget {
+        fn is_windows(&self) -> bool {
+            self.windows
+        }
+
+        fn wait(&self, duration: Duration) {
+            self.waits.borrow_mut().push(duration.as_millis());
+        }
+
+        fn open_for_write(&self, path: &Path) -> std::io::Result<()> {
+            self.opens.set(self.opens.get() + 1);
+
+            // 決めた回数までは失敗させる
+            if self.opens.get() <= self.open_failures {
+                return Err(std::io::Error::from_raw_os_error(self.code));
+            }
+
+            files::Disk.open_for_write(path)
+        }
+
+        fn remove_file(&self, path: &Path) -> std::io::Result<()> {
+            self.removes.set(self.removes.get() + 1);
+
+            // 決めた回数までは失敗させる
+            if self.removes.get() <= self.remove_failures {
+                return Err(std::io::Error::from_raw_os_error(self.code));
+            }
+
+            files::Disk.remove_file(path)
+        }
+    }
+
+    const ALL_WAITS: [u128; 6] = [10, 20, 40, 80, 160, 320];
+
+    /// 書き出し済みのファイルを持ち、次の書き出しで置き換えることになるリージョンを作る
+    fn changed_region(work: &Path) -> RegionFile {
+        let path = work.join("r.0.0.mca");
+        let mut region = RegionFile::open(&path, RegionFileMode::ReadWrite).unwrap();
+        region.write_chunk_raw(0, 0, &RawChunk::new(ChunkCompression::None, vec![1])).unwrap();
+        region.flush().unwrap();
+        region.write_chunk_raw(0, 0, &RawChunk::new(ChunkCompression::None, vec![2])).unwrap();
+        region
+    }
+
+    /// フォルダの中のファイル名を順に並べる
+    fn file_names(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn windowsでは書き込み用に開く確認が共有やロックの違反なら試し直す() {
+        // 共有違反とロック違反
+        for code in [32, 33] {
+            let work = work_directory(&format!("busy-open-{code}"));
+            let mut region = changed_region(&work);
+            let ops = BusyTarget::new(true, code, 2, 0);
+
+            region.flush_with(&ops).unwrap();
+
+            assert_eq!(3, ops.opens.get(), "{code}");
+            assert_eq!(ALL_WAITS[..2].to_vec(), *ops.waits.borrow(), "{code}");
+            drop(region);
+            let written = RegionFile::open(work.join("r.0.0.mca"), RegionFileMode::ReadOnly).unwrap();
+            assert_eq!(vec![2], written.read_chunk_raw(0, 0).unwrap().unwrap().data, "{code}");
+            std::fs::remove_dir_all(&work).unwrap();
+        }
+    }
+
+    #[test]
+    fn windowsで書き込み用に開く確認が7回とも失敗すればioになり内容は変わらない() {
+        let work = work_directory("busy-open-give-up");
+        let mut region = changed_region(&work);
+        let before = std::fs::read(work.join("r.0.0.mca")).unwrap();
+        let ops = BusyTarget::new(true, 32, 7, 0);
+
+        assert_eq!(ErrorCode::Io, region.flush_with(&ops).unwrap_err().code());
+
+        assert_eq!(7, ops.opens.get());
+        assert_eq!(ALL_WAITS.to_vec(), *ops.waits.borrow());
+        assert_eq!(before, std::fs::read(work.join("r.0.0.mca")).unwrap());
+        assert_eq!(vec!["r.0.0.mca"], file_names(&work));
+        drop(region);
+        std::fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn アクセス拒否とwindows以外では書き込み用に開く確認を待たない() {
+        // Windowsのアクセス拒否と、Windowsでない環境の共有違反と同じ番号
+        for (label, windows, code) in [("denied", true, 5), ("other-os", false, 32)] {
+            let work = work_directory(&format!("busy-open-{label}"));
+            let mut region = changed_region(&work);
+            let before = std::fs::read(work.join("r.0.0.mca")).unwrap();
+            let ops = BusyTarget::new(windows, code, 1, 0);
+
+            assert_eq!(ErrorCode::Io, region.flush_with(&ops).unwrap_err().code(), "{label}");
+
+            assert_eq!(1, ops.opens.get(), "{label}");
+            assert!(ops.waits.borrow().is_empty(), "{label}");
+            assert_eq!(before, std::fs::read(work.join("r.0.0.mca")).unwrap(), "{label}");
+            drop(region);
+            std::fs::remove_dir_all(&work).unwrap();
+        }
+    }
+
+    /// 書き出し済みの.mccを持ち、次の書き出しでそれが要らなくなるリージョンを作る
+    fn region_dropping_external(work: &Path) -> RegionFile {
+        let path = work.join("r.0.0.mca");
+        let mut region = RegionFile::open(&path, RegionFileMode::ReadWrite).unwrap();
+        region.write_chunk_raw(0, 0, &external()).unwrap();
+        region.flush().unwrap();
+        region.write_chunk_raw(0, 0, &RawChunk::new(ChunkCompression::None, vec![1])).unwrap();
+        region
+    }
+
+    #[test]
+    fn windowsでは要らないmccの削除がほかが開いているための失敗なら試し直す() {
+        // アクセス拒否、共有違反、ロック違反
+        for code in [5, 32, 33] {
+            let work = work_directory(&format!("busy-remove-{code}"));
+            let mut region = region_dropping_external(&work);
+            let ops = BusyTarget::new(true, code, 0, 2);
+
+            region.flush_with(&ops).unwrap();
+
+            assert_eq!(3, ops.removes.get(), "{code}");
+            assert_eq!(ALL_WAITS[..2].to_vec(), *ops.waits.borrow(), "{code}");
+            assert_eq!(vec!["r.0.0.mca"], file_names(&work), "{code}");
+            drop(region);
+            std::fs::remove_dir_all(&work).unwrap();
+        }
+    }
+
+    #[test]
+    fn windowsで要らないmccの削除が7回とも失敗すればioになる() {
+        let work = work_directory("busy-remove-give-up");
+        let mut region = region_dropping_external(&work);
+        let ops = BusyTarget::new(true, 32, 0, 7);
+
+        assert_eq!(ErrorCode::Io, region.flush_with(&ops).unwrap_err().code());
+
+        assert_eq!(7, ops.removes.get());
+        assert_eq!(ALL_WAITS.to_vec(), *ops.waits.borrow());
+        // 変更は残るので、もう一度書き出せば消える
+        region.flush().unwrap();
+        assert_eq!(vec!["r.0.0.mca"], file_names(&work));
+        drop(region);
+        std::fs::remove_dir_all(&work).unwrap();
+    }
+
+    #[test]
+    fn windows以外では要らないmccの削除を試し直さない() {
+        let work = work_directory("busy-remove-other-os");
+        let mut region = region_dropping_external(&work);
+        let ops = BusyTarget::new(false, 5, 0, 1);
+
+        assert_eq!(ErrorCode::Io, region.flush_with(&ops).unwrap_err().code());
+
+        assert_eq!(1, ops.removes.get());
+        assert!(ops.waits.borrow().is_empty());
+        drop(region);
+        std::fs::remove_dir_all(&work).unwrap();
     }
 }

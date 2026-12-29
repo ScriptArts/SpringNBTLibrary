@@ -126,10 +126,10 @@ class PalettedContainer:
 
     def __init__(self, entry_count: int, min_bits: int) -> None:
         """
-        :raises SpringNbtError: ``min_bits``が1〜31の外の場合と、
+        :raises SpringNbtError: ``min_bits``が1〜31の整数でない場合と、
             ``entry_count``が0〜2147483647の整数でない場合（INVALID_ARGUMENT）
         """
-        _check_bits(min_bits)
+        min_bits = _check_bits(min_bits)
         # set / fill / compactで中身が変わったか
         self._modified = False
         self._palette: List[NbtTag] = []
@@ -161,7 +161,7 @@ class PalettedContainer:
         """単一の値で埋めたコンテナを作る
         渡したタグは複製して持つので、あとで書き換えても中身は変わらない
 
-        :raises SpringNbtError: ``min_bits``が1〜31の外の場合と、
+        :raises SpringNbtError: ``min_bits``が1〜31の整数でない場合と、
             ``entry_count``が0〜2147483647の整数でない場合（INVALID_ARGUMENT）
         """
         result = PalettedContainer(entry_count, min_bits)
@@ -174,7 +174,7 @@ class PalettedContainer:
         """NBTから読み込む
         パレットの要素は複製して持つので、渡したNBTとは何も共有しない
 
-        :raises SpringNbtError: ``min_bits``が1〜31の外の場合と、
+        :raises SpringNbtError: ``min_bits``が1〜31の整数でない場合と、
             ``entry_count``が0〜2147483647の整数でない場合（INVALID_ARGUMENT）、
             パレットが空、dataの長さが合わない、添字がパレット範囲外のいずれか（MALFORMED_DATA）
         """
@@ -189,7 +189,7 @@ class PalettedContainer:
         """パレットの要素を複製せずにNBTから読み込む（内部用）
         チャンクは元のNBTを持ち続け、返すときにまとめて複製するので、ここでは複製しない
         """
-        _check_bits(min_bits)
+        min_bits = _check_bits(min_bits)
         # 引数の誤りは、NBTの中身より先に知らせる
         entry_count = _check_entry_count(entry_count)
         palette_tag = nbt.opt_list("palette")

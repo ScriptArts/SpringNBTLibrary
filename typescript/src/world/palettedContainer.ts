@@ -370,6 +370,7 @@ export class PalettedContainer {
 
   /** 調べ済みの添字の値を書き換える */
   #put(index: number, value: NbtTag, copy: boolean): void {
+    const paletteLength = this.#palette.length;
     const paletteIndex = this.#indexOfOrAdd(value, copy);
 
     // 記憶域が無く、書き込む値も0番目なら何もしなくてよい
@@ -377,14 +378,21 @@ export class PalettedContainer {
       return;
     }
 
-    this.#ensureStorage();
+    try {
+      this.#ensureStorage();
 
-    // 指す添字が変わらなければ、中身は変わらない
-    if (this.#storage!.get(index) === paletteIndex) {
-      return;
+      // 指す添字が変わらなければ、中身は変わらない
+      if (this.#storage!.get(index) === paletteIndex) {
+        return;
+      }
+
+      this.#ownData();
+    } catch (error) {
+      // 記憶域を確保できなければ、足した要素を取り除いて呼ぶ前のままにする
+      this.#palette.length = paletteLength;
+      throw error;
     }
 
-    this.#ownData();
     this.#storage!.set(index, paletteIndex);
     this.#modified = true;
   }

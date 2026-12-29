@@ -75,7 +75,8 @@ public sealed class MinecraftWorld : IDisposable
     /// ワールドを開く
     /// </summary>
     /// <exception cref="SpringNbtException">
-    /// ディレクトリや<c>level.dat</c>が無い場合、
+    /// ディレクトリや<c>level.dat</c>が無い場合と、
+    /// <c>level.dat</c>が通常のファイルでない場合（<see cref="ErrorCode.Io"/>）、
     /// または書き込みモードで<c>session.lock</c>を取得できない場合、
     /// または<see cref="WorldOpenOptions.FormatDataVersion"/>が1519未満の場合
     /// </exception>

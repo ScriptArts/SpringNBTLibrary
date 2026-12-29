@@ -7,10 +7,11 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import stat
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 from ..errors import ErrorCode, SpringNbtError
 
@@ -31,12 +32,12 @@ _MAX_LINKS = 40
 #: 既にある名前は使わない
 _TEMPORARY_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
 
-#: ほかのプログラムがファイルを開いているときに、Windowsの名前の変更が返すエラーの番号
+#: ほかのプログラムがファイルを開いているときに、Windowsの名前の変更と削除が返すエラーの番号
 #: アクセス拒否、共有違反、ロック違反
 _BUSY_WINDOWS_ERRORS = (5, 32, 33)
 
-#: 名前の変更をやり直す前に待つ秒数
-_RENAME_RETRY_DELAYS = (0.01, 0.02, 0.04, 0.08, 0.16, 0.32)
+#: ほかのプログラムが使っていて失敗した操作を、やり直す前に待つ秒数
+_BUSY_RETRY_DELAYS = (0.01, 0.02, 0.04, 0.08, 0.16, 0.32)
 
 #: 待つ関数
 #: テストで差し替える
@@ -126,13 +127,27 @@ def resolve_link(path: str) -> str:
 
 
 def ensure_replaceable(path: str) -> None:
-    """既にあるファイルを置き換えてよいかを確かめる"""
+    """既にあるファイルを置き換えてよいかを確かめる
+    Windowsでほかのプログラムが書き込みを共有せずに開いている間は、間隔を空けて試し直す
+
+    :raises OSError: 書き込み用に開けない場合（最後のエラー）
+    """
     # まだ無ければ、新しく作るだけになる
     if not regular_file_exists(path):
         return
 
     # 書き込み禁止のファイルは置き換えないので、書き込み用に開けることを確かめる
-    os.close(os.open(path, os.O_WRONLY))
+    _retry_while_busy(lambda: os.close(os.open(path, os.O_WRONLY)),
+                      lambda error: _may_be_shared(path, error))
+
+
+def _may_be_shared(path: str, error: OSError) -> bool:
+    """書き込み用に開けなかった原因として、ほかのプログラムが開いていることが考えられるか
+
+    os.openの失敗にはwinerrorが付かず、共有違反もアクセス拒否もEACCESになる
+    読み取り専用の属性があるファイルは待っても開けないので、除く
+    """
+    return error.errno == errno.EACCES and os.access(path, os.W_OK)
 
 
 def ensure_removable(path: str) -> None:
@@ -160,10 +175,15 @@ def ensure_temporary_creatable(path: str) -> None:
 
 
 def remove_if_exists(path: str) -> None:
-    """ファイルがあれば消す"""
+    """ファイルがあれば消す
+    Windowsでほかのプログラムが開いている間は、名前の変更と同じように試し直す
+
+    :raises OSError: 消せない場合（最後のエラー）
+    """
     try:
-        os.remove(path)
+        _retry_while_busy(lambda: os.remove(path), _is_busy_error)
     except FileNotFoundError:
+        # 最初から無い場合も、試し直す間に無くなった場合も、消せたものとする
         return
 
 
@@ -262,27 +282,41 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
-def _rename(source: str, destination: str) -> None:
-    """sourceの名前をdestinationに変えて置き換える
+def _retry_while_busy(operation: Callable[[], None], is_busy: Callable[[OSError], bool]) -> None:
+    """operationを呼び、Windowsでほかのプログラムが使っていて失敗したときは、
+    間隔を空けながら合わせて7回まで試す
+    is_busyは、失敗がその原因によるものかを返す
 
-    Windowsは、ウイルス対策ソフトなどが置き換え先を開いている間、名前を変えられない
-    その失敗のときだけ、間隔を空けながら合わせて7回まで試す
-
-    :raises OSError: 名前を変えられない場合（最後のエラー）
+    :raises OSError: operationが成功しない場合（最後のエラー）
     """
     # 最後の1回より前は、失敗したら待ってやり直す
-    for delay in _RENAME_RETRY_DELAYS:
+    for delay in _BUSY_RETRY_DELAYS:
         try:
-            os.replace(source, destination)
+            operation()
             return
         except OSError as error:
-            # ほかのプログラムが開いているときの失敗でなければ、すぐに知らせる
-            if not _is_windows() or getattr(error, "winerror", None) not in _BUSY_WINDOWS_ERRORS:
+            # ほかのプログラムが使っているときの失敗でなければ、すぐに知らせる
+            if not _is_windows() or not is_busy(error):
                 raise
 
         _sleep(delay)
 
-    os.replace(source, destination)
+    operation()
+
+
+def _is_busy_error(error: OSError) -> bool:
+    """名前の変更や削除の失敗が、ほかのプログラムが開いているときのものか"""
+    return getattr(error, "winerror", None) in _BUSY_WINDOWS_ERRORS
+
+
+def _rename(source: str, destination: str) -> None:
+    """sourceの名前をdestinationに変えて置き換える
+
+    Windowsは、ウイルス対策ソフトなどが置き換え先を開いている間は名前を変えられないので、閉じるのを待って試し直す
+
+    :raises OSError: 名前を変えられない場合（最後のエラー）
+    """
+    _retry_while_busy(lambda: os.replace(source, destination), _is_busy_error)
 
 
 def _write_temporary(path: str, data: bytes, source: str) -> str:

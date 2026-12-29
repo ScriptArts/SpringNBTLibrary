@@ -2247,6 +2247,33 @@ fn 置き換え先が少しの間開かれていてもflushできる() {
     assert_eq!(2, read_x_pos(&open_read(&path), 2, 0));
 }
 
+#[cfg(windows)]
+#[test]
+fn 書き込みを共有せずに少しの間開かれていてもflushできる() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let work = WorkDir::new("windows-write-locked");
+    let path = make_region(&work.path);
+    let mut region = open_write(&path);
+    region.write_chunk(2, 0, &sample_chunk(2, 0), ChunkCompression::Zlib).unwrap();
+
+    // 読み込みだけを共有して開くと、閉じるまで書き込み用には開けない
+    // 共有の指定の1は読み込み
+    let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+    let denied = std::fs::OpenOptions::new().write(true).open(&path).unwrap_err();
+    // 32は共有違反
+    assert_eq!(Some(32), denied.raw_os_error(), "開いている間は書き込み用に開けないはず");
+
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(held);
+    });
+    region.flush().unwrap();
+    release.join().unwrap();
+
+    assert_eq!(2, read_x_pos(&open_read(&path), 2, 0));
+}
+
 // ---------------------------------------------------------------------------
 // 乱数で操作を選ぶテスト
 // ---------------------------------------------------------------------------

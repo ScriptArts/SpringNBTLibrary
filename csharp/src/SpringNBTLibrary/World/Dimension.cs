@@ -242,7 +242,8 @@ public sealed class Dimension : IDisposable
     /// <c>minecraft:oak_stairs[facing=north]</c>の形の文字列で指定する
     /// </summary>
     /// <exception cref="SpringNbtException">
-    /// 文字列を解釈できない場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// 文字列を解釈できない場合と、
+    /// ブロックやプロパティの名前、値がMUTF-8で65535バイトを超える場合（<see cref="ErrorCode.InvalidArgument"/>）
     /// </exception>
     public void SetBlock(int x, int y, int z, string state)
     {
@@ -257,6 +258,10 @@ public sealed class Dimension : IDisposable
     /// 変更したチャンクには印が付き、<see cref="Flush"/>でまとめて書き戻される
     /// 本ライブラリはチャンクを新規生成しないので、チャンクが存在しない座標はエラーになる
     /// </remarks>
+    /// <exception cref="SpringNbtException">
+    /// チャンクが無い場合と、
+    /// ブロックやプロパティの名前、値がMUTF-8で65535バイトを超える場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// </exception>
     public void SetBlock(int x, int y, int z, BlockState state)
     {
         ArgumentNullException.ThrowIfNull(state);
@@ -291,6 +296,10 @@ public sealed class Dimension : IDisposable
 
     /// <summary>絶対座標でバイオームを設定する
     /// 26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位</summary>
+    /// <exception cref="SpringNbtException">
+    /// チャンクが無い場合と、
+    /// バイオーム名がMUTF-8で65535バイトを超える場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// </exception>
     public void SetBiome(int x, int y, int z, string biome)
     {
         ArgumentNullException.ThrowIfNull(biome);

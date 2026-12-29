@@ -23,6 +23,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Predicate;
 
 /**
  * ファイルを安全に書き換えるための関数
@@ -42,7 +43,7 @@ public final class SafeFiles {
     /** シンボリックリンクをたどる回数の上限 */
     private static final int MAX_LINKS = 40;
 
-    /** Windowsで名前の変更に失敗したときに、やり直すまで待つ時間（ミリ秒） */
+    /** Windowsでファイルの操作に失敗したときに、やり直すまで待つ時間（ミリ秒） */
     private static final long[] RETRY_PAUSES = {10, 20, 40, 80, 160, 320};
 
     private static final boolean WINDOWS = System.getProperty("os.name").startsWith("Windows");
@@ -78,7 +79,7 @@ public final class SafeFiles {
     }
 
     /**
-     * 名前を変える操作とフォルダの同期、OSの判定と待ち方
+     * ファイルの操作（名前の変更、書き込み用に開く確認、削除、フォルダの同期）と、OSの判定、待ち方
      * テストで失敗させたり、順番を確かめたりするときに差し替える
      */
     public interface Operations {
@@ -95,6 +96,27 @@ public final class SafeFiles {
         }
 
         /**
+         * ファイルを書き込み用に開けることを確かめる
+         *
+         * @param path ファイル
+         * @throws IOException 開けない場合
+         */
+        default void openForWrite(Path path) throws IOException {
+            FileChannel.open(path, StandardOpenOption.WRITE).close();
+        }
+
+        /**
+         * 要らなくなったファイルを消す
+         * もう無ければ何もしない
+         *
+         * @param path ファイル
+         * @throws IOException 消せない場合
+         */
+        default void delete(Path path) throws IOException {
+            Files.deleteIfExists(path);
+        }
+
+        /**
          * フォルダをディスクへ同期する
          *
          * @param directory フォルダ
@@ -105,7 +127,7 @@ public final class SafeFiles {
 
         /**
          * Windowsの上で動いているか
-         * Windowsでは、名前の変更に失敗したときに待ってやり直す
+         * Windowsでは、ほかのプログラムが開いていてファイルの操作に失敗したときに待ってやり直す
          *
          * @return Windowsならtrue
          */
@@ -114,7 +136,7 @@ public final class SafeFiles {
         }
 
         /**
-         * 名前の変更をやり直す前に待つ
+         * ファイルの操作をやり直す前に待つ
          *
          * @param millis 待つ時間（ミリ秒）
          * @throws InterruptedException 待っている間に割り込まれた場合
@@ -126,6 +148,12 @@ public final class SafeFiles {
 
     /** 書き終えた一時ファイルと、置き換え先 */
     private record Temporary(Path temporary, Path path) {
+    }
+
+    /** Windowsでやり直すことのあるファイルの操作 */
+    private interface FileAction {
+
+        void run() throws IOException;
     }
 
     /**
@@ -203,18 +231,34 @@ public final class SafeFiles {
 
     /**
      * 既にあるファイルを置き換えてよいかを確かめる
+     * Windowsでは、共有違反とロック違反で開けなければ、間隔を延ばしながら合計7回まで試す
+     * アクセス拒否は書き込み禁止のファイルでいつも起きるので、すぐに失敗にする
      *
-     * @param path パス
+     * @param path       パス
+     * @param operations 書き込み用に開く操作、OSの判定と待ち方
      * @throws IOException 書き込み用に開けない場合
      */
-    public static void ensureReplaceable(Path path) throws IOException {
+    public static void ensureReplaceable(Path path, Operations operations) throws IOException {
         // まだ無いファイルは、作るだけでよい
         if (!regularFileExists(path)) {
             return;
         }
 
         // 書き込み禁止のファイルは置き換えないので、書き込み用に開けることを確かめる
-        FileChannel.open(path, StandardOpenOption.WRITE).close();
+        retryWhileInUse(() -> operations.openForWrite(path), SafeFiles::isSharingViolation, operations);
+    }
+
+    /**
+     * 要らなくなったファイルを消す
+     * もう無ければ何もしない
+     * Windowsでは、ほかのプログラムが開いていて消せなければ、名前の変更と同じようにやり直す
+     *
+     * @param path       ファイル
+     * @param operations 消す操作、OSの判定と待ち方
+     * @throws IOException 消せない場合
+     */
+    public static void delete(Path path, Operations operations) throws IOException {
+        retryWhileInUse(() -> operations.delete(path), SafeFiles::mayBeInUse, operations);
     }
 
     /**
@@ -298,7 +342,8 @@ public final class SafeFiles {
         }
 
         try {
-            renameWithRetry(next, operations);
+            retryWhileInUse(
+                    () -> operations.rename(next.temporary(), next.path()), SafeFiles::mayBeInUse, operations);
         } finally {
             // 置き換えた新しいファイルにも、置き換えられなかった元のファイルにも、属性を付け直す
             if (readOnly != null) {
@@ -308,18 +353,23 @@ public final class SafeFiles {
     }
 
     /**
-     * 名前を変える
+     * ファイルの操作を行う
      * Windowsでは、ウイルス対策ソフトなどがファイルを一瞬開いているだけで失敗するので、間隔を延ばしながら合計7回まで試す
+     *
+     * @param action     ファイルの操作
+     * @param inUse      待てば直るかもしれない失敗かを調べる判定
+     * @param operations OSの判定と待ち方
      */
-    private static void renameWithRetry(Temporary next, Operations operations) throws IOException {
+    private static void retryWhileInUse(FileAction action, Predicate<IOException> inUse, Operations operations)
+            throws IOException {
         // 失敗するたびに、次の時間だけ待ってやり直す
         for (long millis : RETRY_PAUSES) {
             try {
-                operations.rename(next.temporary(), next.path());
+                action.run();
                 return;
             } catch (IOException error) {
                 // ほかの環境の失敗と、待っても直らない失敗はやり直さない
-                if (!operations.isWindows() || !mayBeInUse(error)) {
+                if (!operations.isWindows() || !inUse.test(error)) {
                     throw error;
                 }
 
@@ -328,7 +378,7 @@ public final class SafeFiles {
         }
 
         // 最後の試行の失敗は、そのまま呼び出し元へ返す
-        operations.rename(next.temporary(), next.path());
+        action.run();
     }
 
     /** 指定の時間だけ待つ */
@@ -343,12 +393,19 @@ public final class SafeFiles {
     }
 
     /**
-     * ほかのプログラムがファイルを開いているときに、Windowsで起きうる失敗か
+     * ほかのプログラムがファイルを開いているときに、Windowsの名前の変更と削除で起きうる失敗か
      * アクセス拒否はAccessDeniedExceptionになる
-     * 共有違反とロック違反には専用の型が無く、エラー番号も取れないので、下位の型ではないFileSystemExceptionかで判断する
      */
     private static boolean mayBeInUse(IOException error) {
-        return error instanceof AccessDeniedException || error.getClass() == FileSystemException.class;
+        return error instanceof AccessDeniedException || isSharingViolation(error);
+    }
+
+    /**
+     * 共有違反かロック違反とみなす失敗か
+     * どちらにも専用の型が無く、エラー番号も取れないので、下位の型ではないFileSystemExceptionかで判断する
+     */
+    private static boolean isSharingViolation(IOException error) {
+        return error.getClass() == FileSystemException.class;
     }
 
     /**

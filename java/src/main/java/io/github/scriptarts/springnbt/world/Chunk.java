@@ -717,7 +717,8 @@ public final class Chunk {
      * @param y     絶対Y座標
      * @param z     チャンク内相対Z座標 (0..15)
      * @param state ブロック
-     * @throws SpringNbtException 対象のセクションが無い、またはblock_statesを持たない場合
+     * @throws SpringNbtException 対象のセクションが無い、またはblock_statesを持たない場合と、
+     * ブロックやプロパティの名前、値がMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）
      */
     public void setBlock(int x, int y, int z, String state) {
         Objects.requireNonNull(state, "state");
@@ -893,7 +894,8 @@ public final class Chunk {
      * @param y     絶対Y座標
      * @param z     チャンク内相対Z座標 (0..15)
      * @param biome バイオームID
-     * @throws SpringNbtException 対象のセクションが無い、またはバイオームを持たない場合、
+     * @throws SpringNbtException 対象のセクションが無い、またはバイオームを持たない場合と、
+     * バイオーム名がMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）、
      * 元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）、
      * バイオームを数値のIDで持つ1.17までの形式の場合（UNSUPPORTED_FEATURE）
      */

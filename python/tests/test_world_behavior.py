@@ -306,6 +306,19 @@ class TestLongNames:
         assert chunk.to_nbt() == before
 
     @pytest.mark.parametrize("data_version", [4440, 5023], ids=["name-properties", "palette-id"])
+    @pytest.mark.parametrize("state", [
+        BlockState("a" * 65536),
+        BlockState("a" * 65536, {"x": "y"}),
+        BlockState("minecraft:stone", {"a" * 65536: "x"}),
+        BlockState("minecraft:stone", {"x": "a" * 65536}),
+    ], ids=["name", "name-with-properties", "property-name", "property-value"])
+    def test_長い名前はto_nbtがINVALID_ARGUMENTにする(self, data_version, state):
+        code = error_code(lambda: state.to_nbt_for_data_version(data_version))
+
+        assert code == ErrorCode.INVALID_ARGUMENT
+        assert error_code(state.to_nbt) == ErrorCode.INVALID_ARGUMENT
+
+    @pytest.mark.parametrize("data_version", [4440, 5023], ids=["name-properties", "palette-id"])
     def test_65535バイトの名前は置ける(self, data_version):
         chunk = Chunk.from_nbt(stone_chunk_nbt(data_version))
         state = BlockState("minecraft:stone", {"a" * 65535: "b" * 65535})

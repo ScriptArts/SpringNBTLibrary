@@ -55,7 +55,7 @@ class BitStorage:
     def create(bits_per_entry: int, entry_count: int) -> "BitStorage":
         """すべてゼロで初期化した記憶域を作る
 
-        :raises SpringNbtError: ビット幅が1〜31の外の場合、要素数が0〜2147483647の整数でない場合、
+        :raises SpringNbtError: ビット幅が1〜31の整数でない場合、要素数が0〜2147483647の整数でない場合、
             確保できない場合（INVALID_ARGUMENT）
         """
         return BitStorage._create_with(bits_per_entry, entry_count, False)
@@ -63,7 +63,7 @@ class BitStorage:
     @staticmethod
     def _create_with(bits_per_entry: int, entry_count: int, spanning: bool) -> "BitStorage":
         """詰め方を指定して、すべてゼロで初期化した記憶域を作る（内部用）"""
-        _check_bits(bits_per_entry)
+        bits_per_entry = _check_bits(bits_per_entry)
         entry_count = _check_entry_count(entry_count)
         length = BitStorage._long_count_with(bits_per_entry, entry_count, spanning)
 
@@ -82,7 +82,7 @@ class BitStorage:
         :param lenient: Trueなら、配列長が期待値と違う場合に配列長からビット幅を逆算して読む
             第三者ツールが書いたデータの救済用
             長さに合う幅が2つ以上あっても、どれで読んでも中身が同じなら、小さいほうの幅で読む
-        :raises SpringNbtError: ビット幅が1〜31の外の場合、要素数が0〜2147483647の整数でない場合、
+        :raises SpringNbtError: ビット幅が1〜31の整数でない場合、要素数が0〜2147483647の整数でない場合、
             確保できない場合（INVALID_ARGUMENT）、
             配列長が期待値と一致しない場合と、``lenient``でも長さに合う幅が無いか幅によって中身が変わる場合
             （MALFORMED_DATA）
@@ -93,7 +93,7 @@ class BitStorage:
     def _from_longs_with(data: List[int], bits_per_entry: int, entry_count: int,
                          lenient: bool, spanning: bool) -> "BitStorage":
         """詰め方を指定して、既存の64bit配列から作る（内部用）"""
-        _check_bits(bits_per_entry)
+        bits_per_entry = _check_bits(bits_per_entry)
         entry_count = _check_entry_count(entry_count)
         expected = BitStorage._long_count_with(bits_per_entry, entry_count, spanning)
 
@@ -134,7 +134,7 @@ class BitStorage:
     def long_count(bits_per_entry: int, entry_count: int) -> int:
         """必要な64bit値の個数を求める
 
-        :raises SpringNbtError: ビット幅が1〜31の外の場合、要素数が0〜2147483647の整数でない場合
+        :raises SpringNbtError: ビット幅が1〜31の整数でない場合、要素数が0〜2147483647の整数でない場合
             （INVALID_ARGUMENT）
         """
         return BitStorage._long_count_with(bits_per_entry, entry_count, False)
@@ -142,7 +142,7 @@ class BitStorage:
     @staticmethod
     def _long_count_with(bits_per_entry: int, entry_count: int, spanning: bool) -> int:
         """詰め方を指定して、引数を確かめたうえで必要な64bit値の個数を求める（内部用）"""
-        _check_bits(bits_per_entry)
+        bits_per_entry = _check_bits(bits_per_entry)
         return BitStorage._packed_length(bits_per_entry, _check_entry_count(entry_count), spanning)
 
     @staticmethod
@@ -226,7 +226,10 @@ class BitStorage:
         return self._data
 
     def resize(self, new_bits_per_entry: int) -> "BitStorage":
-        """別のビット幅へ詰め直した新しい記憶域を返す"""
+        """別のビット幅へ詰め直した新しい記憶域を返す
+
+        :raises SpringNbtError: ビット幅が1〜31の整数でない場合と、確保できない場合（INVALID_ARGUMENT）
+        """
         result = BitStorage._create_with(new_bits_per_entry, self.entry_count, self._spanning)
 
         # 全エントリを読み直して新しい幅で詰める
@@ -282,10 +285,18 @@ def _copy_longs(data: List[int], entry_count: int) -> List[int]:
         raise _cannot_allocate(entry_count) from error
 
 
-def _check_bits(bits_per_entry: int) -> None:
-    """ビット幅が扱える範囲にあるか確かめる"""
-    if bits_per_entry < 1 or bits_per_entry > _MAX_BITS:
-        raise SpringNbtError.invalid_argument("ビット幅が範囲外: %s" % describe(bits_per_entry))
+def _check_bits(bits_per_entry) -> int:
+    """ビット幅が1〜31の整数か確かめて、intにして返す
+
+    :raises SpringNbtError: 整数でない場合と、範囲の外の場合（INVALID_ARGUMENT）
+    """
+    number = to_i32(bits_per_entry, "ビット幅")
+
+    # 範囲の外の幅では添字を詰められない
+    if number < 1 or number > _MAX_BITS:
+        raise SpringNbtError.invalid_argument("ビット幅が範囲外: %d" % number)
+
+    return number
 
 
 def _to_signed(value: int) -> int:

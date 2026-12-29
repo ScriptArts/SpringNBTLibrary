@@ -500,6 +500,9 @@ export class Dimension {
    *
    * 変更したチャンクには印が付き、`flush()`でまとめて書き戻される
    * 本ライブラリはチャンクを新規生成しないので、チャンクが存在しない座標はエラーになる
+   *
+   * @throws SpringNbtError ブロックかプロパティの名前、またはプロパティの値が、
+   * MUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）など
    */
   setBlock(x: number, y: number, z: number, state: BlockState | string): void {
     checkCoordinates(x, y, z);
@@ -535,6 +538,8 @@ export class Dimension {
   /**
    * 絶対座標でバイオームを設定する
    * 26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位
+   *
+   * @throws SpringNbtError バイオームの名前がMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）など
    */
   setBiome(x: number, y: number, z: number, biome: string): void {
     checkCoordinates(x, y, z);
@@ -740,7 +745,8 @@ export class MinecraftWorld {
   /**
    * ワールドを開く
    *
-   * @throws SpringNbtError `formatDataVersion`が1519未満の場合など
+   * @throws SpringNbtError `formatDataVersion`が1519未満の場合（INVALID_ARGUMENT）、
+   * ディレクトリか`level.dat`が無い場合と、`level.dat`が通常のファイルでない場合（IO）など
    */
   static open(directory: string, options: WorldOpenOptions = {}): MinecraftWorld {
     if (!existsSync(directory) || !statSync(directory).isDirectory()) {

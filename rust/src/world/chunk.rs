@@ -93,7 +93,7 @@ fn check_name_length(name: &str) -> Result<()> {
 }
 
 /// ブロックの名前とプロパティが、NBTに書ける長さかを確かめる
-fn check_state_lengths(state: &BlockState) -> Result<()> {
+pub(super) fn check_state_lengths(state: &BlockState) -> Result<()> {
     check_name_length(state.name())?;
 
     // プロパティの名前と値も、それぞれ1つの文字列として書く
@@ -1036,6 +1036,7 @@ impl Chunk {
     /// 1.17までの形式では、`Level`の中の`TileEntities` / `TileTicks` / `LiquidTicks`から取り除く
     /// パレットには、チャンクを読んだときの世代の形式で入れる
     ///
+    /// ブロックやプロパティの名前、値がMUTF-8で65535バイトを超える場合は[`ErrorCode::InvalidArgument`]、
     /// 元のNBTだけを持つチャンクなら[`ErrorCode::UnsupportedDataVersion`]を返す
     pub fn set_block<S>(&mut self, x: i32, y: i32, z: i32, state: &S) -> Result<()>
     where
@@ -1115,6 +1116,12 @@ impl Chunk {
         let absolute_z = (i64::from(self.z()?) * 16) + i64::from(z);
         let mut result = Vec::new();
 
+        // 座標を持たない要素は、対象か判断できないので触らない
+        let is_target = |entry: &NbtTag| match entry {
+            NbtTag::Compound(compound) => matches_position(compound, absolute_x, y, absolute_z),
+            _ => false,
+        };
+
         // 3つのリストは形が同じなので、まとめて同じ処理をかける
         for key in format.block_data_keys {
             let list = match self.body()?.opt_list(key)? {
@@ -1122,29 +1129,24 @@ impl Chunk {
                 _ => continue,
             };
 
+            // 指定の位置を指す要素が無いリストは、複製せず、書き戻しもしない
+            // ブロックを置くたびに通るので、付随データの多いチャンクで遅くならないようにする
+            if !list.iter().any(is_target) {
+                continue;
+            }
+
             // 全要素を消しても要素型が変わらないよう、元の型で作り直す
             let mut kept = NbtList::with_element_type(list.element_type());
 
-            // 座標を持つ要素のうち、指定の位置を指すものだけを取り除く
+            // 指定の位置を指さない要素だけを新しいリストへ積む
             for entry in list.iter() {
-                let keep = match entry {
-                    NbtTag::Compound(compound) => {
-                        !matches_position(compound, absolute_x, y, absolute_z)
-                    }
-                    // 座標を持たない要素は、対象か判断できないので触らない
-                    _ => true,
-                };
-
-                // 残す要素だけを新しいリストへ積む
-                if keep {
+                // 指定の位置を指す要素は取り除く
+                if !is_target(entry) {
                     kept.push(entry.clone())?;
                 }
             }
 
-            // 何も減っていないなら書き戻す必要がない
-            if kept.len() != list.len() {
-                result.push((key, kept));
-            }
+            result.push((key, kept));
         }
 
         Ok(result)
@@ -1188,6 +1190,7 @@ impl Chunk {
     /// バイオームを設定する
     /// 26.4以降の形式は指定した1ブロックだけ、26.3までの形式はその座標を含む4×4×4の枠を変える
     ///
+    /// バイオーム名がMUTF-8で65535バイトを超える場合は[`ErrorCode::InvalidArgument`]、
     /// 元のNBTだけを持つチャンクなら[`ErrorCode::UnsupportedDataVersion`]、
     /// バイオームを数値のIDで持つ1.17までの形式なら[`ErrorCode::UnsupportedFeature`]を返す
     pub fn set_biome(&mut self, x: i32, y: i32, z: i32, biome: &str) -> Result<()> {

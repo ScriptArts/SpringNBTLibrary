@@ -251,7 +251,7 @@ NBTのcompoundは挿入順を保持するため、並びが変わると内容が
 ビット幅は1〜31とする。32ビット幅の値はC#やJavaの`int`に収まらない。
 `BitStorage`の`create`、`from_longs`、`long_count`のビット幅と、`PalettedContainer`の`min_bits`が範囲外なら`INVALID_ARGUMENT`。
 要素数は0〜2147483647とする。範囲外の値と、メモリを確保できない大きさは`INVALID_ARGUMENT`。
-Rustの`PalettedContainer.filled`はエラーを返せないので、最初の`set`で`INVALID_ARGUMENT`になる。
+Rustの`PalettedContainer.filled`はエラーを返せないので、ビット幅が範囲外なら最初の`set`、要素数が範囲外なら最初の`get`か`set`で`INVALID_ARGUMENT`になる。
 
 `set` / `fill` / `compact`で中身が変わると、コンテナに変更の印が付く。`Chunk.is_modified`はこの印も見る（→ [30 1.2](30-chunk-format.md#12-変更の検出と書き出した値の独立)）。
 

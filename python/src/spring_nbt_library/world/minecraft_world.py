@@ -346,6 +346,9 @@ class Dimension:
 
         変更したチャンクには印が付き、:meth:`flush`でまとめて書き戻される
         本ライブラリはチャンクを新規生成しないので、チャンクが存在しない座標はエラーになる
+
+        :raises SpringNbtError: チャンクが無い場合と、
+            ブロックやプロパティの名前、値がMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）
         """
         self._ensure_writable()
         x, y, z = to_block_coordinates(x, y, z)
@@ -375,6 +378,9 @@ class Dimension:
     def set_biome(self, x: int, y: int, z: int, biome: str) -> None:
         """絶対座標でバイオームを設定する
         26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位
+
+        :raises SpringNbtError: チャンクが無い場合と、
+            バイオーム名がMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）
         """
         self._ensure_writable()
         x, y, z = to_block_coordinates(x, y, z)
@@ -547,8 +553,8 @@ class MinecraftWorld:
         """ワールドを開く
 
         :raises SpringNbtError: ディレクトリや``level.dat``が無い場合、``level.dat``が通常のファイルでない場合、
-            または書き込みモードで``session.lock``を取得できない場合（``fcntl``が使える環境のみ確かめる）、
-            または``format_data_version``が1519未満の場合
+            または書き込みモードで``session.lock``を取得できない場合（``fcntl``が使える環境のみ確かめる）（IO）、
+            ``format_data_version``が1519未満の場合（INVALID_ARGUMENT）
         """
         if options is None:
             effective = WorldOpenOptions()

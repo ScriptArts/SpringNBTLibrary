@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import errno
 import gzip
 import os
 import re
@@ -2231,6 +2232,245 @@ def test_flush_succeeds_when_the_target_is_closed_shortly_after(work):
     finally:
         timer.join()
         holder.close()
+
+    with RegionFile.open(path) as reopened:
+        assert reopened.has_chunk(2, 0)
+
+
+# ---------------------------------------------------------------------------
+# Windowsでの、書き込み用に開く確認と.mccの削除のやり直し
+# ---------------------------------------------------------------------------
+
+
+def changed_existing_region(work: str) -> tuple:
+    """ファイルのあるリージョンを開き、書き出していない変更を持たせる
+    リージョンとパスを返す
+    """
+    path = os.path.join(work, "r.0.0.mca")
+
+    with RegionFile.open(path, RegionFileMode.READ_WRITE) as region:
+        region.write_chunk(0, 0, sample_chunk(0, 0))
+
+    region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+    region.write_chunk(1, 0, sample_chunk(1, 0))
+    return region, path
+
+
+def fail_write_checks(monkeypatch, path: str, failures: int, code: int = errno.EACCES,
+                      windows: bool = True) -> tuple:
+    """pathを書き込み用に開く確認を、最初のfailures回だけcodeのエラーで失敗させる
+    試した回数と、待った秒数のリストを返す
+    """
+    attempts = []
+    delays = []
+    real_open = os.open
+
+    def failing_open(target, flags, *args, **kwargs):
+        # O_WRONLYだけを指定して開くのは、置き換える前の確認だけ
+        if target == path and flags == os.O_WRONLY:
+            attempts.append(target)
+
+            # 指定した回数までは、開けないことにする
+            if len(attempts) <= failures:
+                raise OSError(code, "開けない")
+
+        return real_open(target, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", failing_open)
+    monkeypatch.setattr(_files, "_is_windows", lambda: windows)
+    monkeypatch.setattr(_files, "_sleep", delays.append)
+    return attempts, delays
+
+
+@pytest.mark.parametrize("failures", [2, 6])
+def test_windows_retries_the_write_check_of_a_shared_file(work, monkeypatch, failures):
+    region, path = changed_existing_region(work)
+    attempts, delays = fail_write_checks(monkeypatch, path, failures)
+
+    region.flush()
+    monkeypatch.undo()
+
+    assert len(attempts) == failures + 1
+    assert delays == [0.01, 0.02, 0.04, 0.08, 0.16, 0.32][:failures]
+
+    with RegionFile.open(path) as reopened:
+        assert reopened.has_chunk(1, 0)
+
+
+def test_windows_gives_up_the_write_check_after_seven_attempts(work, monkeypatch):
+    region, path = changed_existing_region(work)
+    before = snapshot(work)
+    attempts, delays = fail_write_checks(monkeypatch, path, 100)
+
+    assert_io_error(region.flush)
+    monkeypatch.undo()
+
+    assert len(attempts) == 7
+    assert delays == [0.01, 0.02, 0.04, 0.08, 0.16, 0.32]
+    assert snapshot(work) == before
+
+    # 変更はメモリに残る
+    region.flush()
+
+    with RegionFile.open(path) as reopened:
+        assert reopened.has_chunk(1, 0)
+
+
+def test_write_check_of_a_read_only_file_does_not_wait(work, monkeypatch):
+    region, path = changed_existing_region(work)
+    before = snapshot(work)
+    chmod_or_skip(path, 0o444, lambda: not can_write(path))
+    attempts, delays = fail_write_checks(monkeypatch, path, 0)
+
+    assert_io_error(region.flush)
+    monkeypatch.undo()
+    os.chmod(path, 0o644)
+
+    assert len(attempts) == 1
+    assert delays == []
+    assert snapshot(work) == before
+
+
+@pytest.mark.parametrize("code, windows", [(errno.EPERM, True), (errno.EMFILE, True),
+                                           (errno.EACCES, False)],
+                         ids=["not-permitted", "too-many-files", "not-windows"])
+def test_other_write_check_failures_are_not_retried(work, monkeypatch, code, windows):
+    region, path = changed_existing_region(work)
+    attempts, delays = fail_write_checks(monkeypatch, path, 100, code, windows)
+
+    assert_io_error(region.flush)
+
+    assert len(attempts) == 1
+    assert delays == []
+
+
+def region_dropping_an_external_file(work: str) -> tuple:
+    """次のflushで.mccを消すリージョンを作る
+    リージョンと.mccのパスを返す
+    """
+    path = make_region(work)
+    region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+    # .mccに置いていたチャンクを、内部に収まる大きさに書き直す
+    region.write_chunk(0, 0, sample_chunk(0, 0))
+    return region, os.path.join(work, "c.0.0.mcc")
+
+
+def fail_removals(monkeypatch, path: str, winerror, failures: int, windows: bool = True) -> tuple:
+    """pathの削除を、最初のfailures回だけwinerrorの番号で失敗させる
+    試した回数と、待った秒数のリストを返す
+    """
+    attempts = []
+    delays = []
+    real_remove = os.remove
+
+    def failing_remove(target):
+        # ほかのファイルの削除は、そのまま通す
+        if target == path:
+            attempts.append(target)
+
+            # 指定した回数までは、消せないことにする
+            if len(attempts) <= failures:
+                error = PermissionError(13, "使用中")
+                error.winerror = winerror
+                raise error
+
+        real_remove(target)
+
+    monkeypatch.setattr(os, "remove", failing_remove)
+    monkeypatch.setattr(_files, "_is_windows", lambda: windows)
+    monkeypatch.setattr(_files, "_sleep", delays.append)
+    return attempts, delays
+
+
+@pytest.mark.parametrize("winerror", [5, 32, 33])
+def test_windows_retries_removing_an_external_file_in_use(work, monkeypatch, winerror):
+    region, external = region_dropping_an_external_file(work)
+    attempts, delays = fail_removals(monkeypatch, external, winerror, 2)
+
+    region.flush()
+    monkeypatch.undo()
+
+    assert len(attempts) == 3
+    assert delays == [0.01, 0.02]
+    assert sorted(os.listdir(work)) == ["r.0.0.mca"]
+
+
+def test_windows_gives_up_removing_an_external_file_after_seven_attempts(work, monkeypatch):
+    region, external = region_dropping_an_external_file(work)
+    attempts, delays = fail_removals(monkeypatch, external, 32, 100)
+
+    assert_io_error(region.flush)
+    monkeypatch.undo()
+
+    assert len(attempts) == 7
+    assert delays == [0.01, 0.02, 0.04, 0.08, 0.16, 0.32]
+    assert os.path.exists(external)
+
+    # もう一度呼べば消せる
+    region.flush()
+    assert sorted(os.listdir(work)) == ["r.0.0.mca"]
+
+
+def test_external_file_that_disappears_while_retrying_counts_as_removed(work, monkeypatch):
+    region, external = region_dropping_an_external_file(work)
+    delays = []
+    real_remove = os.remove
+
+    def removed_by_another_program(target):
+        # 1回目は、ほかのプログラムが消したことにしたうえで、使用中の失敗を返す
+        if target == external and os.path.exists(target):
+            real_remove(target)
+            error = PermissionError(13, "使用中")
+            error.winerror = 5
+            raise error
+
+        real_remove(target)
+
+    monkeypatch.setattr(os, "remove", removed_by_another_program)
+    monkeypatch.setattr(_files, "_is_windows", lambda: True)
+    monkeypatch.setattr(_files, "_sleep", delays.append)
+
+    region.flush()
+    monkeypatch.undo()
+
+    assert delays == [0.01]
+    assert sorted(os.listdir(work)) == ["r.0.0.mca"]
+
+
+@pytest.mark.parametrize("winerror, windows", [(19, True), (None, True), (32, False)],
+                         ids=["other-error", "no-winerror", "not-windows"])
+def test_other_removal_failures_are_not_retried(work, monkeypatch, winerror, windows):
+    region, external = region_dropping_an_external_file(work)
+    attempts, delays = fail_removals(monkeypatch, external, winerror, 100, windows)
+
+    assert_io_error(region.flush)
+
+    assert len(attempts) == 1
+    assert delays == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="共有の指定でファイルを開けるのはWindowsだけ")
+def test_flush_succeeds_when_a_holder_that_denies_writing_closes_shortly_after(work):
+    import _winapi
+
+    path = make_region(work)
+    region = RegionFile.open(path, RegionFileMode.READ_WRITE)
+    region.write_chunk(2, 0, sample_chunk(2, 0))
+    # 読み取りだけを共有して開くと、閉じるまでほかから書き込み用に開けない
+    share_read = 1
+    handle = _winapi.CreateFile(path, _winapi.GENERIC_READ, share_read, _winapi.NULL,
+                                _winapi.OPEN_EXISTING, 0, _winapi.NULL)
+    timer = threading.Timer(0.1, _winapi.CloseHandle, [handle])
+    # 共有の指定で、今は書き込み用に開けなくなっていることも確かめる
+    blocked = not can_write(path)
+    timer.start()
+
+    try:
+        region.flush()
+    finally:
+        timer.join()
+
+    assert blocked
 
     with RegionFile.open(path) as reopened:
         assert reopened.has_chunk(2, 0)

@@ -32,7 +32,7 @@ import {
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { deflateSync, gzipSync } from "node:zlib";
 
@@ -81,7 +81,10 @@ function copyVector(name: string, work: string): string {
   return destination;
 }
 
-/** チャンクを読んでxPosを返す。チャンクが無ければテストを失敗させる */
+/**
+ * チャンクを読んでxPosを返す
+ * チャンクが無ければテストを失敗させる
+ */
 function readXPos(region: RegionFile, chunkX: number, chunkZ: number): number {
   const chunk = region.readChunk(chunkX, chunkZ);
   assert.ok(chunk !== undefined);
@@ -2200,6 +2203,7 @@ function guardFifo(path: string, action: () => void): void {
     isPipe = false;
   }
 
+  // FIFOは、別のプロセスが相手側を開くようにしてから処理する
   if (isPipe) {
     withFifoRelease(path, action);
     return;
@@ -2465,49 +2469,93 @@ test("RegionFile: 直接開いたリージョンは、フォルダに書けな�
 });
 
 /**
- * 名前の変更の試し直しを、OSの判定を差し替えて実行する
- * `.mca`への名前の変更は、`failures`回だけ`code`の例外にする
+ * 試し直しのOSの判定と待ち方を差し替え、`node:fs`の差し替えと合わせて処理を実行する
+ * 待った時間を順に返す
  */
-function withFailingRename(
-  windows: boolean,
-  failures: number,
-  code: string,
-  action: () => void,
-): { attempts: number; delays: number[] } {
-  const result = { attempts: 0, delays: [] as number[] };
-  const rename = fs.renameSync;
+function withPatchedRetry(windows: boolean, patches: Partial<typeof fs>, action: () => void): number[] {
+  const delays: number[] = [];
   const isWindows = renameRetry.isWindows;
   const wait = renameRetry.wait;
   renameRetry.isWindows = () => windows;
   renameRetry.wait = (milliseconds) => {
-    result.delays.push(milliseconds);
+    delays.push(milliseconds);
   };
 
   try {
-    withPatchedFs(
-      {
-        renameSync: (from, to) => {
-          // リージョンへの名前の変更だけを数える
-          if (String(to).endsWith(".mca")) {
-            result.attempts += 1;
-
-            // 指定の回数までは、ほかのプロセスが開いているときの失敗を作る
-            if (result.attempts <= failures) {
-              throw Object.assign(new Error("held"), { code });
-            }
-          }
-
-          rename(from, to);
-        },
-      },
-      action,
-    );
+    withPatchedFs(patches, action);
   } finally {
     renameRetry.isWindows = isWindows;
     renameRetry.wait = wait;
   }
 
-  return result;
+  return delays;
+}
+
+/**
+ * 試し直しのある操作を、OSの判定を差し替えて実行する
+ * `operation`で選んだ呼び出しは、`failures`回だけ`code`の例外にする
+ *
+ * `rename`は`.mca`への名前の変更、`check`は`.mca`を書き込み用に開く確認、`remove`は`.mcc`の削除
+ */
+function withFailingCall(
+  operation: "rename" | "check" | "remove",
+  windows: boolean,
+  failures: number,
+  code: string,
+  action: () => void,
+): { attempts: number; delays: number[] } {
+  let attempts = 0;
+  const open = fs.openSync;
+  const rename = fs.renameSync;
+  const unlink = fs.unlinkSync;
+
+  /** 選んだ操作を数え、指定の回数までは、ほかのプロセスが開いているときの失敗を作る */
+  const count = (kind: string) => {
+    // ほかの操作は数えずに、そのまま実行する
+    if (kind !== operation) {
+      return;
+    }
+
+    attempts += 1;
+
+    // 指定の回数に届くまで失敗させる
+    if (attempts <= failures) {
+      throw Object.assign(new Error("held"), { code });
+    }
+  };
+
+  const delays = withPatchedRetry(
+    windows,
+    {
+      openSync: (path, flags, mode) => {
+        // 一時ファイルとフォルダを開く呼び出しは数えない
+        if (flags === fs.constants.O_WRONLY && String(path).endsWith(".mca")) {
+          count("check");
+        }
+
+        return open(path, flags, mode);
+      },
+      renameSync: (from, to) => {
+        // リージョンへの名前の変更だけを数える
+        if (String(to).endsWith(".mca")) {
+          count("rename");
+        }
+
+        rename(from, to);
+      },
+      unlinkSync: (path) => {
+        // 一時ファイルの削除は数えない
+        if (String(path).endsWith(".mcc")) {
+          count("remove");
+        }
+
+        unlink(path);
+      },
+    },
+    action,
+  );
+
+  return { attempts, delays };
 }
 
 test("RegionFile: Windowsでは、開かれていて失敗した名前の変更を待ってやり直す", () => {
@@ -2518,7 +2566,7 @@ test("RegionFile: Windowsでは、開かれていて失敗した名前の変更�
       const region = RegionFile.open(path, RegionFileMode.ReadWrite);
       region.writeChunk(2, 0, sampleChunk(2, 0));
 
-      const result = withFailingRename(true, 6, code, () => region.flush());
+      const result = withFailingCall("rename", true, 6, code, () => region.flush());
 
       assert.deepEqual(result, { attempts: 7, delays: [10, 20, 40, 80, 160, 320] }, code);
       region.close();
@@ -2534,7 +2582,7 @@ test("RegionFile: やり直しても失敗する名前の変更は、7回でIO�
     const region = RegionFile.open(path, RegionFileMode.ReadWrite);
     region.writeChunk(2, 0, sampleChunk(2, 0));
 
-    const result = withFailingRename(true, 100, "EPERM", () => {
+    const result = withFailingCall("rename", true, 100, "EPERM", () => {
       assertErrorCode(() => region.flush(), ErrorCode.Io);
     });
 
@@ -2553,12 +2601,159 @@ test("RegionFile: Windows以外と、ほかの種類の失敗では、名前の�
 
     // ほかのOSでの失敗と、開かれていることが原因でない失敗は、1回で知らせる
     for (const [windows, code] of [[false, "EPERM"], [false, "EBUSY"], [true, "EACCES"], [true, "ENOSPC"]] as const) {
-      const result = withFailingRename(windows, 1, code, () => {
+      const result = withFailingCall("rename", windows, 1, code, () => {
         assertErrorCode(() => region.flush(), ErrorCode.Io);
       });
       assert.deepEqual(result, { attempts: 1, delays: [] }, `${windows} ${code}`);
     }
 
+    region.close();
+  });
+});
+
+test("RegionFile: Windowsでは、開かれていて書き込み用に開けない確認を待ってやり直す", () => {
+  withWorkDir((work) => {
+    const path = makeTwoChunkRegion(work);
+    const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+    region.writeChunk(2, 0, sampleChunk(2, 0));
+
+    // 共有違反とロック違反はEBUSYになる
+    const flushing = withFailingCall("check", true, 2, "EBUSY", () => region.flush());
+
+    assert.deepEqual(flushing, { attempts: 3, delays: [10, 20] });
+    region.close();
+    assert.equal(readXPos(RegionFile.open(path), 2, 0), 2);
+
+    // リージョンを初めて変える前の確認も同じ
+    const folder = RegionFolder.open(work, RegionFileMode.ReadWrite);
+    const changing = withFailingCall("check", true, 2, "EBUSY", () => folder.writeChunk(3, 0, sampleChunk(3, 0)));
+    assert.deepEqual(changing, { attempts: 3, delays: [10, 20] });
+    folder.close();
+  });
+});
+
+test("RegionFile: 書き込み用に開ける確認が7回とも失敗すれば、IOになり内容は変わらない", () => {
+  withWorkDir((work) => {
+    const path = makeTwoChunkRegion(work);
+    const before = readFileSync(path);
+    const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+    region.writeChunk(2, 0, sampleChunk(2, 0));
+
+    const result = withFailingCall("check", true, 100, "EBUSY", () => {
+      assertErrorCode(() => region.flush(), ErrorCode.Io);
+    });
+
+    assert.deepEqual(result, { attempts: 7, delays: [10, 20, 40, 80, 160, 320] });
+    assertSameBytes(readFileSync(path), before);
+    assert.deepEqual(readdirSync(work), ["r.0.0.mca"]);
+    region.close();
+    assert.equal(readXPos(RegionFile.open(path), 2, 0), 2);
+  });
+});
+
+test("RegionFile: アクセス拒否と、Windows以外では、書き込み用に開ける確認を待たない", () => {
+  withWorkDir((work) => {
+    const path = makeTwoChunkRegion(work);
+    const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+    region.writeChunk(2, 0, sampleChunk(2, 0));
+    const folder = RegionFolder.open(work, RegionFileMode.ReadWrite);
+
+    // 書き込み禁止のファイルはアクセス拒否（EPERM）になるので、書くたびに待たないようにする
+    for (const [windows, code] of [[true, "EPERM"], [true, "EACCES"], [false, "EBUSY"]] as const) {
+      // 書き出すときと、初めて変えるときの両方を確かめる
+      for (const change of [() => region.flush(), () => folder.writeChunk(3, 0, sampleChunk(3, 0))]) {
+        const result = withFailingCall("check", windows, 1, code, () => {
+          assertErrorCode(change, ErrorCode.Io);
+        });
+        assert.deepEqual(result, { attempts: 1, delays: [] }, `${windows} ${code}`);
+      }
+    }
+
+    region.close();
+    folder.close();
+  });
+});
+
+test("RegionFile: Windowsでは、要らない.mccの削除を待ってやり直す", () => {
+  // 名前の変更と同じく、アクセス拒否と共有違反のどちらもやり直す
+  for (const code of ["EPERM", "EBUSY"]) {
+    withWorkDir((work) => {
+      const path = makeRegion(work);
+      const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+      region.deleteChunk(0, 0);
+
+      const result = withFailingCall("remove", true, 2, code, () => region.flush());
+
+      assert.deepEqual(result, { attempts: 3, delays: [10, 20] }, code);
+      assert.deepEqual(readdirSync(work), ["r.0.0.mca"], code);
+      region.close();
+    });
+  }
+});
+
+test("RegionFile: 要らない.mccを7回とも消せなければIOになり、もう一度flushすれば消える", () => {
+  withWorkDir((work) => {
+    const path = makeRegion(work);
+    const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+    region.deleteChunk(0, 0);
+
+    const result = withFailingCall("remove", true, 100, "EBUSY", () => {
+      assertErrorCode(() => region.flush(), ErrorCode.Io);
+    });
+
+    assert.deepEqual(result, { attempts: 7, delays: [10, 20, 40, 80, 160, 320] });
+    region.flush();
+    assert.deepEqual(readdirSync(work), ["r.0.0.mca"]);
+    region.close();
+  });
+});
+
+test("RegionFile: Windows以外と、ほかの種類の失敗では、.mccの削除をやり直さない", () => {
+  withWorkDir((work) => {
+    const path = makeRegion(work);
+    const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+    region.deleteChunk(0, 0);
+
+    // 環境と失敗の種類の組を順に試す
+    for (const [windows, code] of [[false, "EPERM"], [false, "EBUSY"], [true, "EACCES"]] as const) {
+      const result = withFailingCall("remove", windows, 1, code, () => {
+        assertErrorCode(() => region.flush(), ErrorCode.Io);
+      });
+      assert.deepEqual(result, { attempts: 1, delays: [] }, `${windows} ${code}`);
+    }
+
+    region.close();
+  });
+});
+
+test("RegionFile: やり直す間に無くなった.mccは、消せたものとする", () => {
+  withWorkDir((work) => {
+    const path = makeRegion(work);
+    const region = RegionFile.open(path, RegionFileMode.ReadWrite);
+    region.deleteChunk(0, 0);
+    const unlink = fs.unlinkSync;
+    let attempts = 0;
+
+    const delays = withPatchedRetry(
+      true,
+      {
+        unlinkSync: (target) => {
+          attempts += 1;
+
+          // 1回目は開かれていて失敗し、待つ間にほかのプロセスが消した状態にする
+          if (attempts === 1) {
+            unlink(target);
+            throw Object.assign(new Error("held"), { code: "EPERM" });
+          }
+
+          unlink(target);
+        },
+      },
+      () => region.flush(),
+    );
+
+    assert.equal(attempts, 2);
+    assert.deepEqual(delays, [10]);
     region.close();
   });
 });
@@ -2571,8 +2766,11 @@ test("RegionFile: 試し直しの待ち時間は、指定の時間だけ止ま�
   assert.equal(renameRetry.isWindows(), process.platform === "win32");
 });
 
-test("RegionFile: ほかのプロセスが置き換え先を短い間開いていても、flushは成功する", async (context) => {
-  // 開いているファイルを置き換えられないのは、Windowsだけ
+/**
+ * ほかのプロセスが置き換え先を`share`の共有の指定で開き、100ミリ秒で閉じる間に書き出す
+ * 開いているファイルを置き換えられないのはWindowsだけなので、ほかの環境では飛ばす
+ */
+async function flushWhileHeld(context: TestContext, share: "Read" | "ReadWrite"): Promise<void> {
   if (process.platform !== "win32") {
     context.skip();
     return;
@@ -2584,9 +2782,9 @@ test("RegionFile: ほかのプロセスが置き換え先を短い間開いて�
     const path = makeTwoChunkRegion(work);
     const region = RegionFile.open(path, RegionFileMode.ReadWrite);
     region.writeChunk(2, 0, sampleChunk(2, 0));
-    // 削除を許さずに開いて知らせ、100ミリ秒で閉じる
+    // 開いて知らせ、100ミリ秒で閉じる
     const script =
-      "$held = [System.IO.File]::Open($env:SPRINGNBT_HELD, 'Open', 'Read', 'ReadWrite'); " +
+      `$held = [System.IO.File]::Open($env:SPRINGNBT_HELD, 'Open', 'Read', '${share}'); ` +
       "[Console]::Out.WriteLine('ready'); [Console]::Out.Flush(); " +
       "Start-Sleep -Milliseconds 100; $held.Close()";
     const holder = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script], {
@@ -2605,6 +2803,15 @@ test("RegionFile: ほかのプロセスが置き換え先を短い間開いて�
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
+}
+
+// ReadWriteの共有は削除を許さないので名前の変更が失敗し、Readの共有は書き込みも許さないので確認が失敗する
+test("RegionFile: ほかのプロセスが置き換え先を短い間開いていても、flushは成功する", (context) => {
+  return flushWhileHeld(context, "ReadWrite");
+});
+
+test("RegionFile: ほかのプロセスが、書き込みを許さない開き方で置き換え先を短い間開いていても、flushは成功する", (context) => {
+  return flushWhileHeld(context, "Read");
 });
 
 test("RegionFolder: 開いておく数が1以上の整数でなければINVALID_ARGUMENT", () => {

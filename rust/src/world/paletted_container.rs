@@ -392,11 +392,13 @@ impl PalettedContainer {
     /// 添字の値を書き換える
     /// パレットに無ければ追加する
     ///
-    /// ビット幅の下限が1〜31の外のコンテナでは[`ErrorCode::InvalidArgument`]を返す
+    /// ビット幅の下限が1〜31の外のコンテナと、記憶域のメモリを確保できない場合は
+    /// [`ErrorCode::InvalidArgument`]を返し、何も変えない
     pub fn set(&mut self, index: usize, value: NbtTag) -> Result<()> {
         // filledはResultを返せないので、下限の誤りは書き込むときに知らせる
         check_bits(self.min_bits)?;
         self.check_index(index)?;
+        let previous_length = self.palette.len();
         let palette_index = self.index_of_or_add(value);
 
         // 記憶域が無く、書き込む値も0番目なら何もしなくてよい
@@ -404,7 +406,11 @@ impl PalettedContainer {
             return Ok(());
         }
 
-        self.ensure_storage()?;
+        // 記憶域を用意できなければ、足したパレットの要素を取り除いて呼ぶ前の状態に戻す
+        if let Err(error) = self.ensure_storage() {
+            self.palette.truncate(previous_length);
+            return Err(error);
+        }
 
         // 指す添字が変わらなければ、中身は変わらない
         if let Some(storage) = &mut self.storage {
@@ -541,6 +547,7 @@ impl PalettedContainer {
 mod tests {
     use super::*;
     use crate::nbt::tag::NbtString;
+    use crate::world::bit_storage::allocation;
 
     fn block_entry(name: &str) -> NbtTag {
         NbtTag::String(NbtString::new(name))
@@ -615,6 +622,38 @@ mod tests {
                 Err(error) => assert_eq!(ErrorCode::MalformedData, error.code()),
                 Ok(_) => panic!("dataが無いのに読めてしまった"),
             }
+        }
+    }
+
+    #[test]
+    fn 記憶域を確保できないsetはパレットを変えない() {
+        // 記憶域を新しく作る場合と、ビット幅を広げて詰め直す場合
+        let filled = PalettedContainer::filled(block_entry("minecraft:block_0"), 4096, 4);
+        let palette: Vec<NbtTag> =
+            (0..16).map(|index| block_entry(&format!("minecraft:block_{index}"))).collect();
+        let grown =
+            PalettedContainer::from_parts(palette, Some(vec![0; 256]), 4096, 4, false, false, false)
+                .unwrap();
+
+        // それぞれのコンテナで、確保に失敗した書き込みが何も変えないことを確かめる
+        for mut container in [filled, grown] {
+            let before = container.palette().to_vec();
+            let bits = container.bits_per_entry();
+
+            allocation::FAILS.with(|fails| fails.set(true));
+            let result = container.set(0, block_entry("minecraft:stone"));
+            allocation::FAILS.with(|fails| fails.set(false));
+
+            assert_eq!(ErrorCode::InvalidArgument, result.unwrap_err().code());
+            assert_eq!(before, container.palette());
+            assert_eq!(bits, container.bits_per_entry());
+            assert!(!container.is_modified());
+            assert_eq!(&block_entry("minecraft:block_0"), container.get(0).unwrap());
+
+            // 確保できるようになれば、同じ書き込みは成功する
+            container.set(0, block_entry("minecraft:stone")).unwrap();
+            assert_eq!(before.len() + 1, container.palette().len());
+            assert_eq!(&block_entry("minecraft:stone"), container.get(0).unwrap());
         }
     }
 }

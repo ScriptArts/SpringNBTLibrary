@@ -14,9 +14,10 @@ from spring_nbt_library.nbt import (NamedTag, NbtByte, NbtByteArray, NbtCompound
                                     NbtReadOptions, NbtShort, NbtString, NbtWriteOptions, TagType,
                                     canonical, read_bytes, read_bytes_at, read_file, write_bytes,
                                     write_file)
-from spring_nbt_library.world import (BlockState, Chunk, ChunkReadOptions, MinecraftWorld,
-                                      PalettedContainer, WorldOpenOptions)
+from spring_nbt_library.world import (BitStorage, BlockState, Chunk, ChunkReadOptions,
+                                      MinecraftWorld, PalettedContainer, WorldOpenOptions)
 
+from test_coordinates import Index
 from test_world_behavior import chunk_nbt, id_entry, write_level
 
 #: 10進の文字列にするだけで言語の例外になる、桁数の多い整数
@@ -128,3 +129,54 @@ def test_paletted_container_index_errors_are_library_errors():
     container = PalettedContainer.filled(id_entry("minecraft:chest", "facing", "west"), 16, 4)
     assert code_of(lambda: container.get(HUGE)) == ErrorCode.INVALID_ARGUMENT
     assert code_of(lambda: container.set(-HUGE, NbtString("a"))) == ErrorCode.INVALID_ARGUMENT
+
+
+def two_entry_container_nbt() -> NbtCompound:
+    """パレットが2要素で、すべて0番目を指すコンテナのNBT"""
+    palette = NbtList(TagType.STRING)
+    palette.append(NbtString("a"))
+    palette.append(NbtString("b"))
+
+    result = NbtCompound()
+    result.set("palette", palette)
+    result.set("data", NbtLongArray([0]))
+    return result
+
+
+@pytest.mark.parametrize("action", [
+    lambda bits: BitStorage.create(bits, 16),
+    lambda bits: BitStorage.long_count(bits, 16),
+    lambda bits: BitStorage.from_longs([0], bits, 16),
+    lambda bits: BitStorage.from_longs([0], bits, 16, lenient=True),
+    lambda bits: BitStorage.create(4, 16).resize(bits),
+    lambda bits: PalettedContainer(16, bits),
+    lambda bits: PalettedContainer.filled(NbtString("a"), 16, bits),
+    lambda bits: PalettedContainer.from_nbt(two_entry_container_nbt(), 16, bits),
+], ids=["create", "long-count", "from-longs", "from-longs-lenient", "resize", "constructor",
+        "filled", "from-nbt"])
+@pytest.mark.parametrize("bits", [True, False, 4.0, 4.5, math.nan, "4", None, HUGE],
+                         ids=["true", "false", "4.0", "4.5", "nan", "str", "none",
+                              "5001-digits"])
+def test_bit_widths_that_are_not_integers_are_invalid_arguments(action, bits):
+    assert code_of(lambda: action(bits)) == ErrorCode.INVALID_ARGUMENT
+
+
+def test_bit_widths_of_integer_like_types_are_kept_as_int():
+    created = BitStorage.create(Index(4), 16)
+    assert type(created.bits_per_entry) is int and created.bits_per_entry == 4
+    assert BitStorage.long_count(Index(4), 16) == 1
+    assert type(BitStorage.from_longs([0], Index(4), 16).bits_per_entry) is int
+    # 長さから幅を逆算する読み方でも受け付ける
+    assert type(BitStorage.from_longs([0], Index(5), 16, lenient=True).bits_per_entry) is int
+    assert type(created.resize(Index(5)).bits_per_entry) is int
+
+    containers = [PalettedContainer(16, Index(4)),
+                  PalettedContainer.filled(NbtString("a"), 16, Index(4)),
+                  PalettedContainer.from_nbt(two_entry_container_nbt(), 16, Index(4))]
+
+    # どの作り方でも、最小ビット幅はintで持つ
+    for container in containers:
+        assert type(container.min_bits) is int and container.min_bits == 4
+
+    containers[1].set(0, NbtString("b"))
+    assert type(containers[1].bits_per_entry) is int and containers[1].bits_per_entry == 4

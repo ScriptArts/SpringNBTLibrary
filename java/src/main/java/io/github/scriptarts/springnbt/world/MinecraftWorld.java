@@ -73,10 +73,10 @@ public final class MinecraftWorld implements AutoCloseable {
      * @param options   オプション
      * nullなら既定値
      * @return ワールド
-     * @throws SpringNbtException ディレクトリやlevel.datが無い場合、
-     *                            level.datが通常のファイルでない場合、
+     * @throws SpringNbtException ディレクトリやlevel.datが無い場合と、
+     *                            level.datが通常のファイルでない場合（{@link ErrorCode#IO}）、
      *                            または書き込みモードでsession.lockを取得できない場合、
-     *                            またはformatDataVersionが1519未満の場合
+     *                            またはformatDataVersionが1519未満の場合（{@link ErrorCode#INVALID_ARGUMENT}）
      */
     public static MinecraftWorld open(Path directory, WorldOpenOptions options) {
         Objects.requireNonNull(directory, "directory");
