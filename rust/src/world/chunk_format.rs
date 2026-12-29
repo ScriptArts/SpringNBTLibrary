@@ -8,6 +8,9 @@
 /// これ未満は`Name` / `Properties`の形式
 pub(crate) const PALETTE_ID_FORMAT_DATA_VERSION: i32 = 5006;
 
+/// バイオームが1ブロックごとになり、生成段階のキーが`status`になるDataVersion（26.4）
+const BLOCK_BIOMES_DATA_VERSION: i32 = 5116;
+
 /// DataVersionを指定して読み書きできる最も古いDataVersion（1.13の正式版）
 pub(crate) const OLDEST_FORMAT_DATA_VERSION: i32 = 1519;
 
@@ -17,7 +20,20 @@ const ROOT_BLOCK_DATA_KEYS: [&str; 3] = ["block_entities", "block_ticks", "fluid
 /// `Level`の中に置かれる、ブロックに紐づく付随データのキー（1.17まで）
 const LEVEL_BLOCK_DATA_KEYS: [&str; 3] = ["TileEntities", "TileTicks", "LiquidTicks"];
 
-/// 生成済みとみなす`Status`の値（名前空間を外した形）
+/// 26.3までの生成段階のキー
+/// 世代を引けないチャンクもこれで読む
+pub(crate) const DEFAULT_STATUS_KEY: &str = "Status";
+
+/// 26.4以降の生成段階のキー
+const LOWER_STATUS_KEY: &str = "status";
+
+/// 26.4以降で、古い形式から変換したチャンクが残りの生成段階を持つキー
+const RETROGEN_KEY: &str = "retrogen";
+
+/// いずれかの世代で使う生成段階のキー
+pub(crate) const STATUS_KEYS: [&str; 2] = [DEFAULT_STATUS_KEY, LOWER_STATUS_KEY];
+
+/// 生成済みとみなす生成段階の値（名前空間を外した形）
 /// 世代を引けないチャンクもこれで判定する
 pub(crate) const FULL_STATUSES: &[&str] = &["full"];
 
@@ -39,8 +55,10 @@ pub(crate) enum BlockStorage {
 /// バイオームの持ち方
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BiomeStorage {
-    /// セクションごとのパレット付きコンテナ
+    /// 4×4×4ブロックごとに名前を持つ、セクションごとのパレット付きコンテナ
     Paletted,
+    /// 1ブロックごとに名前を持つ、セクションごとのパレット付きコンテナ
+    PalettedPerBlock,
     /// チャンクの列ごとの数値のバイオームID（`int[256]`）
     Ids2D,
     /// 4×4×4ブロックごとの数値のバイオームID（`int[1024]`）
@@ -56,6 +74,11 @@ pub(crate) struct ChunkFormat {
     pub(crate) wrapped_in_level: bool,
     /// セクションの一覧のキー
     pub(crate) sections_key: &'static str,
+    /// 生成段階のキー
+    pub(crate) status_key: &'static str,
+    /// 変換したあとに残る生成段階のキー
+    /// 持たない世代では`None`
+    pub(crate) retrogen_key: Option<&'static str>,
     /// パレットの要素と`BlockState`の変換に渡すDataVersion
     pub(crate) palette_data_version: i32,
     /// ビット詰めで値が64bitの境目をまたぐか
@@ -73,13 +96,13 @@ pub(crate) struct ChunkFormat {
     /// 1.17までは生成途中のチャンクに`isLightOn`が無く（1.13はどのチャンクにも無い）、
     /// 書き足すと元に無いキーが増えるので足さない
     pub(crate) adds_light_flag: bool,
-    /// 生成済みとみなす`Status`の値（名前空間を外した形）
+    /// 生成済みとみなす生成段階の値（名前空間を外した形）
     pub(crate) full_statuses: &'static [&'static str],
 }
 
 /// 世代の表
 /// 境界のDataVersionの昇順に並べる
-static FORMATS: [ChunkFormat; 5] = [
+static FORMATS: [ChunkFormat; 6] = [
     // C1: 1.13〜1.14.x
     // C2と同じで、バイオームは列ごとの数値のID
     // 1.13の生成済みのチャンクはStatusがfullchunkかpostprocessed
@@ -87,6 +110,8 @@ static FORMATS: [ChunkFormat; 5] = [
         min_data_version: OLDEST_FORMAT_DATA_VERSION,
         wrapped_in_level: true,
         sections_key: "Sections",
+        status_key: DEFAULT_STATUS_KEY,
+        retrogen_key: None,
         palette_data_version: OLDEST_FORMAT_DATA_VERSION,
         spanning_bit_storage: true,
         block_storage: BlockStorage::SectionPalette,
@@ -102,6 +127,8 @@ static FORMATS: [ChunkFormat; 5] = [
         min_data_version: 2203,
         wrapped_in_level: true,
         sections_key: "Sections",
+        status_key: DEFAULT_STATUS_KEY,
+        retrogen_key: None,
         palette_data_version: 2203,
         spanning_bit_storage: true,
         block_storage: BlockStorage::SectionPalette,
@@ -118,6 +145,8 @@ static FORMATS: [ChunkFormat; 5] = [
         min_data_version: 2529,
         wrapped_in_level: true,
         sections_key: "Sections",
+        status_key: DEFAULT_STATUS_KEY,
+        retrogen_key: None,
         palette_data_version: 2529,
         spanning_bit_storage: false,
         block_storage: BlockStorage::SectionPalette,
@@ -133,6 +162,8 @@ static FORMATS: [ChunkFormat; 5] = [
         min_data_version: 2844,
         wrapped_in_level: false,
         sections_key: "sections",
+        status_key: DEFAULT_STATUS_KEY,
+        retrogen_key: None,
         palette_data_version: 2844,
         spanning_bit_storage: false,
         block_storage: BlockStorage::Container,
@@ -142,16 +173,35 @@ static FORMATS: [ChunkFormat; 5] = [
         adds_light_flag: true,
         full_statuses: FULL_STATUSES,
     },
-    // C5: 26.3以降
+    // C5: 26.3
     // パレットの要素は文字列かid / properties
     ChunkFormat {
         min_data_version: PALETTE_ID_FORMAT_DATA_VERSION,
         wrapped_in_level: false,
         sections_key: "sections",
+        status_key: DEFAULT_STATUS_KEY,
+        retrogen_key: None,
         palette_data_version: PALETTE_ID_FORMAT_DATA_VERSION,
         spanning_bit_storage: false,
         block_storage: BlockStorage::Container,
         biome_storage: BiomeStorage::Paletted,
+        block_data_keys: ROOT_BLOCK_DATA_KEYS,
+        has_y_pos: true,
+        adds_light_flag: true,
+        full_statuses: FULL_STATUSES,
+    },
+    // C6: 26.4以降
+    // バイオームが1ブロックごとになり、生成段階のキーがstatusになる
+    ChunkFormat {
+        min_data_version: BLOCK_BIOMES_DATA_VERSION,
+        wrapped_in_level: false,
+        sections_key: "sections",
+        status_key: LOWER_STATUS_KEY,
+        retrogen_key: Some(RETROGEN_KEY),
+        palette_data_version: PALETTE_ID_FORMAT_DATA_VERSION,
+        spanning_bit_storage: false,
+        block_storage: BlockStorage::Container,
+        biome_storage: BiomeStorage::PalettedPerBlock,
         block_data_keys: ROOT_BLOCK_DATA_KEYS,
         has_y_pos: true,
         adds_light_flag: true,

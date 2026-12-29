@@ -136,7 +136,7 @@ def test_reads_single_chunk():
         assert region.has_chunk(0, 0)
 
         chunk = region.read_chunk(0, 0)
-        assert chunk.get_int("DataVersion") == TARGET_DATA_VERSION
+        assert chunk.get_int("DataVersion") == 5023
         assert chunk.get_string("Status") == "minecraft:full"
         assert region.timestamp(0, 0) == 1700000000
 

@@ -342,10 +342,10 @@ def chunk_describe(chunk: Chunk) -> str:
                     key = str(block)
                     blocks[key] = blocks.get(key, 0) + 1
 
-        # バイオームは4×4×4単位なので、4ブロックおきに見る
-        for y in range(0, 16, 4):
-            for z in range(0, 16, 4):
-                for x in range(0, 16, 4):
+        # バイオームは世代で単位が違うので、1ブロックずつ読んで数える
+        for y in range(16):
+            for z in range(16):
+                for x in range(16):
                     # 数値のIDで持つチャンクは、IDごとに数える
                     if numeric_biomes:
                         biome_id = chunk.get_biome_id(x, (section_y * 16) + y, z)

@@ -401,10 +401,10 @@ function chunkDescribe(chunk: Chunk): string {
       }
     }
 
-    // バイオームは4×4×4単位なので、4ブロックおきに見る
-    for (let y = 0; y < 16; y += 4) {
-      for (let z = 0; z < 16; z += 4) {
-        for (let x = 0; x < 16; x += 4) {
+    // バイオームは世代で単位が違うので、1ブロックずつ読んで数える
+    for (let y = 0; y < 16; y++) {
+      for (let z = 0; z < 16; z++) {
+        for (let x = 0; x < 16; x++) {
           // 数値のIDで持つチャンクは、IDごとに数える
           if (numericBiomes) {
             const biomeId = chunk.getBiomeId(x, sectionY * 16 + y, z);

@@ -154,8 +154,10 @@ test("チャンクが 1 つのリージョンを読める", () => {
 
   assert.equal(positions.length, 1);
   assert.ok(positions[0].equals(new ChunkPos(0, 0)));
-  assert.equal(region.readChunk(0, 0)?.getInt("DataVersion"), TARGET_DATA_VERSION);
-  assert.equal(region.readChunk(0, 0)?.getString("Status"), "minecraft:full");
+  const chunk = region.readChunk(0, 0);
+  assert.ok(chunk !== undefined);
+  assert.equal(chunk.getInt("DataVersion"), 5023);
+  assert.equal(chunk.getString("Status"), "minecraft:full");
   assert.equal(region.timestamp(0, 0), 1700000000);
   region.close();
 });

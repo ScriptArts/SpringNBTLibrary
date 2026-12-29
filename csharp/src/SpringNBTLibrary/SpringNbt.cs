@@ -18,7 +18,8 @@ public static class SpringNbt
     /// これ以降のチャンクは、読んだときの形式のまま読み書きできる
     /// 1.16（DataVersion 2529）でビット詰めが値を64bitの境目でまたがない形に変わり、
     /// 1.18（DataVersion 2844）でチャンクの本体が<c>Level</c>の外へ出て、
-    /// 26.3（DataVersion 5006）でパレットの要素の形が変わったが、どの形式も扱う
+    /// 26.3（DataVersion 5006）でパレットの要素の形が変わり、
+    /// 26.4（DataVersion 5116）でバイオームが1ブロックごとになったが、どの形式も扱う
     /// </para>
     /// <para>
     /// これより古いチャンクと、DataVersionの無いチャンク（1.9より前）は形式が違う
@@ -27,6 +28,6 @@ public static class SpringNbt
     /// </remarks>
     public const int MinSupportedDataVersion = 1519;
 
-    /// <summary>動作を確かめたMinecraft Java版のDataVersion (26.3)</summary>
-    public const int TargetDataVersion = 5023;
+    /// <summary>動作を確かめたMinecraft Java版のDataVersion (26.4.1)</summary>
+    public const int TargetDataVersion = 5141;
 }

@@ -102,7 +102,8 @@ public final class ChunkSection {
 
     /**
      * NBTからセクションを読む
-     * 1.18以降の形式（{@code block_states} / {@code biomes}）として読む
+     * 1.18から26.3までの形式（{@code block_states}と、4×4×4単位の{@code biomes}）として読む
+     * 26.4以降のセクションは{@link Chunk#fromNbt}で読む
      *
      * @param nbt     セクションのNBT
      * @param options 読み込みオプション
@@ -110,6 +111,11 @@ public final class ChunkSection {
      */
     public static ChunkSection fromNbt(NbtCompound nbt, ChunkReadOptions options) {
         Objects.requireNonNull(nbt, "nbt");
+        return fromContainers(nbt, options, Chunk.BIOMES_PER_SECTION);
+    }
+
+    /** {@code block_states}と{@code biomes}を持つセクションを読む */
+    private static ChunkSection fromContainers(NbtCompound nbt, ChunkReadOptions options, int biomeCount) {
         ChunkSection section = new ChunkSection(nbt, nbt.getByte("Y"));
         NbtCompound blockStatesTag = nbt.optCompound("block_states");
 
@@ -125,7 +131,7 @@ public final class ChunkSection {
         // 光源だけを持つセクションにはバイオームが無い
         if (biomesTag != null) {
             section.biomes = PalettedContainer.fromNbt(
-                    biomesTag, Chunk.BIOMES_PER_SECTION, 1, options.lenientBitStorage());
+                    biomesTag, biomeCount, 1, options.lenientBitStorage());
             section.containerKeys.put("biomes", new ArrayList<>(biomesTag.keys()));
         }
 
@@ -141,9 +147,9 @@ public final class ChunkSection {
      * @return セクション
      */
     static ChunkSection fromNbtForFormat(NbtCompound nbt, ChunkReadOptions options, ChunkFormat format) {
-        // 1.18以降の形式は公開の読み込みと同じ
+        // 1.18以降の形式は、バイオームのエントリ数だけが世代で違う
         if (format.blockStorage() == ChunkFormat.BlockStorage.CONTAINER) {
-            return fromNbt(nbt, options);
+            return fromContainers(nbt, options, Chunk.biomeEntryCount(format));
         }
 
         ChunkSection section = new ChunkSection(nbt, nbt.getByte("Y"));

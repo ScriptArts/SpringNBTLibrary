@@ -34,7 +34,7 @@ public sealed class BitStorage
     public int BitsPerEntry { get; }
 
     /// <summary>エントリ数
-    /// ブロックなら4096、バイオームなら64</summary>
+    /// ブロックと26.4以降のバイオームなら4096、26.3までのバイオームなら64</summary>
     public int EntryCount { get; }
 
     /// <summary>1つの<c>i64</c>に入るエントリ数</summary>

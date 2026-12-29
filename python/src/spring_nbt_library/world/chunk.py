@@ -14,8 +14,10 @@ from .. import MIN_SUPPORTED_DATA_VERSION, TARGET_DATA_VERSION
 from ..errors import ErrorCode, SpringNbtError
 from ..nbt import NbtCompound, NbtInt, NbtIntArray, NbtList, NbtString, NbtTag, TagType
 from ._chunk_format import (
+    DEFAULT_STATUS_KEY,
     FULL_STATUSES,
     OLDEST_FORMAT_DATA_VERSION,
+    STATUS_KEYS,
     BiomeStorage,
     BlockStorage,
     ChunkFormat,
@@ -38,7 +40,8 @@ __all__ = [
 #: セクション1つに入るブロック数
 BLOCKS_PER_SECTION = 4096
 
-#: セクション1つに入るバイオームのエントリ数（4×4×4単位）
+#: セクション1つに入るバイオームのエントリ数（26.3までの4×4×4単位）
+#: 26.4以降は1ブロックごとに持つので:data:`BLOCKS_PER_SECTION`と同じ数になる
 BIOMES_PER_SECTION = 64
 
 #: 1.15から1.17までの形式で、チャンクの``Biomes``が持つ数値のバイオームIDの数（4×4×4単位で高さ256まで）
@@ -55,6 +58,9 @@ _BIOME_IDS_MAX_Y = 255
 
 #: 生成段階の名前空間
 _MINECRAFT_NAMESPACE = "minecraft:"
+
+#: バイオームを決める生成段階（名前空間を外した形）
+_BIOMES_STATUS = "biomes"
 
 
 def _write_container(section: NbtCompound, key: str, written: NbtCompound,
@@ -114,6 +120,17 @@ def _matches_position(entry: NbtCompound, x: int, y: int, z: int) -> bool:
         return False
 
     return entry_x == x and entry_y == y and entry_z == z
+
+
+def _strip_namespace(status: str) -> str:
+    """生成段階の値から名前空間を外す
+    付いていなければそのまま返す
+    """
+    # 名前空間の付いた値だけ先頭を外す
+    if status.startswith(_MINECRAFT_NAMESPACE):
+        return status[len(_MINECRAFT_NAMESPACE):]
+
+    return status
 
 
 def _describe_chunk(data_version: Optional[int]) -> str:
@@ -228,7 +245,16 @@ class ChunkSection:
     @staticmethod
     def from_nbt(nbt: NbtCompound, options: ChunkReadOptions) -> "ChunkSection":
         """NBTからセクションを読む
-        1.18以降の形式（``block_states`` / ``biomes``）として読む
+        1.18から26.3までの形式（``block_states``と、4×4×4単位の``biomes``）として読む
+        26.4以降のセクションは:meth:`Chunk.from_nbt`で読む
+        """
+        return ChunkSection._from_containers(nbt, options, BIOMES_PER_SECTION)
+
+    @staticmethod
+    def _from_containers(nbt: NbtCompound, options: ChunkReadOptions,
+                         biome_count: int) -> "ChunkSection":
+        """``block_states``と``biomes``を持つセクションを読む（内部用）
+        ``biome_count``は``biomes``のエントリ数
         """
         section = ChunkSection(nbt, nbt.get_byte("Y"))
         block_states = nbt.opt_compound("block_states")
@@ -244,7 +270,7 @@ class ChunkSection:
         # 光源だけを持つセクションにはバイオームが無い
         if biomes is not None:
             section.biomes = PalettedContainer.from_nbt(
-                biomes, BIOMES_PER_SECTION, 1, options.lenient_bit_storage)
+                biomes, biome_count, 1, options.lenient_bit_storage)
             section._container_keys["biomes"] = list(biomes.keys())
 
         return section
@@ -253,9 +279,10 @@ class ChunkSection:
     def _from_nbt_for_format(nbt: NbtCompound, options: ChunkReadOptions,
                              chunk_format: ChunkFormat) -> "ChunkSection":
         """世代の持ち方に従ってNBTからセクションを読む（内部用）"""
-        # 1.18以降の形式は公開の読み込みと同じ
+        # 1.18以降の形式は、バイオームのエントリ数だけが世代で違う
         if chunk_format.block_storage == BlockStorage.CONTAINER:
-            return ChunkSection.from_nbt(nbt, options)
+            return ChunkSection._from_containers(
+                nbt, options, _biome_entry_count(chunk_format))
 
         section = ChunkSection(nbt, nbt.get_byte("Y"))
         section._block_storage = chunk_format.block_storage
@@ -386,7 +413,12 @@ class Chunk:
         """生成段階（``minecraft:full``など）
         1.19までは名前空間の無い``full``などで入る
         """
-        return self._body().get_string("Status")
+        key = DEFAULT_STATUS_KEY
+        # 26.4以降はキーの名前が違う
+        if self._format is not None:
+            key = self._format.status_key
+
+        return self._body().get_string(key)
 
     @property
     def is_fully_generated(self) -> bool:
@@ -394,24 +426,60 @@ class Chunk:
         ブロック改変の対象にしてよいのはこれだけ
 
         1.14までの形式では、1.13の``postprocessed``と``fullchunk``も生成済みとみなす
-        ``Status``が無いか文字列でないチャンク（1.13より前のものなど）は生成済みとみなさない
+        26.4以降の形式では、古い形式から変換され、バイオームの計算だけが残るチャンクも生成済みとみなす
+        生成段階のキーが無いか文字列でないチャンク（1.13より前のものなど）は生成済みとみなさない
         """
-        # 1.13より前のチャンクなど、Statusを文字列として読めないものは生成済みとみなさない
+        # 1.13より前のチャンクなど、生成段階を文字列として読めないものは生成済みとみなさない
         try:
             status = self.status
         except SpringNbtError:
             return False
-
-        # 名前空間の有無はバージョンで違うので、外してから比べる
-        if status.startswith(_MINECRAFT_NAMESPACE):
-            status = status[len(_MINECRAFT_NAMESPACE):]
 
         full_statuses = FULL_STATUSES
         # 生成済みとみなす値は世代で違う
         if self._format is not None:
             full_statuses = self._format.full_statuses
 
-        return status in full_statuses
+        # 名前空間の有無はバージョンで違うので、外してから比べる
+        if _strip_namespace(status) in full_statuses:
+            return True
+
+        return self._awaits_only_biomes()
+
+    def _awaits_only_biomes(self) -> bool:
+        """古い形式から変換され、バイオームの計算だけが残るチャンクか
+
+        「ワールドを最適化」などで26.4の形式へ変換すると、生成済みのチャンクも途中の段階に戻る
+        ブロックは完成していて、Minecraftは読み込んだときにバイオームだけを計算する
+        """
+        # 残りの生成段階を持たない世代では、途中の段階のチャンクはそのまま生成途中
+        if self._format is None or self._format.retrogen_key is None:
+            return False
+
+        # 形の違うretrogenは、生成が終わっている根拠にしない
+        try:
+            retrogen = self._body().opt_compound(self._format.retrogen_key)
+
+            # retrogenを持たないチャンクはふつうの生成途中
+            if retrogen is None:
+                return False
+
+            target = retrogen.get_string("target_status")
+            statuses_to_rerun = retrogen.get_list("statuses_to_rerun")
+        except SpringNbtError:
+            return False
+
+        # 変換する前に生成済みだったチャンクだけを対象にする
+        if _strip_namespace(target) not in self._format.full_statuses:
+            return False
+
+        # バイオームのほかにもやり直す段階があれば、ブロックが変わりうる
+        for entry in statuses_to_rerun:
+            # バイオームでない段階が1つでもあれば生成途中とみなす
+            if not isinstance(entry, NbtString) or _strip_namespace(entry.value) != _BIOMES_STATUS:
+                return False
+
+        return True
 
     @property
     def is_modified(self) -> bool:
@@ -491,6 +559,7 @@ class Chunk:
                 "DataVersion %dで選んだ形式と、ルートのLevelの有無が合わない"
                 % chunk._format_data_version)
 
+        chunk._check_status_key(chunk._format)
         section_list = chunk._body().opt_list(chunk._format.sections_key)
 
         if section_list is None:
@@ -507,6 +576,28 @@ class Chunk:
             chunk._sections[section.y] = section
 
         return chunk
+
+    def _check_status_key(self, chunk_format: ChunkFormat) -> None:
+        """生成段階のキーが、選んだ世代のものか確かめる
+
+        バイオームが1種類のセクションは``data``を持たず、26.3までと26.4以降の見分けがつかない
+        違う世代で読み進めると、バイオームを書き換えたときにMinecraftが読めない長さの``data``を書いてしまう
+
+        :raises SpringNbtError: ほかの世代の生成段階のキーだけを持つ場合（MALFORMED_DATA）
+        """
+        body = self._body()
+
+        # 選んだ世代のキーがあれば、ほかのキーは解釈しない
+        if body.contains_key(chunk_format.status_key):
+            return
+
+        # どちらのキーも無いチャンクは、食い違いとはみなさない
+        for key in STATUS_KEYS:
+            # ほかの世代のキーがあれば、形式を取り違えている
+            if body.contains_key(key):
+                raise SpringNbtError.malformed(
+                    "DataVersion %dで選んだ形式の生成段階のキーは%sだが、%sを持つ"
+                    % (self._format_data_version, chunk_format.status_key, key))
 
     def _own_data_version(self) -> Optional[int]:
         """チャンク自身のDataVersion
@@ -606,7 +697,7 @@ class Chunk:
         chunk_format = self._require_format()
 
         # 1.17まではバイオームを数値のIDで持ち、名前では読み書きできない
-        if chunk_format.biome_storage != BiomeStorage.PALETTED:
+        if not _has_named_biomes(chunk_format):
             raise SpringNbtError.unsupported_feature(
                 "DataVersion %dのチャンクはバイオームを数値のIDで持つ。"
                 "get_biome_id / set_biome_idを使うこと" % self._format_data_version)
@@ -622,7 +713,7 @@ class Chunk:
         chunk_format = self._require_format()
 
         # 1.18以降はバイオームを名前で持ち、数値のIDでは読み書きできない
-        if chunk_format.biome_storage == BiomeStorage.PALETTED:
+        if _has_named_biomes(chunk_format):
             raise SpringNbtError.unsupported_feature(
                 "DataVersion %dのチャンクはバイオームを名前で持つ。"
                 "get_biome / set_biomeを使うこと" % self._format_data_version)
@@ -740,19 +831,20 @@ class Chunk:
 
     def get_biome(self, x: int, y: int, z: int) -> Optional[str]:
         """バイオームを取得する
-        4×4×4の単位なので、座標は自動的に丸められる
+        26.4以降の形式は1ブロックごとの値を返す
+        26.3までの形式は4×4×4の単位なので、座標は自動的に丸められる
 
         :raises SpringNbtError: 元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）、
             バイオームを数値のIDで持つ1.17までの形式の場合（UNSUPPORTED_FEATURE）
         """
-        self._require_named_biomes()
+        chunk_format = self._require_named_biomes()
         _check_local_coordinates(x, z)
         section = self.section(y >> 4)
 
         if section is None or not section.has_biomes:
             return None
 
-        entry = section.biomes.get(biome_index(x, y, z))
+        entry = section.biomes.get(_named_biome_index(chunk_format, x, y, z))
 
         if not isinstance(entry, NbtString):
             raise SpringNbtError.unexpected_tag_type(
@@ -762,13 +854,13 @@ class Chunk:
 
     def set_biome(self, x: int, y: int, z: int, biome: str) -> None:
         """バイオームを設定する
-        4×4×4の単位
+        26.4以降の形式は指定した1ブロックだけ、26.3までの形式はその座標を含む4×4×4の枠を変える
 
         :raises SpringNbtError: 対象のセクションが無い、またはバイオームを持たない場合、
             元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）、
             バイオームを数値のIDで持つ1.17までの形式の場合（UNSUPPORTED_FEATURE）
         """
-        self._require_named_biomes()
+        chunk_format = self._require_named_biomes()
         _check_local_coordinates(x, z)
         section_y = y >> 4
         section = self.section(section_y)
@@ -777,7 +869,7 @@ class Chunk:
             raise SpringNbtError.invalid_argument(
                 "Y=%d を含むセクション（Y=%d）が無いか、バイオームを持たない" % (y, section_y))
 
-        section.biomes.set(biome_index(x, y, z), NbtString(biome))
+        section.biomes.set(_named_biome_index(chunk_format, x, y, z), NbtString(biome))
         self._modified = True
 
     def get_biome_id(self, x: int, y: int, z: int) -> Optional[int]:
@@ -891,10 +983,35 @@ def block_index(x: int, y: int, z: int) -> int:
 
 
 def biome_index(x: int, y: int, z: int) -> int:
-    """セクション内のバイオーム添字
+    """26.3までの形式の、セクション内のバイオーム添字
     1エントリが4×4×4ブロック
+    26.4以降の形式は1ブロックごとなので:func:`block_index`を使う
     """
     return (((y & 15) // 4) * 16) + (((z & 15) // 4) * 4) + ((x & 15) // 4)
+
+
+def _has_named_biomes(chunk_format: ChunkFormat) -> bool:
+    """バイオームを名前で持つ世代か"""
+    return chunk_format.biome_storage in (
+        BiomeStorage.PALETTED, BiomeStorage.PALETTED_PER_BLOCK)
+
+
+def _biome_entry_count(chunk_format: ChunkFormat) -> int:
+    """名前でバイオームを持つ世代の、セクション1つに入るエントリ数"""
+    # 26.4以降は1ブロックごとに持つ
+    if chunk_format.biome_storage == BiomeStorage.PALETTED_PER_BLOCK:
+        return BLOCKS_PER_SECTION
+
+    return BIOMES_PER_SECTION
+
+
+def _named_biome_index(chunk_format: ChunkFormat, x: int, y: int, z: int) -> int:
+    """名前でバイオームを持つ世代の、セクション内のバイオーム添字"""
+    # 26.4以降はブロックと同じ並びで1ブロックごとに持つ
+    if chunk_format.biome_storage == BiomeStorage.PALETTED_PER_BLOCK:
+        return block_index(x, y, z)
+
+    return biome_index(x, y, z)
 
 
 def _biome_id_index(x: int, y: int, z: int) -> int:

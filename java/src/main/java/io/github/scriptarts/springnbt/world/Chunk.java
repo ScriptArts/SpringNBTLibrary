@@ -31,7 +31,11 @@ public final class Chunk {
     /** セクション1つに入るブロック数 */
     public static final int BLOCKS_PER_SECTION = 4096;
 
-    /** セクション1つに入るバイオームのエントリ数（4×4×4単位） */
+    /**
+     * セクション1つに入るバイオームのエントリ数（26.3までの4×4×4単位）
+     *
+     * <p>26.4以降は1ブロックごとに持つので{@link #BLOCKS_PER_SECTION}と同じ数になる
+     */
     public static final int BIOMES_PER_SECTION = 64;
 
     /** 1.15から1.17までの形式で、チャンクの{@code Biomes}が持つ数値のバイオームIDの数（4×4×4単位で高さ256まで） */
@@ -48,6 +52,9 @@ public final class Chunk {
 
     /** 生成段階の名前空間 */
     private static final String MINECRAFT_NAMESPACE = "minecraft:";
+
+    /** バイオームを決める生成段階（名前空間を外した形） */
+    private static final String BIOMES_STATUS = "biomes";
 
     private final NbtCompound root;
     private boolean modified;
@@ -168,7 +175,13 @@ public final class Chunk {
      * @return 生成段階
      */
     public String status() {
-        return body().getString("Status");
+        String key = ChunkFormat.DEFAULT_STATUS_KEY;
+        // 26.4以降はキーの名前が違う
+        if (format != null) {
+            key = format.statusKey();
+        }
+
+        return body().getString(key);
     }
 
     /**
@@ -176,23 +189,19 @@ public final class Chunk {
      * ブロック改変の対象にしてよいのはこれだけ
      *
      * <p>1.14までの形式では、1.13の{@code postprocessed}と{@code fullchunk}も生成済みとみなす
-     * {@code Status}が無いか文字列でないチャンク（1.13より前のものなど）は生成済みとみなさない
+     * 26.4以降の形式では、古い形式から変換され、バイオームの計算だけが残るチャンクも生成済みとみなす
+     * 生成段階のキーが無いか文字列でないチャンク（1.13より前のものなど）は生成済みとみなさない
      *
      * @return 完了していればtrue
      */
     public boolean isFullyGenerated() {
         String status;
 
-        // 1.13より前のチャンクなど、Statusを文字列として読めないものは生成済みとみなさない
+        // 1.13より前のチャンクなど、生成段階を文字列として読めないものは生成済みとみなさない
         try {
             status = status();
         } catch (SpringNbtException error) {
             return false;
-        }
-
-        // 名前空間の有無はバージョンで違うので、外してから比べる
-        if (status.startsWith(MINECRAFT_NAMESPACE)) {
-            status = status.substring(MINECRAFT_NAMESPACE.length());
         }
 
         List<String> fullStatuses = ChunkFormat.DEFAULT_FULL_STATUSES;
@@ -201,7 +210,72 @@ public final class Chunk {
             fullStatuses = format.fullStatuses();
         }
 
-        return fullStatuses.contains(status);
+        // 名前空間の有無はバージョンで違うので、外してから比べる
+        if (fullStatuses.contains(stripNamespace(status))) {
+            return true;
+        }
+
+        return awaitsOnlyBiomes();
+    }
+
+    /**
+     * 古い形式から変換され、バイオームの計算だけが残るチャンクか
+     *
+     * <p>「ワールドを最適化」などで26.4の形式へ変換すると、生成済みのチャンクも途中の段階に戻る
+     * ブロックは完成していて、Minecraftは読み込んだときにバイオームだけを計算する
+     */
+    private boolean awaitsOnlyBiomes() {
+        // 残りの生成段階を持たない世代では、途中の段階のチャンクはそのまま生成途中
+        if (format == null || format.retrogenKey() == null) {
+            return false;
+        }
+
+        String target;
+        NbtList statusesToRerun;
+
+        // 形の違うretrogenは、生成が終わっている根拠にしない
+        try {
+            NbtCompound retrogen = body().optCompound(format.retrogenKey());
+
+            // retrogenを持たないチャンクはふつうの生成途中
+            if (retrogen == null) {
+                return false;
+            }
+
+            target = retrogen.getString("target_status");
+            statusesToRerun = retrogen.getList("statuses_to_rerun");
+        } catch (SpringNbtException error) {
+            return false;
+        }
+
+        // 変換する前に生成済みだったチャンクだけを対象にする
+        if (!format.fullStatuses().contains(stripNamespace(target))) {
+            return false;
+        }
+
+        // バイオームのほかにもやり直す段階があれば、ブロックが変わりうる
+        for (NbtTag entry : statusesToRerun) {
+            // バイオームでない段階が1つでもあれば生成途中とみなす
+            if (!(entry instanceof NbtString status)
+                    || !stripNamespace(status.value()).equals(BIOMES_STATUS)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * 生成段階の値から名前空間を外す
+     * 付いていなければそのまま返す
+     */
+    private static String stripNamespace(String status) {
+        // 名前空間の付いた値だけ先頭を外す
+        if (status.startsWith(MINECRAFT_NAMESPACE)) {
+            return status.substring(MINECRAFT_NAMESPACE.length());
+        }
+
+        return status;
     }
 
     /**
@@ -315,6 +389,8 @@ public final class Chunk {
                     + "で選んだ形式と、ルートのLevelの有無が合わない");
         }
 
+        chunk.checkStatusKey(format);
+
         NbtList sectionList = chunk.body().optList(format.sectionsKey());
 
         if (sectionList == null) {
@@ -340,6 +416,32 @@ public final class Chunk {
         }
 
         return chunk;
+    }
+
+    /**
+     * 生成段階のキーが、選んだ世代のものか確かめる
+     *
+     * <p>バイオームが1種類のセクションは{@code data}を持たず、26.3までと26.4以降の見分けがつかない
+     * 違う世代で読み進めると、バイオームを書き換えたときにMinecraftが読めない長さの{@code data}を書いてしまう
+     *
+     * @throws SpringNbtException ほかの世代の生成段階のキーだけを持つ場合（MALFORMED_DATA）
+     */
+    private void checkStatusKey(ChunkFormat chunkFormat) {
+        NbtCompound body = body();
+
+        // 選んだ世代のキーがあれば、ほかのキーは解釈しない
+        if (body.containsKey(chunkFormat.statusKey())) {
+            return;
+        }
+
+        // どちらのキーも無いチャンクは、食い違いとはみなさない
+        for (String key : ChunkFormat.STATUS_KEYS) {
+            // ほかの世代のキーがあれば、形式を取り違えている
+            if (body.containsKey(key)) {
+                throw SpringNbtException.malformed("DataVersion " + formatDataVersion
+                        + "で選んだ形式の生成段階のキーは" + chunkFormat.statusKey() + "だが、" + key + "を持つ");
+            }
+        }
     }
 
     /** DataVersionを検査し、オプションに従って警告またはエラーにする */
@@ -453,7 +555,7 @@ public final class Chunk {
         ChunkFormat chunkFormat = requireFormat();
 
         // 1.17まではバイオームを数値のIDで持ち、名前では読み書きできない
-        if (chunkFormat.biomeStorage() != ChunkFormat.BiomeStorage.PALETTED) {
+        if (!hasNamedBiomes(chunkFormat)) {
             throw SpringNbtException.unsupportedFeature("DataVersion " + formatDataVersion
                     + "のチャンクはバイオームを数値のIDで持つ。getBiomeId / setBiomeIdを使うこと");
         }
@@ -471,7 +573,7 @@ public final class Chunk {
         ChunkFormat chunkFormat = requireFormat();
 
         // 1.18以降はバイオームを名前で持ち、数値のIDでは読み書きできない
-        if (chunkFormat.biomeStorage() == ChunkFormat.BiomeStorage.PALETTED) {
+        if (hasNamedBiomes(chunkFormat)) {
             throw SpringNbtException.unsupportedFeature("DataVersion " + formatDataVersion
                     + "のチャンクはバイオームを名前で持つ。getBiome / setBiomeを使うこと");
         }
@@ -664,7 +766,8 @@ public final class Chunk {
 
     /**
      * バイオームを取得する
-     * 4×4×4の単位なので、座標は自動的に丸められる
+     * 26.4以降の形式は1ブロックごとの値を返す
+     * 26.3までの形式は4×4×4の単位なので、座標は自動的に丸められる
      *
      * @param x チャンク内相対X座標 (0..15)
      * @param y 絶対Y座標
@@ -675,7 +778,7 @@ public final class Chunk {
      * バイオームを数値のIDで持つ1.17までの形式の場合（UNSUPPORTED_FEATURE）
      */
     public String getBiome(int x, int y, int z) {
-        requireNamedBiomes();
+        ChunkFormat chunkFormat = requireNamedBiomes();
         checkLocalCoordinates(x, z);
         ChunkSection section = section(y >> 4);
 
@@ -683,7 +786,7 @@ public final class Chunk {
             return null;
         }
 
-        NbtTag entry = section.biomes().get(biomeIndex(x, y, z));
+        NbtTag entry = section.biomes().get(namedBiomeIndex(chunkFormat, x, y, z));
 
         if (!(entry instanceof NbtString text)) {
             throw SpringNbtException.unexpectedTagType(
@@ -695,7 +798,7 @@ public final class Chunk {
 
     /**
      * バイオームを設定する
-     * 4×4×4の単位
+     * 26.4以降の形式は指定した1ブロックだけ、26.3までの形式はその座標を含む4×4×4の枠を変える
      *
      * @param x     チャンク内相対X座標 (0..15)
      * @param y     絶対Y座標
@@ -707,7 +810,7 @@ public final class Chunk {
      */
     public void setBiome(int x, int y, int z, String biome) {
         Objects.requireNonNull(biome, "biome");
-        requireNamedBiomes();
+        ChunkFormat chunkFormat = requireNamedBiomes();
         checkLocalCoordinates(x, z);
 
         int sectionY = y >> 4;
@@ -718,7 +821,7 @@ public final class Chunk {
                     + "）が無いか、バイオームを持たない");
         }
 
-        section.biomes().set(biomeIndex(x, y, z), new NbtString(biome));
+        section.biomes().set(namedBiomeIndex(chunkFormat, x, y, z), new NbtString(biome));
         modified = true;
     }
 
@@ -861,8 +964,10 @@ public final class Chunk {
     }
 
     /**
-     * セクション内のバイオーム添字
+     * 26.3までの形式の、セクション内のバイオーム添字
      * 1エントリが4×4×4ブロック
+     *
+     * <p>26.4以降の形式は1ブロックごとなので{@link #blockIndex}を使う
      *
      * @param x X座標
      * @param y Y座標
@@ -871,6 +976,32 @@ public final class Chunk {
      */
     public static int biomeIndex(int x, int y, int z) {
         return (((y & 15) / 4) * 16) + (((z & 15) / 4) * 4) + ((x & 15) / 4);
+    }
+
+    /** バイオームを名前で持つ世代か */
+    private static boolean hasNamedBiomes(ChunkFormat chunkFormat) {
+        return chunkFormat.biomeStorage() == ChunkFormat.BiomeStorage.PALETTED
+                || chunkFormat.biomeStorage() == ChunkFormat.BiomeStorage.PALETTED_PER_BLOCK;
+    }
+
+    /** 名前でバイオームを持つ世代の、セクション1つに入るエントリ数 */
+    static int biomeEntryCount(ChunkFormat chunkFormat) {
+        // 26.4以降は1ブロックごとに持つ
+        if (chunkFormat.biomeStorage() == ChunkFormat.BiomeStorage.PALETTED_PER_BLOCK) {
+            return BLOCKS_PER_SECTION;
+        }
+
+        return BIOMES_PER_SECTION;
+    }
+
+    /** 名前でバイオームを持つ世代の、セクション内のバイオーム添字 */
+    private static int namedBiomeIndex(ChunkFormat chunkFormat, int x, int y, int z) {
+        // 26.4以降はブロックと同じ並びで1ブロックごとに持つ
+        if (chunkFormat.biomeStorage() == ChunkFormat.BiomeStorage.PALETTED_PER_BLOCK) {
+            return blockIndex(x, y, z);
+        }
+
+        return biomeIndex(x, y, z);
     }
 
     /**

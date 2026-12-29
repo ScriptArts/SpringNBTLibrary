@@ -509,6 +509,56 @@
       "roundtrip": true
     },
     {
+      "id": "world/v5141_edit",
+      "kind": "world",
+      "input": "world/v5141_edit.nbt",
+      "format": "java",
+      "compression": "none",
+      "description": "26.4.1の形式のチャンク（DataVersion 5141）。バイオームは1ブロックごとに4096個で、生成段階のキーはstatus",
+      "expect": "expect/world/v5141_edit.json",
+      "roundtrip": true
+    },
+    {
+      "id": "world/v5141_single_biome",
+      "kind": "world",
+      "input": "world/v5141_single_biome.nbt",
+      "format": "java",
+      "compression": "none",
+      "description": "26.4.1の形式で、バイオームが1種類のセクション。chunk-editで4096個ぶんのdataを書く",
+      "expect": "expect/world/v5141_single_biome.json",
+      "roundtrip": true
+    },
+    {
+      "id": "world/v5141_noise_biomes",
+      "kind": "world",
+      "input": "world/v5141_noise_biomes.nbt",
+      "format": "java",
+      "compression": "none",
+      "description": "26.3から26.4.1へ変換され、バイオームの計算を待つチャンク。4×4×4ブロックごとのnoise_biomesと、retrogenを持つ",
+      "expect": "expect/world/v5141_noise_biomes.json",
+      "roundtrip": true
+    },
+    {
+      "id": "world/v5141_upper_status",
+      "kind": "world",
+      "input": "world/v5141_upper_status.nbt",
+      "format": "java",
+      "compression": "none",
+      "description": "DataVersionは26.4.1なのに、生成段階のキーが26.3までのStatus",
+      "expect_error": "MALFORMED_DATA",
+      "roundtrip": false
+    },
+    {
+      "id": "world/v5023_lower_status",
+      "kind": "world",
+      "input": "world/v5023_lower_status.nbt",
+      "format": "java",
+      "compression": "none",
+      "description": "DataVersionは26.3なのに、生成段階のキーが26.4からのstatus",
+      "expect_error": "MALFORMED_DATA",
+      "roundtrip": false
+    },
+    {
       "id": "world/v2586_level",
       "kind": "world",
       "input": "world/v2586_level.nbt",

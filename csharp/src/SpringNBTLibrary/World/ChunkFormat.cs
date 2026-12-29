@@ -6,8 +6,11 @@ namespace SpringNBTLibrary.World;
 /// </summary>
 internal enum BiomeStorage
 {
-    /// <summary>セクションごとのパレット付きコンテナ</summary>
+    /// <summary>4×4×4ブロックごとに名前を持つ、セクションごとのパレット付きコンテナ</summary>
     Paletted,
+
+    /// <summary>1ブロックごとに名前を持つ、セクションごとのパレット付きコンテナ</summary>
+    PalettedPerBlock,
 
     /// <summary>チャンクの列ごとの数値のバイオームID（<c>int[256]</c>）</summary>
     Ids2D,
@@ -51,6 +54,9 @@ internal sealed class ChunkFormat
     /// </summary>
     internal const int PaletteIdFormatDataVersion = 5006;
 
+    /// <summary>バイオームが1ブロックごとになり、生成段階のキーが<c>status</c>になるDataVersion（26.4）</summary>
+    internal const int BlockBiomesDataVersion = 5116;
+
     /// <summary>DataVersionを指定して読み書きできる最も古いDataVersion（1.13の正式版）</summary>
     internal const int OldestFormatDataVersion = 1519;
 
@@ -63,7 +69,22 @@ internal sealed class ChunkFormat
         new[] { "TileEntities", "TileTicks", "LiquidTicks" };
 
     /// <summary>
-    /// 生成済みとみなす<c>Status</c>の値（名前空間を外した形）
+    /// 26.3までの生成段階のキー
+    /// 世代を引けないチャンクもこれで読む
+    /// </summary>
+    internal const string DefaultStatusKey = "Status";
+
+    /// <summary>26.4以降の生成段階のキー</summary>
+    private const string LowerStatusKey = "status";
+
+    /// <summary>26.4以降で、古い形式から変換したチャンクが残りの生成段階を持つキー</summary>
+    private const string LaterRetrogenKey = "retrogen";
+
+    /// <summary>いずれかの世代で使う生成段階のキー</summary>
+    internal static readonly IReadOnlyList<string> StatusKeys = new[] { DefaultStatusKey, LowerStatusKey };
+
+    /// <summary>
+    /// 生成済みとみなす生成段階の値（名前空間を外した形）
     /// 世代を引けないチャンクもこれで判定する
     /// </summary>
     internal static readonly IReadOnlyList<string> DefaultFullStatuses = new[] { "full" };
@@ -87,6 +108,8 @@ internal sealed class ChunkFormat
             minDataVersion: OldestFormatDataVersion,
             wrappedInLevel: true,
             sectionsKey: "Sections",
+            statusKey: DefaultStatusKey,
+            retrogenKey: null,
             paletteDataVersion: OldestFormatDataVersion,
             spanningBitStorage: true,
             blockStorage: BlockStorage.SectionPalette,
@@ -102,6 +125,8 @@ internal sealed class ChunkFormat
             minDataVersion: 2203,
             wrappedInLevel: true,
             sectionsKey: "Sections",
+            statusKey: DefaultStatusKey,
+            retrogenKey: null,
             paletteDataVersion: 2203,
             spanningBitStorage: true,
             blockStorage: BlockStorage.SectionPalette,
@@ -118,6 +143,8 @@ internal sealed class ChunkFormat
             minDataVersion: 2529,
             wrappedInLevel: true,
             sectionsKey: "Sections",
+            statusKey: DefaultStatusKey,
+            retrogenKey: null,
             paletteDataVersion: 2529,
             spanningBitStorage: false,
             blockStorage: BlockStorage.SectionPalette,
@@ -133,6 +160,8 @@ internal sealed class ChunkFormat
             minDataVersion: 2844,
             wrappedInLevel: false,
             sectionsKey: "sections",
+            statusKey: DefaultStatusKey,
+            retrogenKey: null,
             paletteDataVersion: 2844,
             spanningBitStorage: false,
             blockStorage: BlockStorage.Container,
@@ -142,16 +171,35 @@ internal sealed class ChunkFormat
             addsLightFlag: true,
             fullStatuses: DefaultFullStatuses),
 
-        // C5: 26.3以降
+        // C5: 26.3
         // パレットの要素は文字列かid / properties
         new ChunkFormat(
             minDataVersion: PaletteIdFormatDataVersion,
             wrappedInLevel: false,
             sectionsKey: "sections",
+            statusKey: DefaultStatusKey,
+            retrogenKey: null,
             paletteDataVersion: PaletteIdFormatDataVersion,
             spanningBitStorage: false,
             blockStorage: BlockStorage.Container,
             biomeStorage: BiomeStorage.Paletted,
+            blockDataKeys: RootBlockDataKeys,
+            hasYPos: true,
+            addsLightFlag: true,
+            fullStatuses: DefaultFullStatuses),
+
+        // C6: 26.4以降
+        // バイオームが1ブロックごとになり、生成段階のキーがstatusになる
+        new ChunkFormat(
+            minDataVersion: BlockBiomesDataVersion,
+            wrappedInLevel: false,
+            sectionsKey: "sections",
+            statusKey: LowerStatusKey,
+            retrogenKey: LaterRetrogenKey,
+            paletteDataVersion: PaletteIdFormatDataVersion,
+            spanningBitStorage: false,
+            blockStorage: BlockStorage.Container,
+            biomeStorage: BiomeStorage.PalettedPerBlock,
             blockDataKeys: RootBlockDataKeys,
             hasYPos: true,
             addsLightFlag: true,
@@ -162,6 +210,8 @@ internal sealed class ChunkFormat
         int minDataVersion,
         bool wrappedInLevel,
         string sectionsKey,
+        string statusKey,
+        string? retrogenKey,
         int paletteDataVersion,
         bool spanningBitStorage,
         BlockStorage blockStorage,
@@ -174,6 +224,8 @@ internal sealed class ChunkFormat
         MinDataVersion = minDataVersion;
         WrappedInLevel = wrappedInLevel;
         SectionsKey = sectionsKey;
+        StatusKey = statusKey;
+        RetrogenKey = retrogenKey;
         PaletteDataVersion = paletteDataVersion;
         SpanningBitStorage = spanningBitStorage;
         BlockStorage = blockStorage;
@@ -192,6 +244,15 @@ internal sealed class ChunkFormat
 
     /// <summary>セクションの一覧のキー</summary>
     internal string SectionsKey { get; }
+
+    /// <summary>生成段階のキー</summary>
+    internal string StatusKey { get; }
+
+    /// <summary>
+    /// 変換したあとに残る生成段階のキー
+    /// 持たない世代ではnull
+    /// </summary>
+    internal string? RetrogenKey { get; }
 
     /// <summary>パレットの要素と<see cref="BlockState"/>の変換に渡すDataVersion</summary>
     internal int PaletteDataVersion { get; }
@@ -221,7 +282,7 @@ internal sealed class ChunkFormat
     /// </summary>
     internal bool AddsLightFlag { get; }
 
-    /// <summary>生成済みとみなす<c>Status</c>の値（名前空間を外した形）</summary>
+    /// <summary>生成済みとみなす生成段階の値（名前空間を外した形）</summary>
     internal IReadOnlyList<string> FullStatuses { get; }
 
     /// <summary>

@@ -333,7 +333,7 @@ export class Dimension {
 
   /**
    * 絶対座標でバイオームを取得する
-   * 4×4×4の単位
+   * 26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位
    */
   getBiome(x: number, y: number, z: number): string | undefined {
     const chunk = this.chunk(x >> 4, z >> 4);
@@ -347,7 +347,7 @@ export class Dimension {
 
   /**
    * 絶対座標でバイオームを設定する
-   * 4×4×4の単位
+   * 26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位
    */
   setBiome(x: number, y: number, z: number, biome: string): void {
     this.#ensureWritable();

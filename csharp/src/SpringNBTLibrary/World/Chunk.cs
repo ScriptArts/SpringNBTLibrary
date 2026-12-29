@@ -79,7 +79,8 @@ public sealed class Chunk
     /// <summary>セクション1つに入るブロック数</summary>
     public const int BlocksPerSection = 4096;
 
-    /// <summary>セクション1つに入るバイオームのエントリ数（4×4×4単位）</summary>
+    /// <summary>セクション1つに入るバイオームのエントリ数（26.3までの4×4×4単位）</summary>
+    /// <remarks>26.4以降は1ブロックごとに持つので<see cref="BlocksPerSection"/>と同じ数になる</remarks>
     public const int BiomesPerSection = 64;
 
     /// <summary>1.15から1.17までの形式で、チャンクの<c>Biomes</c>が持つ数値のバイオームIDの数（4×4×4単位で高さ256まで）</summary>
@@ -96,6 +97,9 @@ public sealed class Chunk
 
     /// <summary>生成段階の名前空間</summary>
     private const string MinecraftNamespace = "minecraft:";
+
+    /// <summary>バイオームを決める生成段階（名前空間を外した形）</summary>
+    private const string BiomesStatus = "biomes";
 
     private readonly NbtCompound root;
     private readonly SortedDictionary<int, ChunkSection> sections =
@@ -166,19 +170,33 @@ public sealed class Chunk
     /// 生成段階（<c>minecraft:full</c>など）
     /// 1.19までは名前空間の無い<c>full</c>などで入る
     /// </summary>
-    public string Status => Body().GetString("Status");
+    public string Status
+    {
+        get
+        {
+            string key = ChunkFormat.DefaultStatusKey;
+            // 26.4以降はキーの名前が違う
+            if (format is not null)
+            {
+                key = format.StatusKey;
+            }
+
+            return Body().GetString(key);
+        }
+    }
 
     /// <summary>生成が完了しているか
     /// ブロック改変の対象にしてよいのはこれだけ</summary>
     /// <remarks>1.14までの形式では、1.13の<c>postprocessed</c>と<c>fullchunk</c>も生成済みとみなす
-    /// <c>Status</c>が無いか文字列でないチャンク（1.13より前のものなど）は生成済みとみなさない</remarks>
+    /// 26.4以降の形式では、古い形式から変換され、バイオームの計算だけが残るチャンクも生成済みとみなす
+    /// 生成段階のキーが無いか文字列でないチャンク（1.13より前のものなど）は生成済みとみなさない</remarks>
     public bool IsFullyGenerated
     {
         get
         {
             string status;
 
-            // 1.13より前のチャンクなど、Statusを文字列として読めないものは生成済みとみなさない
+            // 1.13より前のチャンクなど、生成段階を文字列として読めないものは生成済みとみなさない
             try
             {
                 status = Status;
@@ -188,12 +206,6 @@ public sealed class Chunk
                 return false;
             }
 
-            // 名前空間の有無はバージョンで違うので、外してから比べる
-            if (status.StartsWith(MinecraftNamespace, StringComparison.Ordinal))
-            {
-                status = status.Substring(MinecraftNamespace.Length);
-            }
-
             IReadOnlyList<string> fullStatuses = ChunkFormat.DefaultFullStatuses;
             // 生成済みとみなす値は世代で違う
             if (format is not null)
@@ -201,8 +213,83 @@ public sealed class Chunk
                 fullStatuses = format.FullStatuses;
             }
 
-            return fullStatuses.Contains(status);
+            // 名前空間の有無はバージョンで違うので、外してから比べる
+            if (fullStatuses.Contains(StripNamespace(status)))
+            {
+                return true;
+            }
+
+            return AwaitsOnlyBiomes();
         }
+    }
+
+    /// <summary>
+    /// 古い形式から変換され、バイオームの計算だけが残るチャンクか
+    /// </summary>
+    /// <remarks>
+    /// 「ワールドを最適化」などで26.4の形式へ変換すると、生成済みのチャンクも途中の段階に戻る
+    /// ブロックは完成していて、Minecraftは読み込んだときにバイオームだけを計算する
+    /// </remarks>
+    private bool AwaitsOnlyBiomes()
+    {
+        // 残りの生成段階を持たない世代では、途中の段階のチャンクはそのまま生成途中
+        if (format is null || format.RetrogenKey is null)
+        {
+            return false;
+        }
+
+        string target;
+        NbtList statusesToRerun;
+
+        // 形の違うretrogenは、生成が終わっている根拠にしない
+        try
+        {
+            NbtCompound? retrogen = Body().OptCompound(format.RetrogenKey);
+
+            // retrogenを持たないチャンクはふつうの生成途中
+            if (retrogen is null)
+            {
+                return false;
+            }
+
+            target = retrogen.GetString("target_status");
+            statusesToRerun = retrogen.GetList("statuses_to_rerun");
+        }
+        catch (SpringNbtException)
+        {
+            return false;
+        }
+
+        // 変換する前に生成済みだったチャンクだけを対象にする
+        if (!format.FullStatuses.Contains(StripNamespace(target)))
+        {
+            return false;
+        }
+
+        // バイオームのほかにもやり直す段階があれば、ブロックが変わりうる
+        foreach (NbtTag entry in statusesToRerun)
+        {
+            // バイオームでない段階が1つでもあれば生成途中とみなす
+            if (entry is not NbtString status || StripNamespace(status.Value) != BiomesStatus)
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>生成段階の値から名前空間を外す
+    /// 付いていなければそのまま返す</summary>
+    private static string StripNamespace(string status)
+    {
+        // 名前空間の付いた値だけ先頭を外す
+        if (status.StartsWith(MinecraftNamespace, StringComparison.Ordinal))
+        {
+            return status.Substring(MinecraftNamespace.Length);
+        }
+
+        return status;
     }
 
     /// <summary>
@@ -306,6 +393,8 @@ public sealed class Chunk
                 $"DataVersion {chunk.FormatDataVersion}で選んだ形式と、ルートのLevelの有無が合わない"));
         }
 
+        chunk.CheckStatusKey(format);
+
         NbtList? sectionList = chunk.Body().OptList(format.SectionsKey);
 
         if (sectionList is null)
@@ -335,6 +424,39 @@ public sealed class Chunk
         }
 
         return chunk;
+    }
+
+    /// <summary>
+    /// 生成段階のキーが、選んだ世代のものか確かめる
+    /// </summary>
+    /// <remarks>
+    /// バイオームが1種類のセクションは<c>data</c>を持たず、26.3までと26.4以降の見分けがつかない
+    /// 違う世代で読み進めると、バイオームを書き換えたときにMinecraftが読めない長さの<c>data</c>を書いてしまう
+    /// </remarks>
+    /// <exception cref="SpringNbtException">
+    /// ほかの世代の生成段階のキーだけを持つ場合（<see cref="ErrorCode.MalformedData"/>）
+    /// </exception>
+    private void CheckStatusKey(ChunkFormat chunkFormat)
+    {
+        NbtCompound body = Body();
+
+        // 選んだ世代のキーがあれば、ほかのキーは解釈しない
+        if (body.ContainsKey(chunkFormat.StatusKey))
+        {
+            return;
+        }
+
+        // どちらのキーも無いチャンクは、食い違いとはみなさない
+        foreach (string key in ChunkFormat.StatusKeys)
+        {
+            // ほかの世代のキーがあれば、形式を取り違えている
+            if (body.ContainsKey(key))
+            {
+                throw SpringNbtException.Malformed(string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"DataVersion {FormatDataVersion}で選んだ形式の生成段階のキーは{chunkFormat.StatusKey}だが、{key}を持つ"));
+            }
+        }
     }
 
     /// <summary>
@@ -491,7 +613,7 @@ public sealed class Chunk
         ChunkFormat chunkFormat = RequireFormat();
 
         // 1.17まではバイオームを数値のIDで持ち、名前では読み書きできない
-        if (chunkFormat.BiomeStorage != BiomeStorage.Paletted)
+        if (!HasNamedBiomes(chunkFormat))
         {
             throw SpringNbtException.UnsupportedFeature(string.Create(
                 CultureInfo.InvariantCulture,
@@ -513,7 +635,7 @@ public sealed class Chunk
         ChunkFormat chunkFormat = RequireFormat();
 
         // 1.18以降はバイオームを名前で持ち、数値のIDでは読み書きできない
-        if (chunkFormat.BiomeStorage == BiomeStorage.Paletted)
+        if (HasNamedBiomes(chunkFormat))
         {
             throw SpringNbtException.UnsupportedFeature(string.Create(
                 CultureInfo.InvariantCulture,
@@ -734,7 +856,8 @@ public sealed class Chunk
 
     /// <summary>
     /// バイオームを取得する
-    /// 4×4×4の単位なので、座標は自動的に丸められる
+    /// 26.4以降の形式は1ブロックごとの値を返す
+    /// 26.3までの形式は4×4×4の単位なので、座標は自動的に丸められる
     /// </summary>
     /// <returns>バイオームID
     /// セクションが無い場合はnull</returns>
@@ -744,7 +867,7 @@ public sealed class Chunk
     /// </exception>
     public string? GetBiome(int x, int y, int z)
     {
-        RequireNamedBiomes();
+        ChunkFormat chunkFormat = RequireNamedBiomes();
         CheckLocalCoordinates(x, z);
         ChunkSection? section = Section(y >> 4);
 
@@ -753,7 +876,7 @@ public sealed class Chunk
             return null;
         }
 
-        NbtTag entry = section.Biomes!.Get(BiomeIndex(x, y, z));
+        NbtTag entry = section.Biomes!.Get(NamedBiomeIndex(chunkFormat, x, y, z));
 
         if (entry is not NbtString text)
         {
@@ -765,7 +888,7 @@ public sealed class Chunk
     }
 
     /// <summary>バイオームを設定する
-    /// 4×4×4の単位</summary>
+    /// 26.4以降の形式は指定した1ブロックだけ、26.3までの形式はその座標を含む4×4×4の枠を変える</summary>
     /// <exception cref="SpringNbtException">
     /// 対象のセクションが無い、またはバイオームを持たない場合（<see cref="ErrorCode.InvalidArgument"/>）、
     /// 元のNBTだけを持つチャンクの場合（<see cref="ErrorCode.UnsupportedDataVersion"/>）、
@@ -774,7 +897,7 @@ public sealed class Chunk
     public void SetBiome(int x, int y, int z, string biome)
     {
         ArgumentNullException.ThrowIfNull(biome);
-        RequireNamedBiomes();
+        ChunkFormat chunkFormat = RequireNamedBiomes();
         CheckLocalCoordinates(x, z);
 
         int sectionY = y >> 4;
@@ -787,7 +910,7 @@ public sealed class Chunk
                 $"Y={y} を含むセクション（Y={sectionY}）が無いか、バイオームを持たない"));
         }
 
-        section.Biomes!.Set(BiomeIndex(x, y, z), new NbtString(biome));
+        section.Biomes!.Set(NamedBiomeIndex(chunkFormat, x, y, z), new NbtString(biome));
         IsModified = true;
     }
 
@@ -936,10 +1059,40 @@ public sealed class Chunk
     public static int BlockIndex(int x, int y, int z) =>
         ((y & 15) * 256) + ((z & 15) * 16) + (x & 15);
 
-    /// <summary>セクション内のバイオーム添字
+    /// <summary>26.3までの形式の、セクション内のバイオーム添字
     /// 1エントリが4×4×4ブロック</summary>
+    /// <remarks>26.4以降の形式は1ブロックごとなので<see cref="BlockIndex"/>を使う</remarks>
     public static int BiomeIndex(int x, int y, int z) =>
         (((y & 15) / 4) * 16) + (((z & 15) / 4) * 4) + ((x & 15) / 4);
+
+    /// <summary>バイオームを名前で持つ世代か</summary>
+    private static bool HasNamedBiomes(ChunkFormat chunkFormat) =>
+        chunkFormat.BiomeStorage == BiomeStorage.Paletted
+        || chunkFormat.BiomeStorage == BiomeStorage.PalettedPerBlock;
+
+    /// <summary>名前でバイオームを持つ世代の、セクション1つに入るエントリ数</summary>
+    internal static int BiomeEntryCount(ChunkFormat chunkFormat)
+    {
+        // 26.4以降は1ブロックごとに持つ
+        if (chunkFormat.BiomeStorage == BiomeStorage.PalettedPerBlock)
+        {
+            return BlocksPerSection;
+        }
+
+        return BiomesPerSection;
+    }
+
+    /// <summary>名前でバイオームを持つ世代の、セクション内のバイオーム添字</summary>
+    private static int NamedBiomeIndex(ChunkFormat chunkFormat, int x, int y, int z)
+    {
+        // 26.4以降はブロックと同じ並びで1ブロックごとに持つ
+        if (chunkFormat.BiomeStorage == BiomeStorage.PalettedPerBlock)
+        {
+            return BlockIndex(x, y, z);
+        }
+
+        return BiomeIndex(x, y, z);
+    }
 
     /// <summary>1.15から1.17までの形式の<c>Biomes</c>の添字
     /// 1エントリが4×4×4ブロック</summary>

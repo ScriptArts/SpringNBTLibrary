@@ -364,7 +364,7 @@ impl Dimension {
     }
 
     /// 絶対座標でバイオームを取得する
-    /// 4×4×4の単位
+    /// 26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位
     pub fn get_biome(&mut self, x: i32, y: i32, z: i32) -> Result<Option<String>> {
         match self.chunk(x >> 4, z >> 4)? {
             Some(chunk) => chunk.get_biome(x & 15, y, z & 15),
@@ -373,7 +373,7 @@ impl Dimension {
     }
 
     /// 絶対座標でバイオームを設定する
-    /// 4×4×4の単位
+    /// 26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位
     pub fn set_biome(&mut self, x: i32, y: i32, z: i32, biome: &str) -> Result<()> {
         self.ensure_writable()?;
         let chunk_x = x >> 4;

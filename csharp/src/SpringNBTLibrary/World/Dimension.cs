@@ -200,7 +200,7 @@ public sealed class Dimension : IDisposable
     }
 
     /// <summary>絶対座標でバイオームを取得する
-    /// 4×4×4の単位</summary>
+    /// 26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位</summary>
     public string? GetBiome(int x, int y, int z)
     {
         Chunk? chunk = Chunk(x >> 4, z >> 4);
@@ -214,7 +214,7 @@ public sealed class Dimension : IDisposable
     }
 
     /// <summary>絶対座標でバイオームを設定する
-    /// 4×4×4の単位</summary>
+    /// 26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位</summary>
     public void SetBiome(int x, int y, int z, string biome)
     {
         ArgumentNullException.ThrowIfNull(biome);
