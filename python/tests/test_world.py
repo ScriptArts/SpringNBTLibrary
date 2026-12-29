@@ -2116,6 +2116,8 @@ class TestWorldLayout:
                 world.level.spawn_dimension
 
             assert error.value.code == ErrorCode.UNSUPPORTED_FEATURE
+            assert error.value.message \
+                == "Data.spawnの無いlevel.dat（1.21.8まで）には、スポーン地点の次元が無い"
 
     @pytest.mark.parametrize("number,name", [(0, "peaceful"), (1, "easy"), (2, "normal"), (3, "hard")])
     def test_L1の難易度は数値を名前に直す(self, tmp_path, number, name):

@@ -259,6 +259,7 @@ public final class MinecraftWorld implements AutoCloseable {
      *
      * <p>{@code level.dat}がおかしくなるとワールド全体が開けなくなるため、
      * 一時ファイルへ書いて内容をディスクへ確実に書き出してから、既存の{@code level.dat}を{@code level.dat_old}へ退避し、最後に置き換える
+     * 失敗した場合は、一時ファイルを残さない
      */
     public void saveLevel() {
         ensureOpen();
@@ -270,6 +271,8 @@ public final class MinecraftWorld implements AutoCloseable {
         Path path = directory.resolve("level.dat");
         Path temporary = directory.resolve("level.dat.tmp");
         Path backup = directory.resolve("level.dat_old");
+        // この呼び出しで開いた一時ファイルが、level.datへ移されずに残っているか
+        boolean leftover = false;
 
         try {
             byte[] encoded = NbtIo.writeBytes(level.toNamedTag(), null);
@@ -277,6 +280,7 @@ public final class MinecraftWorld implements AutoCloseable {
             // 一時ファイルへ書き、置き換える前に内容をディスクへ確実に書き出す
             try (FileChannel channel = FileChannel.open(temporary,
                     StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
+                leftover = true;
                 ByteBuffer buffer = ByteBuffer.wrap(encoded);
 
                 // 全バイトを書き終えるまで書き続ける
@@ -293,23 +297,52 @@ public final class MinecraftWorld implements AutoCloseable {
             }
 
             Files.move(temporary, path, StandardCopyOption.REPLACE_EXISTING);
+            leftover = false;
         } catch (IOException error) {
             throw new SpringNbtException(ErrorCode.IO, "level.dat を書けない: " + path, error);
+        } finally {
+            // 開けなかった同じ名前のものは、自分で作ったものではないので消さない
+            if (leftover) {
+                discard(temporary);
+            }
         }
     }
 
-    /** 開いている次元をすべて閉じる */
+    /** 失敗の後始末として一時ファイルを消す */
+    private static void discard(Path path) {
+        try {
+            Files.deleteIfExists(path);
+        } catch (IOException error) {
+            // 後始末の失敗で、元のエラーを隠さない
+        }
+    }
+
+    /**
+     * 開いている次元をすべて閉じる
+     *
+     * <p>1つの次元で失敗しても残りをすべて閉じ、最初のエラーを返す
+     * 失敗したワールドは閉じた扱いにしないので、もう一度呼べばやり直せる
+     */
     @Override
     public void close() {
         if (closed) {
             return;
         }
 
-        // 開いている次元をすべて閉じる
+        List<SpringNbtException> errors = new ArrayList<>();
+
+        // 閉じ終わっている次元のcloseは何もしない
         for (Dimension dimension : dimensions.values()) {
-            dimension.close();
+            try {
+                dimension.close();
+            } catch (SpringNbtException error) {
+                // 残りを閉じてから知らせる
+                errors.add(error);
+            }
         }
 
+        // 失敗があれば、次元を残して呼び直せるようにする
+        Dimension.throwFirstError(errors);
         dimensions.clear();
         closed = true;
     }

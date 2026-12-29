@@ -9,12 +9,12 @@ import io.github.scriptarts.springnbt.nbt.NbtIo;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 
 /**
  * ワールド内の次元1つ分
@@ -32,6 +32,13 @@ public final class Dimension implements AutoCloseable {
 
     /** エンドの次元ID */
     public static final String THE_END = "minecraft:the_end";
+
+    /** リージョンのz、x、チャンクのz、xの昇順 */
+    private static final Comparator<ChunkPos> REGION_ORDER = Comparator
+            .<ChunkPos>comparingInt(position -> position.region().z())
+            .thenComparingInt(position -> position.region().x())
+            .thenComparingInt(ChunkPos::z)
+            .thenComparingInt(ChunkPos::x);
 
     private final String id;
     private final Path directory;
@@ -178,10 +185,15 @@ public final class Dimension implements AutoCloseable {
     }
 
     /**
-     * チャンクを書き戻し、キャッシュをそのチャンクに置き換える
+     * チャンクを書き戻す
      *
      * <p>{@link #chunk}が返したチャンクは読んだ位置へ書く
      * 読んだあとにxPosかzPosを書き換えたチャンクと、ほかのチャンクは、xPosとzPosの位置へ書く
+     *
+     * <p>渡されたチャンクをキャッシュに加えない
+     * 書いた位置にこの次元がキャッシュしているインスタンスそのものを渡した場合は、そのままキャッシュに残る
+     * ほかの場合は、書いた位置のチャンクを次の{@link #chunk}がリージョンから読み直す
+     * ほかの次元やワールドで読んだチャンクは、変更の印も読んだ位置も変えない
      *
      * @param chunk チャンク
      * @throws SpringNbtException 同じ位置のキャッシュに別のチャンクがあり、未保存の変更を持つ場合（INVALID_ARGUMENT）
@@ -208,17 +220,31 @@ public final class Dimension implements AutoCloseable {
         }
 
         folder.writeChunk(target.x(), target.z(), chunk.buildNbt(options.chunkWrite()));
-        chunk.setIsModified(false);
-        ChunkPos previous = chunk.readPosition();
 
-        // 別の位置へ移したチャンクを元の位置のキャッシュに残すと、次のflushが元の位置へ書き戻す
-        // ほかのインスタンスはそのまま残す
-        if (previous != null && !previous.equals(target)) {
-            chunkCache.remove(chunkKey(previous.x(), previous.z()), chunk);
+        // 書いた位置にキャッシュしているインスタンスそのものなら、キャッシュに残す
+        if (cached == chunk) {
+            chunk.setIsModified(false);
+            chunk.markRead(target);
+            return;
         }
 
-        chunk.markRead(target);
-        chunkCache.put(key, chunk);
+        // 書いた位置のほかのインスタンスは古くなったので外し、次のchunkで読み直す
+        chunkCache.remove(key);
+        ChunkPos previous = chunk.readPosition();
+
+        // どの次元のchunkからも返されていないチャンクは、変更の印だけを下ろす
+        if (previous == null) {
+            chunk.setIsModified(false);
+            return;
+        }
+
+        // 別の位置へ移したチャンクは元の位置のキャッシュから外す
+        // 残すと次のflushが元の位置へ書き戻す
+        // ここに当たらないチャンク（ほかの次元で読んだものなど）は何も変えず、読んだ次元のflushで書けるようにする
+        if (chunkCache.remove(chunkKey(previous.x(), previous.z()), chunk)) {
+            chunk.setIsModified(false);
+            chunk.markRead(target);
+        }
     }
 
     /**
@@ -328,7 +354,13 @@ public final class Dimension implements AutoCloseable {
         chunk.setBiome(x & 15, y, z & 15, biome);
     }
 
-    /** 変更したチャンクをすべて書き戻し、リージョンをディスクへ反映する */
+    /**
+     * 変更したチャンクをすべて書き戻し、リージョンをディスクへ反映する
+     *
+     * <p>1つのチャンクやフォルダで失敗しても残りをすべて試し、最初のエラーを返す
+     * 後のエラーは最初のエラーのsuppressedに入る
+     * 書けなかったチャンクの変更の印は残る
+     */
     public void flush() {
         ensureOpen();
 
@@ -336,58 +368,121 @@ public final class Dimension implements AutoCloseable {
             return;
         }
 
-        // 印の立っているチャンクだけを、読んだ位置へ書き戻す
-        for (Map.Entry<Long, Chunk> cached : chunkCache.entrySet()) {
-            long key = cached.getKey();
-            Chunk chunk = cached.getValue();
+        List<Chunk> modified = new ArrayList<>();
 
+        // 印の立っているチャンクだけを集める
+        for (Chunk chunk : chunkCache.values()) {
             // 触っていないチャンクは書き戻さない
             if (chunk.isModified()) {
-                // キーの上位32bitがX、下位32bitがZ
-                regionFolder().writeChunk((int) (key >> 32), (int) key, chunk.buildNbt(options.chunkWrite()));
-                chunk.setIsModified(false);
+                modified.add(chunk);
             }
         }
 
-        if (regions != null) {
-            regions.flush();
+        // 同じリージョンのチャンクを続けて書く
+        // 順番がばらばらだと、開いておけるリージョンの数を超えたときに、同じリージョンの書き出しを繰り返す
+        modified.sort(Comparator.comparing(Chunk::readPosition, REGION_ORDER));
+        List<SpringNbtException> errors = new ArrayList<>();
+
+        // キャッシュにあるチャンクの読んだ位置は、キャッシュの位置と同じ
+        for (Chunk chunk : modified) {
+            ChunkPos position = chunk.readPosition();
+
+            try {
+                regionFolder().writeChunk(position.x(), position.z(), chunk.buildNbt(options.chunkWrite()));
+                chunk.setIsModified(false);
+            } catch (SpringNbtException error) {
+                // 残りを書いてから知らせる
+                errors.add(error);
+            }
         }
 
-        if (entities != null) {
-            entities.flush();
+        // 開いているフォルダをディスクへ反映する
+        for (RegionFolder folder : Arrays.asList(regions, entities, poi)) {
+            // 開いていないフォルダには、書き出すものが無い
+            if (folder == null) {
+                continue;
+            }
+
+            try {
+                folder.flush();
+            } catch (SpringNbtException error) {
+                errors.add(error);
+            }
         }
 
-        if (poi != null) {
-            poi.flush();
-        }
+        throwFirstError(errors);
     }
 
-    /** 変更を書き戻してから閉じる */
+    /**
+     * 変更を書き戻してから閉じる
+     *
+     * <p>1つ失敗しても残りをすべて試し、最初のエラーを返す
+     * 失敗した次元は閉じた扱いにしないので、もう一度呼べばやり直せる
+     * 閉じ終わったフォルダは、次に取得するときに開き直す
+     */
     @Override
     public void close() {
         if (closed) {
             return;
         }
 
+        List<SpringNbtException> errors = new ArrayList<>();
+
         // 書き込みモードなら、閉じる前に変更を反映する
         if (options.writable()) {
-            flush();
+            try {
+                flush();
+            } catch (SpringNbtException error) {
+                // 書けないものがあっても、フォルダを閉じる処理は試す
+                errors.add(error);
+            }
         }
 
-        if (regions != null) {
-            regions.close();
-        }
+        regions = closeFolder(regions, errors);
+        entities = closeFolder(entities, errors);
+        poi = closeFolder(poi, errors);
 
-        if (entities != null) {
-            entities.close();
-        }
-
-        if (poi != null) {
-            poi.close();
-        }
-
+        // 失敗があれば閉じた扱いにせず、キャッシュを残して呼び直せるようにする
+        throwFirstError(errors);
         chunkCache.clear();
         closed = true;
+    }
+
+    /**
+     * フォルダを閉じる
+     * 閉じ終わればnull、失敗すればエラーを集めてフォルダをそのまま返す
+     */
+    private static RegionFolder closeFolder(RegionFolder folder, List<SpringNbtException> errors) {
+        // 開いていないフォルダには、閉じるものが無い
+        if (folder == null) {
+            return null;
+        }
+
+        try {
+            folder.close();
+        } catch (SpringNbtException error) {
+            errors.add(error);
+            return folder;
+        }
+
+        return null;
+    }
+
+    /** エラーがあれば、最初のエラーに後のエラーを添えて投げる */
+    static void throwFirstError(List<SpringNbtException> errors) {
+        // すべて成功していれば何もしない
+        if (errors.isEmpty()) {
+            return;
+        }
+
+        SpringNbtException first = errors.get(0);
+
+        // 後のエラーも調べられるようにする
+        for (SpringNbtException error : errors.subList(1, errors.size())) {
+            first.addSuppressed(error);
+        }
+
+        throw first;
     }
 
     /**

@@ -274,7 +274,7 @@ class WorldLayout:
         # 1.21.8までのlevel.datには、スポーン地点の次元を持つキーが無い
         if self.legacy and "spawn" not in data:
             raise SpringNbtError.unsupported_feature(
-                "26.1より前のlevel.datにはスポーン地点の次元が無い")
+                "Data.spawnの無いlevel.dat（1.21.8まで）には、スポーン地点の次元が無い")
 
         return data.get_compound("spawn").get_string("dimension")
 

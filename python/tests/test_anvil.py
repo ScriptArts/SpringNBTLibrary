@@ -1050,6 +1050,86 @@ def test_folder_eviction_failure_keeps_the_region(work):
     folder.close()
 
 
+def test_folder_eviction_skips_a_region_that_cannot_be_closed(work):
+    blocked = os.path.join(work, "r.0.0.mca")
+    folder = RegionFolder.open(work, RegionFileMode.READ_WRITE, max_cached_regions=3)
+    folder.write_chunk(0, 0, sample_chunk(0, 0))
+    # ファイルの場所をディレクトリにして、いちばん古いr.0を書き出せなくする
+    os.mkdir(blocked)
+    folder.write_chunk(32, 0, sample_chunk(32, 0))
+    folder.write_chunk(64, 0, sample_chunk(64, 0))
+
+    # r.0は開いたまま残し、次に古いr.1を閉じる
+    folder.write_chunk(96, 0, sample_chunk(96, 0))
+    assert folder.cached_region_count == 3
+    assert os.path.isfile(os.path.join(work, "r.1.0.mca"))
+
+    # r.0は最近使った扱いにしていないので、書けるようになれば次の追い出しで閉じる
+    os.rmdir(blocked)
+    folder.write_chunk(128, 0, sample_chunk(128, 0))
+    assert os.path.isfile(blocked)
+    assert not os.path.exists(os.path.join(work, "r.2.0.mca"))
+    folder.close()
+
+    with RegionFile.open(blocked) as reopened:
+        assert reopened.has_chunk(0, 0)
+
+
+def test_folder_eviction_reports_the_first_error_when_nothing_can_be_closed(work):
+    folder = RegionFolder.open(work, RegionFileMode.READ_WRITE, max_cached_regions=2)
+
+    # 上限まで開いて、どちらも書き出せなくする
+    for region_x in (0, 1):
+        folder.write_chunk(region_x * 32, 0, sample_chunk(region_x * 32, 0))
+        os.mkdir(os.path.join(work, "r.%d.0.mca" % region_x))
+
+    with pytest.raises(SpringNbtError) as info:
+        folder.write_chunk(64, 0, sample_chunk(64, 0))
+
+    assert info.value.code == ErrorCode.IO
+    assert "r.0.0.mca" in info.value.message
+    assert folder.cached_region_count == 2
+
+    # 書けるようにすれば、残っていた変更を書き出せる
+    for region_x in (0, 1):
+        os.rmdir(os.path.join(work, "r.%d.0.mca" % region_x))
+
+    folder.close()
+
+    with RegionFolder.open(work) as reopened:
+        assert reopened.chunk_positions() == [ChunkPos(0, 0), ChunkPos(32, 0)]
+
+
+@pytest.mark.parametrize("name,expected", [
+    ("r.67108863.67108863.mca",
+     [ChunkPos(2147483616, 2147483616), ChunkPos(2147483647, 2147483647)]),
+    ("r.-67108864.-67108864.mca",
+     [ChunkPos(-2147483648, -2147483648), ChunkPos(-2147483617, -2147483617)]),
+    ("r.67108864.0.mca", []),
+    ("r.0.67108864.mca", []),
+    ("r.-67108865.0.mca", []),
+    ("r.0.-67108865.mca", []),
+])
+def test_chunk_positions_skips_chunks_outside_i32(work, name, expected):
+    directory = os.path.join(work, "region")
+    source = os.path.join(work, "r.0.0.mca")
+
+    with RegionFile.open(source, RegionFileMode.READ_WRITE) as region:
+        region.write_chunk(0, 0, sample_chunk(0, 0))
+        region.write_chunk(31, 31, sample_chunk(31, 31))
+
+    # 同じ中身を、座標の大きいリージョンの名前で置く
+    os.mkdir(directory)
+    path = os.path.join(directory, name)
+    shutil.copyfile(source, path)
+
+    with RegionFile.open(path) as region:
+        assert region.chunk_positions() == expected
+
+    with RegionFolder.open(directory) as folder:
+        assert folder.chunk_positions() == expected
+
+
 def test_folder_flush_and_close_try_every_region(work):
     blocked = os.path.join(work, "r.0.0.mca")
 

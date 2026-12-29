@@ -443,9 +443,18 @@ class RegionFile:
         return self._sector_counts[self._index_of(chunk_x, chunk_z)] > 0
 
     def chunk_positions(self) -> List[ChunkPos]:
-        """存在するチャンクの座標を、ロケーションテーブルの並び順で返す"""
+        """存在するチャンクの座標を、ロケーションテーブルの並び順で返す
+        座標がi32に収まらないチャンクは含めない
+        """
         self._ensure_open()
         result = []
+        base_x = self.region_x * 32
+        base_z = self.region_z * 32
+
+        # ファイル名のリージョン座標の絶対値が大きいと、チャンク座標がi32の範囲を超える
+        # i32の範囲の境目はリージョンの境目と一致するので、リージョンの最初のチャンクだけを調べる
+        if not _I32_MIN <= base_x <= _I32_MAX or not _I32_MIN <= base_z <= _I32_MAX:
+            return result
 
         # 添字の昇順に走査する（local_zが外、local_xが内）
         for index in range(_CHUNK_COUNT):
@@ -454,8 +463,7 @@ class RegionFile:
 
             local_x = index % 32
             local_z = index // 32
-            result.append(ChunkPos((self.region_x * 32) + local_x,
-                                   (self.region_z * 32) + local_z))
+            result.append(ChunkPos(base_x + local_x, base_z + local_z))
 
         return result
 

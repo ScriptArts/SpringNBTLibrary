@@ -1288,6 +1288,64 @@ test("RegionFolder: 追い出しに失敗したリージョンは残す", (conte
   });
 });
 
+test("RegionFolder: 閉じられないリージョンを残して、次に古いリージョンを閉じる", () => {
+  withWorkDir((work) => {
+    const blocked = join(work, "r.0.0.mca");
+    const folder = RegionFolder.open(work, RegionFileMode.ReadWrite, 3);
+
+    // 上限まで開く
+    for (const chunkX of [0, 32, 64]) {
+      folder.writeChunk(chunkX, 0, sampleChunk(chunkX, 0));
+    }
+
+    // いちばん古いリージョンだけ書けなくする
+    mkdirSync(blocked);
+    folder.writeChunk(96, 0, sampleChunk(96, 0));
+    assert.equal(folder.cachedRegionCount, 3);
+    assert.equal(readXPos(RegionFile.open(join(work, "r.1.0.mca")), 32, 0), 32);
+    assert.ok(!existsSync(join(work, "r.2.0.mca")));
+
+    // 閉じられなかったリージョンはいちばん古いままなので、書けるようになれば最初に閉じる
+    rmdirSync(blocked);
+    folder.writeChunk(128, 0, sampleChunk(128, 0));
+    assert.equal(folder.cachedRegionCount, 3);
+    assert.equal(readXPos(RegionFile.open(blocked), 0, 0), 0);
+    assert.ok(!existsSync(join(work, "r.2.0.mca")));
+    folder.close();
+  });
+});
+
+test("RegionFolder: 1つも閉じられないときは、最初のエラーを返す", () => {
+  withWorkDir((work) => {
+    const first = join(work, "r.0.0.mca");
+    const second = join(work, "r.1.0.mca");
+    const folder = RegionFolder.open(work, RegionFileMode.ReadWrite, 2);
+    folder.writeChunk(0, 0, sampleChunk(0, 0));
+    folder.writeChunk(32, 0, sampleChunk(32, 0));
+    mkdirSync(first);
+    mkdirSync(second);
+
+    // 古いほうのリージョンのエラーを返し、上限を超えて開かない
+    assert.throws(
+      () => folder.writeChunk(64, 0, sampleChunk(64, 0)),
+      (error: SpringNbtError) => error.code === ErrorCode.Io && error.message.includes("r.0.0.mca"),
+    );
+    assert.equal(folder.cachedRegionCount, 2);
+
+    // 変更は残っているので、書けるようにすれば続けられる
+    rmdirSync(first);
+    rmdirSync(second);
+    folder.writeChunk(64, 0, sampleChunk(64, 0));
+    folder.close();
+
+    // 3つのリージョンがすべて書かれている
+    for (const chunkX of [0, 32, 64]) {
+      const path = join(work, `r.${chunkX / 32}.0.mca`);
+      assert.equal(readXPos(RegionFile.open(path), chunkX, 0), chunkX);
+    }
+  });
+});
+
 test("RegionFolder: flushとcloseはすべてのリージョンを試す", () => {
   withWorkDir((work) => {
     const blocked = join(work, "r.0.0.mca");
@@ -1740,5 +1798,44 @@ test("RegionFileとRegionFolderは、i32の整数でない座標を弾く", () =
     folder.close();
     readOnly.close();
     region.close();
+  });
+});
+
+test("ChunkPosとRegionPosは、i32の整数でない座標を弾く", () => {
+  // 小数、有限でない値、i32の外の値を、XとZの片方ずつに入れる
+  for (const value of [0.5, -0.5, NaN, Infinity, -Infinity, 2147483648, -2147483649, 4294967296]) {
+    assertErrorCode(() => new ChunkPos(value, 0), ErrorCode.InvalidArgument);
+    assertErrorCode(() => new ChunkPos(0, value), ErrorCode.InvalidArgument);
+    assertErrorCode(() => new RegionPos(value, 0), ErrorCode.InvalidArgument);
+    assertErrorCode(() => new RegionPos(0, value), ErrorCode.InvalidArgument);
+  }
+
+  // i32の両端は受け付ける
+  assert.equal(new ChunkPos(2147483647, -2147483648).region.x, 67108863);
+  assert.equal(new RegionPos(2147483647, -2147483648).fileName, "r.2147483647.-2147483648.mca");
+});
+
+test("RegionFile: i32の座標で指せないチャンクは列挙しない", () => {
+  withWorkDir((work) => {
+    const directory = join(work, "region");
+    mkdirSync(directory);
+    const source = join(work, "r.0.0.mca");
+    const writer = RegionFile.open(source, RegionFileMode.ReadWrite);
+    writer.writeChunk(1, 0, sampleChunk(1, 0));
+    writer.close();
+
+    // このリージョンのチャンクの座標は、i32に収まらない
+    renameSync(source, join(directory, "r.67108864.0.mca"));
+    // i32の端のリージョンは、チャンクを指せる
+    const edge = RegionFile.open(join(directory, "r.67108863.0.mca"), RegionFileMode.ReadWrite);
+    edge.writeChunk(2147483647, 0, sampleChunk(2147483647, 0));
+    edge.close();
+
+    const folder = RegionFolder.open(directory, RegionFileMode.ReadOnly);
+    assert.deepEqual(
+      folder.chunkPositions().map((position) => [position.x, position.z]),
+      [[2147483647, 0]],
+    );
+    folder.close();
   });
 });

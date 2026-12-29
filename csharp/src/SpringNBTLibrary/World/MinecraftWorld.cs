@@ -289,6 +289,8 @@ public sealed class MinecraftWorld : IDisposable
         string path = Path.Combine(Directory, "level.dat");
         string temporary = path + ".tmp";
         string backup = path + "_old";
+        // このメソッドで作った一時ファイルが、まだ残っているか
+        bool pending = false;
 
         try
         {
@@ -297,6 +299,7 @@ public sealed class MinecraftWorld : IDisposable
             // 一時ファイルへ書き、置き換える前に内容をディスクへ確実に書き出す
             using (FileStream stream = new FileStream(temporary, FileMode.Create, FileAccess.Write))
             {
+                pending = true;
                 stream.Write(encoded);
                 stream.Flush(flushToDisk: true);
             }
@@ -308,14 +311,28 @@ public sealed class MinecraftWorld : IDisposable
             }
 
             File.Move(temporary, path, overwrite: true);
+            pending = false;
         }
-        catch (IOException error)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             throw new SpringNbtException(ErrorCode.Io, $"level.dat を書けない: {path}", error);
+        }
+        finally
+        {
+            // 置き換えに至らなかった一時ファイルを消す
+            // 開けなかったもの（同じ名前のフォルダなど）は自分で作っていないので消さない
+            if (pending)
+            {
+                RegionFiles.Discard(temporary);
+            }
         }
     }
 
     /// <summary>開いている次元をすべて閉じる</summary>
+    /// <remarks>
+    /// 1つ失敗しても残りをすべて閉じ、最初のエラーを返す
+    /// 失敗した場合はワールドを閉じた扱いにしないので、もう一度呼べばやり直せる
+    /// </remarks>
     public void Close()
     {
         if (closed)
@@ -323,12 +340,27 @@ public sealed class MinecraftWorld : IDisposable
             return;
         }
 
+        SpringNbtException? firstError = null;
+
         // 開いている次元をすべて閉じる
+        // 前の呼び出しで閉じ終わった次元のCloseは何もしない
         foreach (Dimension dimension in dimensions.Values)
         {
-            dimension.Close();
+            try
+            {
+                dimension.Close();
+            }
+            catch (SpringNbtException error)
+            {
+                // 残りを閉じてから、最初のエラーを知らせる
+                if (firstError is null)
+                {
+                    firstError = error;
+                }
+            }
         }
 
+        Anvil.RegionFolder.Rethrow(firstError);
         dimensions.Clear();
         closed = true;
     }
@@ -436,7 +468,7 @@ public sealed class LevelData
     /// <summary>
     /// スポーン地点の次元ID
     /// </summary>
-    /// <remarks>26.1より前の<c>level.dat</c>には無いので、<c>UnsupportedFeature</c>になる</remarks>
+    /// <remarks><c>Data.spawn</c>の無い<c>level.dat</c>（1.21.8まで）でだけ、<c>UnsupportedFeature</c>になる</remarks>
     public string SpawnDimension => Layout.SpawnDimension(Data);
 
     /// <summary>

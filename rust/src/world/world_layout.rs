@@ -326,7 +326,7 @@ impl WorldLayout {
         if self.legacy && !data.contains_key("spawn") {
             return Err(Error::new(
                 ErrorCode::UnsupportedFeature,
-                "26.1より前のlevel.datにはスポーン地点の次元が無い",
+                "Data.spawnの無いlevel.dat（1.21.8まで）には、スポーン地点の次元が無い",
             ));
         }
 

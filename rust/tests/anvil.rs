@@ -797,6 +797,69 @@ fn キャッシュ上限が0ならinvalid_argument() {
     }
 }
 
+#[test]
+fn 書き出せないリージョンは残して次に古いリージョンを閉じる() {
+    let work = WorkDir::new("lru-skip");
+    let blocked = work.join("r.0.0.mca");
+    let mut folder =
+        RegionFolder::open_with_limit(&work.path, RegionFileMode::ReadWrite, 3).unwrap();
+
+    // 3つのリージョンを変更してから、いちばん古いものを書けなくする
+    for region in 0..3i32 {
+        folder.write_chunk_nbt(region * 32, 0, &sample_chunk(region * 32, 0)).unwrap();
+    }
+
+    std::fs::create_dir(&blocked).unwrap();
+
+    // 2番目に古いものを閉じて空きを作る
+    folder.write_chunk_nbt(96, 0, &sample_chunk(96, 0)).unwrap();
+    assert_eq!(3, folder.cached_region_count());
+    assert!(work.join("r.1.0.mca").is_file());
+    assert!(!work.join("r.2.0.mca").exists());
+
+    // 閉じられなかったリージョンは最近使った扱いにしないので、書けるようになれば最初に閉じる
+    std::fs::remove_dir(&blocked).unwrap();
+    folder.write_chunk_nbt(128, 0, &sample_chunk(128, 0)).unwrap();
+    assert!(blocked.is_file());
+    assert!(!work.join("r.2.0.mca").exists());
+    assert_eq!(0, read_x_pos(&open_read(&blocked), 0, 0));
+    folder.close().unwrap();
+}
+
+#[test]
+fn どのリージョンも閉じられなければ最初のエラーを返す() {
+    let work = WorkDir::new("lru-stuck");
+    let blocked = [work.join("r.0.0.mca"), work.join("r.1.0.mca")];
+    let mut folder =
+        RegionFolder::open_with_limit(&work.path, RegionFileMode::ReadWrite, 2).unwrap();
+    folder.write_chunk_nbt(0, 0, &sample_chunk(0, 0)).unwrap();
+    folder.write_chunk_nbt(32, 0, &sample_chunk(32, 0)).unwrap();
+
+    // 開いているリージョンをすべて書けなくする
+    for path in &blocked {
+        std::fs::create_dir(path).unwrap();
+    }
+
+    let error = folder.write_chunk_nbt(64, 0, &sample_chunk(64, 0)).unwrap_err();
+    assert_eq!(ErrorCode::Io, error.code());
+    assert!(error.message().ends_with("r.0.0.mca"), "{error}");
+    assert_eq!(2, folder.cached_region_count());
+
+    // 書けるようにすると、残っていた変更も書き出される
+    for path in &blocked {
+        std::fs::remove_dir(path).unwrap();
+    }
+
+    folder.write_chunk_nbt(64, 0, &sample_chunk(64, 0)).unwrap();
+    folder.close().unwrap();
+
+    // 3つのリージョンがすべて書かれている
+    for region in 0..3i32 {
+        let file = open_read(&work.join(&format!("r.{region}.0.mca")));
+        assert_eq!(region * 32, read_x_pos(&file, region * 32, 0));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 書き出しの安全性
 // ---------------------------------------------------------------------------
@@ -1156,6 +1219,53 @@ fn folder_lists_cached_regions_without_files() {
     );
     assert!(!missing.exists());
     folder.close().unwrap();
+}
+
+#[test]
+fn チャンク座標がi32に収まらないチャンクはchunk_positionsに含めない() {
+    let work = WorkDir::new("position-range");
+    let directory = work.join("region");
+    std::fs::create_dir(&directory).unwrap();
+
+    // 対角の2チャンクを持つリージョンを作り、別の座標を表す名前で複製して使う
+    let source = work.join("r.0.0.mca");
+    let mut region = open_write(&source);
+    region.write_chunk(0, 0, &sample_chunk(0, 0), ChunkCompression::Zlib).unwrap();
+    region.write_chunk(31, 31, &sample_chunk(31, 31), ChunkCompression::Zlib).unwrap();
+    region.close().unwrap();
+
+    // insideはチャンク座標がi32の両端に届くリージョン、outsideは境目のすぐ外とファイル名の両端
+    let inside = [RegionPos::new(-67108864, -67108864), RegionPos::new(67108863, 67108863)];
+    let outside = [
+        RegionPos::new(67108864, 0),
+        RegionPos::new(0, 67108864),
+        RegionPos::new(-67108865, 0),
+        RegionPos::new(0, -67108865),
+        RegionPos::new(i32::MAX, 0),
+        RegionPos::new(0, i32::MIN),
+    ];
+
+    // すべての名前で、同じ内容のファイルを置く
+    for position in inside.iter().chain(&outside) {
+        std::fs::copy(&source, directory.join(position.file_name())).unwrap();
+    }
+
+    // 範囲の外のリージョンは、チャンクを1つも返さない
+    for position in outside {
+        let file = open_read(&directory.join(position.file_name()));
+        assert!(file.chunk_positions().unwrap().is_empty(), "{position}");
+    }
+
+    let mut folder = RegionFolder::open(&directory, RegionFileMode::ReadOnly).unwrap();
+    assert_eq!(
+        vec![
+            ChunkPos::new(i32::MIN, i32::MIN),
+            ChunkPos::new(i32::MIN + 31, i32::MIN + 31),
+            ChunkPos::new(i32::MAX - 31, i32::MAX - 31),
+            ChunkPos::new(i32::MAX, i32::MAX),
+        ],
+        folder.chunk_positions().unwrap()
+    );
 }
 
 #[test]

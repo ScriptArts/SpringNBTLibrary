@@ -289,6 +289,7 @@ public final class RegionFile implements AutoCloseable {
 
     /**
      * 存在するチャンクの座標を、ロケーションテーブルの並び順で返す
+     * 座標がintに収まらないチャンクは、どのメソッドでも指せないので含めない
      *
      * @return チャンク座標の一覧
      */
@@ -304,7 +305,15 @@ public final class RegionFile implements AutoCloseable {
 
             int localX = index % 32;
             int localZ = index / 32;
-            result.add(new ChunkPos((regionX * 32) + localX, (regionZ * 32) + localZ));
+            long chunkX = (regionX * 32L) + localX;
+            long chunkZ = (regionZ * 32L) + localZ;
+
+            // ファイル名のリージョン座標の絶対値が大きいと、チャンク座標がintの範囲を超える
+            if (chunkX != (int) chunkX || chunkZ != (int) chunkZ) {
+                continue;
+            }
+
+            result.add(new ChunkPos((int) chunkX, (int) chunkZ));
         }
 
         return result;

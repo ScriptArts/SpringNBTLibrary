@@ -296,7 +296,10 @@ export class RegionFile {
     return this.#sectorCounts[this.#indexOf(chunkX, chunkZ)] > 0;
   }
 
-  /** 存在するチャンクの座標を、ロケーションテーブルの並び順で返す */
+  /**
+   * 存在するチャンクの座標を、ロケーションテーブルの並び順で返す
+   * 座標がi32に収まらないチャンクは、どのメソッドでも指せないので含めない
+   */
   chunkPositions(): ChunkPos[] {
     this.#ensureOpen();
     const result: ChunkPos[] = [];
@@ -309,7 +312,15 @@ export class RegionFile {
 
       const localX = index % 32;
       const localZ = Math.floor(index / 32);
-      result.push(new ChunkPos(this.regionX * 32 + localX, this.regionZ * 32 + localZ));
+      const chunkX = this.regionX * 32 + localX;
+      const chunkZ = this.regionZ * 32 + localZ;
+
+      // ファイル名のリージョン座標の絶対値が大きいと、チャンク座標がi32の範囲を超える
+      if ((chunkX | 0) !== chunkX || (chunkZ | 0) !== chunkZ) {
+        continue;
+      }
+
+      result.push(new ChunkPos(chunkX, chunkZ));
     }
 
     return result;

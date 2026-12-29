@@ -7,7 +7,8 @@
 
 :class:`RegionFile`はファイル全体をメモリへ載せるため、キャッシュには``max_cached_regions``件の上限がある
 上限を超えると、最も長く使われていないものから書き出して閉じる
-書き出せなかったリージョンは閉じずに残し、IOエラーになる
+書き出せなかったリージョンは閉じずに残し、次に古いものを閉じる
+1つも閉じられないときは、最初のエラーになる
 大きなワールドを端から走査してもメモリを使い切らない
 
 このため:meth:`RegionFolder.region`が返した参照は、**別のリージョンへアクセスすると閉じられている場合がある**
@@ -143,14 +144,37 @@ class RegionFolder:
         return opened
 
     def _evict_until_below_limit(self) -> None:
-        """新しく1件開けるよう、上限を下回るまで古いものを閉じる"""
-        # 上限に達している間、いちばん長く使っていないものから閉じる
-        while len(self._cache) >= self.max_cached_regions:
-            position = next(iter(self._cache))
-            # 閉じる前に必ず書き出す
-            # 書き出せなければ例外が出るので、キャッシュに残したままになる
-            self._cache[position].close()
+        """新しく1件開けるよう、上限を下回るまで古いものを閉じる
+
+        書き出せないリージョンは開いたまま変更を持たせ、次に古いものを閉じる
+        並びは変えないので、次に空きを作るときもそのリージョンを先に試す
+
+        :raises SpringNbtError: 閉じられないリージョンがあって上限を下回れない場合（最初のエラー）
+        """
+        first_error = None
+
+        # いちばん長く使っていないものから順に試す
+        # 閉じたものはキャッシュから外すので、並びを写してからたどる
+        for position, file in list(self._cache.items()):
+            # 空きができたら終わる
+            if len(self._cache) < self.max_cached_regions:
+                return
+
+            try:
+                # 閉じる前に必ず書き出す
+                file.close()
+            except SpringNbtError as error:
+                # 次に古いものを試し、空きができなければ最初のエラーを知らせる
+                if first_error is None:
+                    first_error = error
+
+                continue
+
             del self._cache[position]
+
+        # 閉じられないリージョンで上限が埋まっていれば、新しく開けない
+        if first_error is not None and len(self._cache) >= self.max_cached_regions:
+            raise first_error
 
     def has_chunk(self, chunk_x: int, chunk_z: int) -> bool:
         """チャンクが存在するか"""

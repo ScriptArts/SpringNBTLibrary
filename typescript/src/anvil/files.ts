@@ -267,8 +267,12 @@ function inheritOwner(descriptor: number, original: Stats): void {
   }
 }
 
-/** 失敗の後始末として一時ファイルを消す */
-function discard(path: string): void {
+/**
+ * 失敗の後始末として一時ファイルを消す
+ *
+ * @internal
+ */
+export function discard(path: string): void {
   try {
     unlinkSync(path);
   } catch {

@@ -12,7 +12,7 @@ import sys
 import pytest
 
 from spring_nbt_library import ErrorCode, SpringNbtError
-from spring_nbt_library.anvil import RegionFile, RegionFileMode
+from spring_nbt_library.anvil import RegionFile, RegionFileMode, RegionFolder
 from spring_nbt_library.nbt import (
     NamedTag,
     NbtCompound,
@@ -39,6 +39,9 @@ from spring_nbt_library.world import (
 
 INT_MAX = 2147483647
 INT_MIN = -2147483648
+
+#: 次元を取得する順
+DIMENSION_ORDERS = [("overworld", "the_nether"), ("the_nether", "overworld")]
 
 
 def block(text: str) -> BlockState:
@@ -118,14 +121,15 @@ def write_level(directory, data_version: int = 5023, extra=None) -> None:
     write_file(os.path.join(str(directory), "level.dat"), NamedTag("", root))
 
 
-def overworld_region(directory) -> str:
-    """オーバーワールドのregion/のパス"""
-    return os.path.join(str(directory), "dimensions", "minecraft", "overworld", "region")
+def region_directory(directory, dimension: str = "overworld") -> str:
+    """次元のregion/のパス"""
+    return os.path.join(str(directory), "dimensions", "minecraft", dimension, "region")
 
 
-def write_chunk(directory, slot_x: int, slot_z: int, nbt: NbtCompound) -> None:
-    """オーバーワールドの指定の位置へチャンクを書く"""
-    folder = overworld_region(directory)
+def write_chunk(directory, slot_x: int, slot_z: int, nbt: NbtCompound,
+                dimension: str = "overworld") -> None:
+    """次元の指定の位置へチャンクを書く"""
+    folder = region_directory(directory, dimension)
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, "r.%d.%d.mca" % (slot_x >> 5, slot_z >> 5))
 
@@ -133,9 +137,11 @@ def write_chunk(directory, slot_x: int, slot_z: int, nbt: NbtCompound) -> None:
         file.write_chunk(slot_x, slot_z, nbt)
 
 
-def read_slot(directory, slot_x: int, slot_z: int) -> NbtCompound:
-    """オーバーワールドの指定の位置のチャンクを読む"""
-    path = os.path.join(overworld_region(directory), "r.%d.%d.mca" % (slot_x >> 5, slot_z >> 5))
+def read_slot(directory, slot_x: int, slot_z: int,
+              dimension: str = "overworld") -> NbtCompound:
+    """次元の指定の位置のチャンクを読む"""
+    path = os.path.join(region_directory(directory, dimension),
+                        "r.%d.%d.mca" % (slot_x >> 5, slot_z >> 5))
 
     with RegionFile.open(path, RegionFileMode.READ_ONLY) as file:
         return file.read_chunk(slot_x, slot_z)
@@ -147,6 +153,25 @@ def make_world(directory, chunks) -> None:
 
     for chunk_x, chunk_z in chunks:
         write_chunk(directory, chunk_x, chunk_z, chunk_nbt(chunk_x, chunk_z))
+
+
+def dirt_chunk_nbt() -> NbtCompound:
+    """(0, 0)の、ブロックがすべて土のチャンクを作る"""
+    nbt = chunk_nbt(0, 0)
+    block_states = nbt.get_list("sections")[0].get_compound("block_states")
+    block_states.set("palette", string_list("minecraft:dirt"))
+    return nbt
+
+
+def make_two_dimensions(directory) -> None:
+    """(0, 0)のチャンクが、オーバーワールドは石、ネザーは土のワールドを作る"""
+    make_world(directory, [(0, 0)])
+    write_chunk(directory, 0, 0, dirt_chunk_nbt(), "the_nether")
+
+
+def stored_block(directory, x: int, z: int, dimension: str = "overworld") -> BlockState:
+    """ディスクの(0, 0)のチャンクから、Y=0のブロックを読む"""
+    return Chunk.from_nbt(read_slot(directory, 0, 0, dimension)).get_block(x, 0, z)
 
 
 def open_writable(directory) -> MinecraftWorld:
@@ -290,7 +315,7 @@ class TestSaveAndCache:
     """書き戻しとチャンクのキャッシュ
     """
 
-    def test_save_chunkは書いたチャンクをキャッシュに置く(self, tmp_path):
+    def test_from_nbtのチャンクはsave_chunkしてもキャッシュに置かない(self, tmp_path):
         make_world(tmp_path, [(0, 0)])
 
         with open_writable(tmp_path) as world:
@@ -302,14 +327,66 @@ class TestSaveAndCache:
             dimension.save_chunk(other)
 
             assert not other.is_modified
-            assert dimension.chunk(0, 0) is other
+            assert dimension.chunk(0, 0) is not other
             assert dimension.get_block(1, 0, 1) == block("minecraft:dirt")
-            dimension.set_block(2, 0, 2, "minecraft:glass")
+            # 渡したインスタンスをそのあと書き換えても、flushでは書かれない
+            other.set_block(2, 0, 2, "minecraft:glass")
+            dimension.flush()
+            assert other.is_modified
 
-        with MinecraftWorld.open(str(tmp_path)) as world:
+        assert stored_block(tmp_path, 1, 1) == block("minecraft:dirt")
+        assert stored_block(tmp_path, 2, 2) == block("minecraft:stone")
+
+    def test_chunkが返したチャンクはsave_chunkのあとも同じインスタンスで編集を続けられる(self, tmp_path):
+        make_world(tmp_path, [(0, 0)])
+
+        with open_writable(tmp_path) as world:
             dimension = world.dimension("overworld")
+            chunk = dimension.chunk(0, 0)
+            chunk.set_block(1, 0, 1, "minecraft:dirt")
+
+            dimension.save_chunk(chunk)
+
+            assert not chunk.is_modified
+            assert dimension.chunk(0, 0) is chunk
+            chunk.set_block(2, 0, 2, "minecraft:glass")
+
+        assert stored_block(tmp_path, 1, 1) == block("minecraft:dirt")
+        assert stored_block(tmp_path, 2, 2) == block("minecraft:glass")
+
+    def test_キャッシュから外れたチャンクのsave_chunkは変更の印を変えない(self, tmp_path):
+        make_world(tmp_path, [(0, 0)])
+
+        with open_writable(tmp_path) as world:
+            dimension = world.dimension("overworld")
+            old = dimension.chunk(0, 0)
+            # 同じ位置へ別のチャンクを書くと、読んでいたチャンクはキャッシュから外れる
+            dimension.save_chunk(Chunk.from_nbt(chunk_nbt(0, 0)))
+            old.set_block(1, 0, 1, "minecraft:dirt")
+
+            dimension.save_chunk(old)
+
+            assert old.is_modified
+            assert dimension.chunk(0, 0) is not old
             assert dimension.get_block(1, 0, 1) == block("minecraft:dirt")
-            assert dimension.get_block(2, 0, 2) == block("minecraft:glass")
+
+    def test_save_chunkに失敗するとキャッシュも渡したチャンクも変えない(self, tmp_path, monkeypatch):
+        make_world(tmp_path, [(0, 0)])
+
+        def fail(folder, chunk_x, chunk_z, tag):
+            raise SpringNbtError(ErrorCode.IO, "書けない")
+
+        with open_writable(tmp_path) as world:
+            dimension = world.dimension("overworld")
+            cached = dimension.chunk(0, 0)
+            other = Chunk.from_nbt(chunk_nbt(0, 0))
+            other.set_block(1, 0, 1, "minecraft:dirt")
+            monkeypatch.setattr(RegionFolder, "write_chunk", fail)
+
+            assert error_code(lambda: dimension.save_chunk(other)) == ErrorCode.IO
+
+            assert other.is_modified
+            assert dimension.chunk(0, 0) is cached
 
     def test_未保存の変更がある位置へ別のチャンクをsave_chunkするとINVALID_ARGUMENT(self, tmp_path):
         make_world(tmp_path, [(0, 0)])
@@ -367,14 +444,57 @@ class TestSaveAndCache:
             chunk.raw.set_int("xPos", 5)
             dimension.save_chunk(chunk)
 
-            assert dimension.chunk(5, 0) is chunk
-            # 元の位置はディスクから読み直す
+            assert not chunk.is_modified
+            # 書いた位置にも元の位置にも置かないので、どちらもディスクから読み直す
+            assert dimension.chunk(5, 0) is not chunk
             assert dimension.chunk(0, 0) is not chunk
             chunk.set_block(1, 0, 1, "minecraft:dirt")
+            dimension.set_block((5 * 16) + 2, 0, 2, "minecraft:glass")
 
         assert read_slot(tmp_path, 0, 0) == untouched
         saved = Chunk.from_nbt(read_slot(tmp_path, 5, 0))
         assert saved.x == 5
+        assert saved.get_block(1, 0, 1) == block("minecraft:stone")
+        assert saved.get_block(2, 0, 2) == block("minecraft:glass")
+
+    def test_save_chunkのあとは書いた位置を読んだ位置として覚え直す(self, tmp_path):
+        make_world(tmp_path, [])
+        write_chunk(tmp_path, 0, 0, chunk_nbt(7, 0))
+
+        with open_writable(tmp_path) as world:
+            dimension = world.dimension("overworld")
+            chunk = dimension.chunk(0, 0)
+            chunk.raw.set_int("xPos", 0)
+            dimension.save_chunk(chunk)
+            chunk.raw.set_int("xPos", 7)
+            chunk.set_block(1, 0, 1, "minecraft:dirt")
+
+            dimension.save_chunk(chunk)
+
+        saved = Chunk.from_nbt(read_slot(tmp_path, 7, 0))
+        assert saved.get_block(1, 0, 1) == block("minecraft:dirt")
+        # 読んだ位置には、1回目に書いた内容が残る
+        first = Chunk.from_nbt(read_slot(tmp_path, 0, 0))
+        assert first.x == 0
+        assert first.get_block(1, 0, 1) == block("minecraft:stone")
+
+    def test_別の位置へ移したチャンクも書いた位置を読んだ位置として覚え直す(self, tmp_path):
+        make_world(tmp_path, [])
+        write_chunk(tmp_path, 0, 0, chunk_nbt(7, 0))
+        untouched = read_slot(tmp_path, 0, 0)
+
+        with open_writable(tmp_path) as world:
+            dimension = world.dimension("overworld")
+            chunk = dimension.chunk(0, 0)
+            chunk.raw.set_int("xPos", 3)
+            dimension.save_chunk(chunk)
+            chunk.raw.set_int("xPos", 7)
+            chunk.set_block(1, 0, 1, "minecraft:dirt")
+
+            dimension.save_chunk(chunk)
+
+        assert read_slot(tmp_path, 0, 0) == untouched
+        saved = Chunk.from_nbt(read_slot(tmp_path, 7, 0))
         assert saved.get_block(1, 0, 1) == block("minecraft:dirt")
 
     def test_flushに失敗しても変更は残りやり直せば書ける(self, tmp_path):
@@ -402,6 +522,193 @@ class TestSaveAndCache:
             for x, _ in slots:
                 assert dimension.get_block(x * 16, 0, 0) == block("minecraft:dirt"), x
 
+    def test_flushはリージョンごとにまとまる順で書き戻す(self, tmp_path, monkeypatch):
+        slots = [(33, 0), (0, 33), (0, 1), (32, 0), (1, 0), (-1, 0), (0, 0)]
+        make_world(tmp_path, slots)
+        written = []
+        original = RegionFolder.write_chunk
+
+        def record(folder, chunk_x, chunk_z, tag):
+            written.append((chunk_x, chunk_z))
+            original(folder, chunk_x, chunk_z, tag)
+
+        monkeypatch.setattr(RegionFolder, "write_chunk", record)
+
+        with open_writable(tmp_path) as world:
+            dimension = world.dimension("overworld")
+
+            # 順番がばらばらになるように読んで書き換える
+            for x, z in slots:
+                dimension.set_block(x * 16, 0, z * 16, "minecraft:dirt")
+
+            dimension.flush()
+
+        # リージョンのz、x、チャンクのz、xの昇順
+        assert written == [(-1, 0), (0, 0), (1, 0), (0, 1), (32, 0), (33, 0), (0, 33)]
+
+    def test_flushは書けないチャンクがあっても残りを書き戻す(self, tmp_path):
+        make_world(tmp_path, [(1, 0)])
+        # 1.13より前のチャンクは、書き戻そうとすると必ず失敗する
+        write_chunk(tmp_path, 0, 0, chunk_nbt(0, 0, 1400))
+
+        with open_writable(tmp_path) as world:
+            dimension = world.dimension("overworld")
+            old = dimension.chunk(0, 0)
+            old.is_modified = True
+            dimension.set_block(16, 0, 0, "minecraft:dirt")
+
+            assert error_code(dimension.flush) == ErrorCode.UNSUPPORTED_DATA_VERSION
+
+            assert old.is_modified
+            assert not dimension.chunk(1, 0).is_modified
+            saved = Chunk.from_nbt(read_slot(tmp_path, 1, 0))
+            assert saved.get_block(0, 0, 0) == block("minecraft:dirt")
+            old.is_modified = False
+
+    def test_flushは1つのフォルダで失敗しても残りのフォルダを書き出す(self, tmp_path):
+        make_world(tmp_path, [(0, 0)])
+        region = os.path.join(region_directory(tmp_path), "r.0.0.mca")
+
+        with open_writable(tmp_path) as world:
+            dimension = world.dimension("overworld")
+            dimension.set_block(1, 0, 1, "minecraft:dirt")
+            dimension.entity_folder().write_chunk(0, 0, chunk_nbt(0, 0))
+            dimension.poi_folder().write_chunk(0, 0, chunk_nbt(0, 0))
+            # 読み込んだあとでファイルの場所をディレクトリにして、書き出せなくする
+            os.remove(region)
+            os.mkdir(region)
+
+            assert error_code(dimension.flush) == ErrorCode.IO
+
+            assert os.path.isfile(os.path.join(dimension.directory, "entities", "r.0.0.mca"))
+            assert os.path.isfile(os.path.join(dimension.directory, "poi", "r.0.0.mca"))
+            os.rmdir(region)
+
+        assert stored_block(tmp_path, 1, 1) == block("minecraft:dirt")
+
+    def test_closeに失敗した次元は閉じた扱いにせず呼び直せる(self, tmp_path):
+        make_world(tmp_path, [(0, 0)])
+
+        with open_writable(tmp_path) as world:
+
+            with pytest.raises(SpringNbtError) as error:
+                with world.dimension("overworld") as dimension:
+                    dimension.set_block(1, 0, 1, "minecraft:dirt")
+                    regions = dimension.region_folder()
+                    dimension.entity_folder().write_chunk(0, 0, chunk_nbt(0, 0))
+                    # 書き出し先をディレクトリにして、entitiesだけを書き出せなくする
+                    blocked = os.path.join(dimension.directory, "entities", "r.0.0.mca")
+                    os.makedirs(blocked)
+
+            assert error.value.code == ErrorCode.IO
+            # 書き出せたフォルダは閉じている
+            assert regions.cached_region_count == 0
+
+            # 次元は閉じていないので使え、閉じたフォルダは開き直す
+            dimension.set_block(2, 0, 2, "minecraft:glass")
+            assert error_code(dimension.close) == ErrorCode.IO
+            os.rmdir(blocked)
+            dimension.close()
+
+            assert os.path.isfile(blocked)
+            assert error_code(lambda: dimension.chunk(0, 0)) == ErrorCode.INVALID_ARGUMENT
+
+        assert stored_block(tmp_path, 1, 1) == block("minecraft:dirt")
+        assert stored_block(tmp_path, 2, 2) == block("minecraft:glass")
+
+    def test_regionを閉じられなくてもentitiesとpoiは閉じて呼び直せる(self, tmp_path):
+        make_world(tmp_path, [(0, 0)])
+        region = os.path.join(region_directory(tmp_path), "r.0.0.mca")
+
+        with open_writable(tmp_path) as world:
+            dimension = world.dimension("overworld")
+            dimension.set_block(1, 0, 1, "minecraft:dirt")
+            others = [dimension.entity_folder(), dimension.poi_folder()]
+
+            # entities/とpoi/にも変更を持たせる
+            for folder in others:
+                folder.write_chunk(0, 0, chunk_nbt(0, 0))
+
+            # 読み込んだあとでファイルの場所をディレクトリにして、書き出せなくする
+            os.remove(region)
+            os.mkdir(region)
+
+            assert error_code(dimension.close) == ErrorCode.IO
+
+            # entities/とpoi/は閉じている
+            for folder in others:
+                assert folder.cached_region_count == 0
+                assert error_code(folder.flush) == ErrorCode.INVALID_ARGUMENT
+
+            # 閉じ終わったフォルダは手放しているので、呼び直しが成功する
+            os.rmdir(region)
+            dimension.close()
+
+        assert stored_block(tmp_path, 1, 1) == block("minecraft:dirt")
+
+    def test_flushはいちばん古いリージョンが書けなくてもほかをすべて書き出す(self, tmp_path):
+        # 開いておける数より多い10個のリージョンに、チャンクを1つずつ置く
+        slots = [region_x * 32 for region_x in range(10)]
+        make_world(tmp_path, [(x, 0) for x in slots])
+        blocked = os.path.join(region_directory(tmp_path), "r.0.0.mca")
+
+        def stored(x):
+            return Chunk.from_nbt(read_slot(tmp_path, x, 0)).get_block(0, 0, 0)
+
+        with open_writable(tmp_path) as world:
+            dimension = world.dimension("overworld")
+
+            # すべてのリージョンのチャンクを書き換える
+            for x in slots:
+                dimension.set_block(x * 16, 0, 0, "minecraft:dirt")
+
+            # r.0を開いてから書き出せなくする
+            # 書き戻しはr.0から順に進むので、r.0がいちばん古くなる
+            dimension.region_folder().region(0, 0)
+            os.remove(blocked)
+            os.mkdir(blocked)
+
+            assert error_code(dimension.flush) == ErrorCode.IO
+
+            assert dimension.region_folder().cached_region_count <= 8
+
+            # r.0のほかは書かれている
+            for x in slots[1:]:
+                assert stored(x) == block("minecraft:dirt"), x
+
+            os.rmdir(blocked)
+            dimension.flush()
+
+            assert stored(0) == block("minecraft:dirt")
+
+    @pytest.mark.parametrize("order", DIMENSION_ORDERS)
+    def test_1つの次元に書けなくてもほかの次元は書き呼び直せば残りも書く(self, tmp_path, order):
+        make_two_dimensions(tmp_path)
+        region = os.path.join(region_directory(tmp_path), "r.0.0.mca")
+
+        with pytest.raises(SpringNbtError) as error:
+            with open_writable(tmp_path) as world:
+
+                # 指定の順に次元を取得して書き換える
+                for name in order:
+                    world.dimension(name).set_block(1, 0, 1, "minecraft:diamond_block")
+
+                # 読み込んだあとでファイルの場所をディレクトリにして、書き出せなくする
+                os.remove(region)
+                os.mkdir(region)
+
+        assert error.value.code == ErrorCode.IO
+        assert stored_block(tmp_path, 1, 1, "the_nether") == block("minecraft:diamond_block")
+        # ワールドは閉じていないので使える
+        assert world.dimension_ids()
+        assert error_code(world.close) == ErrorCode.IO
+
+        os.rmdir(region)
+        world.close()
+
+        assert stored_block(tmp_path, 1, 1) == block("minecraft:diamond_block")
+        assert error_code(world.dimension_ids) == ErrorCode.INVALID_ARGUMENT
+
     def test_閉じた次元は取り直すと使える(self, tmp_path):
         make_world(tmp_path, [(0, 0)])
 
@@ -412,6 +719,97 @@ class TestSaveAndCache:
             again = world.dimension("overworld")
             assert again is not dimension
             assert again.get_block(0, 0, 0) == block("minecraft:stone")
+
+
+class TestCopyChunk:
+    """chunkが返したチャンクを、別の次元や別のワールドのsave_chunkへ渡す
+    """
+
+    @pytest.mark.parametrize("order", DIMENSION_ORDERS)
+    def test_別の次元へ写したあと写し先を編集すると写し先だけが変わる(self, tmp_path, order):
+        make_two_dimensions(tmp_path)
+
+        with open_writable(tmp_path) as world:
+            # 指定の順に次元を取得する
+            dimensions = {name: world.dimension(name) for name in order}
+            target = dimensions["the_nether"]
+            target.save_chunk(dimensions["overworld"].chunk(0, 0))
+            target.set_block(1, 0, 1, "minecraft:diamond_block")
+
+        assert stored_block(tmp_path, 1, 1) == block("minecraft:stone")
+        assert stored_block(tmp_path, 1, 1, "the_nether") == block("minecraft:diamond_block")
+        assert stored_block(tmp_path, 0, 0, "the_nether") == block("minecraft:stone")
+
+    @pytest.mark.parametrize("order", DIMENSION_ORDERS)
+    def test_別の次元へ写したあと写し元を編集しても写し先は写した時点のまま(self, tmp_path, order):
+        make_two_dimensions(tmp_path)
+
+        with open_writable(tmp_path) as world:
+            # 指定の順に次元を取得する
+            dimensions = {name: world.dimension(name) for name in order}
+            source = dimensions["overworld"]
+            dimensions["the_nether"].save_chunk(source.chunk(0, 0))
+            source.set_block(1, 0, 1, "minecraft:diamond_block")
+
+        assert stored_block(tmp_path, 1, 1) == block("minecraft:diamond_block")
+        assert stored_block(tmp_path, 1, 1, "the_nether") == block("minecraft:stone")
+
+    @pytest.mark.parametrize("first_closed", ["source", "target"])
+    @pytest.mark.parametrize("edited", ["source", "target"])
+    def test_別のワールドへ写したあとの編集は編集した側だけに保存される(
+            self, tmp_path, edited, first_closed):
+        make_world(tmp_path / "source", [(0, 0)])
+        make_world(tmp_path / "target", [])
+        write_chunk(tmp_path / "target", 0, 0, dirt_chunk_nbt())
+        # 写し元と写し先のワールドを開き、それぞれのオーバーワールドを取得する
+        worlds = {name: open_writable(tmp_path / name) for name in ("source", "target")}
+        dimensions = {name: world.dimension("overworld") for name, world in worlds.items()}
+        dimensions["target"].save_chunk(dimensions["source"].chunk(0, 0))
+        dimensions[edited].set_block(1, 0, 1, "minecraft:diamond_block")
+
+        # 指定の側を先に閉じる
+        for name in sorted(worlds, key=lambda name: name != first_closed):
+            worlds[name].close()
+
+        expected = {"source": block("minecraft:stone"), "target": block("minecraft:stone")}
+        expected[edited] = block("minecraft:diamond_block")
+
+        # 編集した側だけが変わっている
+        for name, state in expected.items():
+            assert stored_block(tmp_path / name, 1, 1) == state, name
+
+    @pytest.mark.parametrize("order", DIMENSION_ORDERS)
+    def test_写し元の未保存の変更は写し元と写し先の両方に保存される(self, tmp_path, order):
+        make_two_dimensions(tmp_path)
+
+        with open_writable(tmp_path) as world:
+            # 指定の順に次元を取得する
+            dimensions = {name: world.dimension(name) for name in order}
+            source = dimensions["overworld"]
+            source.set_block(1, 0, 1, "minecraft:diamond_block")
+            chunk = source.chunk(0, 0)
+
+            dimensions["the_nether"].save_chunk(chunk)
+
+            # 写し元の変更の印は残り、写し元のflushで書ける
+            assert chunk.is_modified
+
+        assert stored_block(tmp_path, 1, 1) == block("minecraft:diamond_block")
+        assert stored_block(tmp_path, 1, 1, "the_nether") == block("minecraft:diamond_block")
+
+    def test_別の次元へ位置を変えて写しても写し元は読んだ位置を覚えている(self, tmp_path):
+        make_two_dimensions(tmp_path)
+
+        with open_writable(tmp_path) as world:
+            source = world.dimension("overworld")
+            chunk = source.chunk(0, 0)
+            chunk.raw.set_int("xPos", 5)
+
+            world.dimension("the_nether").save_chunk(chunk)
+
+            # 写し元で同じチャンクを書くと、元の位置のキャッシュから外れる
+            source.save_chunk(chunk)
+            assert source.chunk(0, 0) is not chunk
 
 
 class TestIndependentCopy:
@@ -476,6 +874,81 @@ class TestIndependentCopy:
         duplicate.set_block(1, 2, 3, "minecraft:dirt")
         assert chunk.get_block(1, 2, 3) == block("minecraft:stone")
         assert len(chunk.raw.get_list("block_entities")) == 1
+
+
+class TestSaveLevel:
+    """save_levelに失敗したときの後始末
+    """
+
+    def test_level_dat_oldへ退避できなければlevel_dat_tmpを消す(self, tmp_path):
+        make_world(tmp_path, [(0, 0)])
+        before = (tmp_path / "level.dat").read_bytes()
+        # level.dat_oldの場所をフォルダにして、退避できなくする
+        (tmp_path / "level.dat_old").mkdir()
+
+        with open_writable(tmp_path) as world:
+            assert error_code(world.save_level) == ErrorCode.IO
+
+        assert not (tmp_path / "level.dat.tmp").exists()
+        assert (tmp_path / "level.dat").read_bytes() == before
+
+    def test_内容を書き出せなければlevel_dat_tmpを消す(self, tmp_path, monkeypatch):
+        make_world(tmp_path, [(0, 0)])
+
+        def fail(descriptor):
+            raise OSError("同期できない")
+
+        with open_writable(tmp_path) as world:
+            monkeypatch.setattr(os, "fsync", fail)
+
+            assert error_code(world.save_level) == ErrorCode.IO
+
+        assert not (tmp_path / "level.dat.tmp").exists()
+
+    def test_同じ名前のフォルダは消さない(self, tmp_path):
+        make_world(tmp_path, [(0, 0)])
+        (tmp_path / "level.dat.tmp").mkdir()
+
+        with open_writable(tmp_path) as world:
+            assert error_code(world.save_level) == ErrorCode.IO
+
+        assert (tmp_path / "level.dat.tmp").is_dir()
+
+    def test_開けなかったlevel_dat_tmpは消さない(self, tmp_path):
+        make_world(tmp_path, [(0, 0)])
+        leftover = tmp_path / "level.dat.tmp"
+        leftover.write_bytes(b"keep")
+        leftover.chmod(0o444)
+
+        # rootなどは書き込み禁止が効かないので確かめない
+        if os.access(str(leftover), os.W_OK):
+            pytest.skip("この環境では権限による制限が効かない")
+
+        with open_writable(tmp_path) as world:
+            assert error_code(world.save_level) == ErrorCode.IO
+
+        assert leftover.read_bytes() == b"keep"
+
+    def test_後始末に失敗しても元のエラーを知らせる(self, tmp_path, monkeypatch):
+        make_world(tmp_path, [(0, 0)])
+
+        def fail_replace(source, destination):
+            raise OSError("置き換えられない")
+
+        def fail_remove(path):
+            raise OSError("消せない")
+
+        with open_writable(tmp_path) as world:
+            monkeypatch.setattr(os, "replace", fail_replace)
+            monkeypatch.setattr(os, "remove", fail_remove)
+
+            with pytest.raises(SpringNbtError) as error:
+                world.save_level()
+
+            monkeypatch.undo()
+
+        assert error.value.code == ErrorCode.IO
+        assert str(error.value.__cause__) == "置き換えられない"
 
 
 class TestSessionLock:

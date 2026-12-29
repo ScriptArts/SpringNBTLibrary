@@ -103,7 +103,7 @@ public final class LevelData {
     /**
      * スポーン地点の次元ID
      *
-     * <p>26.1より前の{@code level.dat}には無いので、{@code UNSUPPORTED_FEATURE}になる
+     * <p>{@code Data.spawn}が無い{@code level.dat}（1.21.8まで）でだけ、{@code UNSUPPORTED_FEATURE}になる
      *
      * @return 次元ID
      */

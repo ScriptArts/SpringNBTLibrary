@@ -2760,6 +2760,7 @@ public class WorldTests
 
                 SpringNbtException error = Assert.Throws<SpringNbtException>(() => world.Level.SpawnDimension);
                 Assert.Equal(ErrorCode.UnsupportedFeature, error.Code);
+                Assert.Equal("Data.spawnの無いlevel.dat（1.21.8まで）には、スポーン地点の次元が無い", error.Message);
             });
         }
 

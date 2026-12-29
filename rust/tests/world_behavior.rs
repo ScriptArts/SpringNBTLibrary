@@ -9,8 +9,8 @@ use spring_nbt_library::error::{ErrorCode, Result};
 use spring_nbt_library::nbt::tag::{NbtCompound, NbtList, NbtString, NbtTag, TagType};
 use spring_nbt_library::nbt::{write_file, NamedTag, NbtWriteOptions};
 use spring_nbt_library::world::{
-    BitStorage, BlockState, Chunk, ChunkReadOptions, ChunkWriteOptions, Cuboid, MinecraftWorld,
-    PalettedContainer, VersionMismatchAction, WorldOpenOptions,
+    BitStorage, BlockState, Chunk, ChunkReadOptions, ChunkWriteOptions, Cuboid, Dimension,
+    MinecraftWorld, PalettedContainer, VersionMismatchAction, WorldOpenOptions,
 };
 
 fn block(text: &str) -> BlockState {
@@ -177,6 +177,49 @@ fn list_len(chunk: &Chunk, key: &str) -> usize {
     written(chunk).get_list(key).unwrap().len()
 }
 
+fn dimension_region_path(
+    directory: &Path,
+    dimension_id: &str,
+    slot_x: i32,
+    slot_z: i32,
+) -> PathBuf {
+    let (namespace, name) = dimension_id.split_once(':').unwrap();
+    directory
+        .join("dimensions")
+        .join(namespace)
+        .join(name)
+        .join("region")
+        .join(format!("r.{}.{}.mca", slot_x >> 5, slot_z >> 5))
+}
+
+fn write_dimension_chunk(directory: &Path, dimension_id: &str, slot_x: i32, slot_z: i32) {
+    let path = dimension_region_path(directory, dimension_id, slot_x, slot_z);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut file = RegionFile::open(path, RegionFileMode::ReadWrite).unwrap();
+    file.write_chunk(slot_x, slot_z, &chunk_nbt(slot_x, slot_z), ChunkCompression::Zlib).unwrap();
+    file.close().unwrap();
+}
+
+/// ディスクに書かれているブロックを、ワールドを通さずに読む
+fn block_on_disk(directory: &Path, dimension_id: &str, x: i32, y: i32, z: i32) -> BlockState {
+    let path = dimension_region_path(directory, dimension_id, x >> 4, z >> 4);
+    let file = RegionFile::open(path, RegionFileMode::ReadOnly).unwrap();
+    let chunk = load(file.read_chunk(x >> 4, z >> 4).unwrap().unwrap());
+    chunk.get_block(x & 15, y, z & 15).unwrap().unwrap()
+}
+
+/// 読み込んだあとのリージョンファイルをディレクトリに置き換えて、書き出せなくする
+fn block_region(path: &Path) {
+    std::fs::rename(path, path.with_extension("aside")).unwrap();
+    std::fs::create_dir(path).unwrap();
+}
+
+/// [`block_region`]で置き換えたリージョンファイルを元に戻す
+fn unblock_region(path: &Path) {
+    std::fs::remove_dir(path).unwrap();
+    std::fs::rename(path.with_extension("aside"), path).unwrap();
+}
+
 // ------------------------------------------------------------------
 // ブロックを置き換えたときの付随データ
 // ------------------------------------------------------------------
@@ -329,7 +372,7 @@ fn コンテナを直接書き換えた内容はflushで保存される() {
 // ------------------------------------------------------------------
 
 #[test]
-fn save_chunkは書いたチャンクをキャッシュに置く() {
+fn save_chunkのあとのchunkは書いた内容を返し続きの編集も保存される() {
     let work = make_world("cache", &[(0, 0)]);
 
     {
@@ -351,6 +394,65 @@ fn save_chunkは書いたチャンクをキャッシュに置く() {
     let mut world = open_readonly(&work);
     assert_eq!(block("minecraft:dirt"), block_at(&mut world, 1, 0, 1));
     assert_eq!(block("minecraft:glass"), block_at(&mut world, 2, 0, 2));
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn save_chunkは書いた位置のキャッシュを外し次のchunkはリージョンから読み直す() {
+    let work = make_world("reread", &[(0, 0)]);
+
+    {
+        let mut world = open_writable(&work);
+        let dimension = world.dimension("overworld").unwrap().unwrap();
+
+        // from_nbtで作ったチャンクと、chunkが返したチャンクの複製の両方で確かめる
+        for from_dimension in [false, true] {
+            let mut saved = load(chunk_nbt(0, 0));
+            // 2回目は、キャッシュにある同じ位置のチャンクの複製を書く
+            if from_dimension {
+                saved = dimension.chunk(0, 0).unwrap().unwrap().clone();
+            }
+
+            saved.set_block(1, 0, 1, "minecraft:dirt").unwrap();
+            dimension.save_chunk(&saved).unwrap();
+
+            // 引数は&Chunkなので、渡したチャンクの変更の印は下りない
+            assert!(saved.is_modified());
+
+            // リージョンの内容だけを差し替えると、次のchunkは差し替えた内容を読む
+            let mut replaced = load(chunk_nbt(0, 0));
+            replaced.set_block(1, 0, 1, "minecraft:glass").unwrap();
+            let folder = dimension.region_folder().unwrap().unwrap();
+            folder.write_chunk_nbt(0, 0, &written(&replaced)).unwrap();
+
+            let found = dimension.get_block(1, 0, 1).unwrap();
+            assert_eq!(Some(block("minecraft:glass")), found, "{from_dimension}");
+            assert!(!dimension.chunk(0, 0).unwrap().unwrap().is_modified());
+        }
+
+        world.close().unwrap();
+    }
+
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn save_chunkがリージョンへ書けなければキャッシュを変えない() {
+    let work = make_world("save-failed", &[(0, 0)]);
+
+    {
+        let mut world = open_writable(&work);
+        let dimension = world.dimension("overworld").unwrap().unwrap();
+        let mut chunk = dimension.chunk(0, 0).unwrap().unwrap().clone();
+        chunk.set_block(1, 0, 1, "minecraft:dirt").unwrap();
+        dimension.region_folder().unwrap().unwrap().close().unwrap();
+
+        assert_eq!(ErrorCode::InvalidArgument, code_of(dimension.save_chunk(&chunk)));
+
+        // キャッシュに残っていれば、閉じたフォルダを読まずに返る
+        assert_eq!(Some(block("minecraft:stone")), dimension.get_block(1, 0, 1).unwrap());
+    }
+
     std::fs::remove_dir_all(&work).unwrap();
 }
 
@@ -490,6 +592,448 @@ fn 閉じた次元は取り直すと使える() {
     }
 
     assert_eq!(block("minecraft:stone"), block_at(&mut world, 0, 0, 0));
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+// ------------------------------------------------------------------
+// 別の次元やワールドへの写し
+// ------------------------------------------------------------------
+
+/// オーバーワールドとネザーを持つワールドを作る
+/// 写し元にあたるオーバーワールドには、目印のガラスを置く
+fn make_copy_world(name: &str) -> PathBuf {
+    let work = make_world(name, &[]);
+    write_dimension_chunk(&work, Dimension::THE_NETHER, 0, 0);
+    let mut marked = load(chunk_nbt(0, 0));
+    marked.set_block(5, 0, 5, "minecraft:glass").unwrap();
+    write_chunk(&work, 0, 0, &written(&marked));
+    work
+}
+
+/// overworldのチャンク（0, 0）をthe_netherへ写す
+/// 2つの次元は同時に借りられないので、写し元の複製を取ってから写し先を借りる
+fn copy_to_nether(world: &mut MinecraftWorld) {
+    let overworld = world.dimension("overworld").unwrap().unwrap();
+    let chunk = overworld.chunk(0, 0).unwrap().unwrap().clone();
+    let nether = world.dimension("the_nether").unwrap().unwrap();
+    nether.save_chunk(&chunk).unwrap();
+}
+
+#[test]
+fn 別の次元へ写したあと写し先だけを編集すると写し先だけが変わる() {
+    let work = make_copy_world("copy-destination");
+
+    {
+        let mut world = open_writable(&work);
+        copy_to_nether(&mut world);
+        let nether = world.dimension("the_nether").unwrap().unwrap();
+        nether.set_block(1, 0, 1, "minecraft:dirt").unwrap();
+        world.close().unwrap();
+    }
+
+    let source = Dimension::OVERWORLD;
+    let destination = Dimension::THE_NETHER;
+    assert_eq!(block("minecraft:stone"), block_on_disk(&work, source, 1, 0, 1));
+    assert_eq!(block("minecraft:dirt"), block_on_disk(&work, destination, 1, 0, 1));
+    assert_eq!(block("minecraft:glass"), block_on_disk(&work, destination, 5, 0, 5));
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn 別の次元へ写したあと写し元だけを編集すると写し先は写した時点のまま() {
+    // 次元を取得した順を変えても同じ結果になる
+    for first in [Dimension::OVERWORLD, Dimension::THE_NETHER] {
+        let work = make_copy_world("copy-source");
+
+        {
+            let mut world = open_writable(&work);
+            world.dimension(first).unwrap().unwrap();
+            copy_to_nether(&mut world);
+            let overworld = world.dimension("overworld").unwrap().unwrap();
+            overworld.set_block(1, 0, 1, "minecraft:dirt").unwrap();
+            world.close().unwrap();
+        }
+
+        let source = Dimension::OVERWORLD;
+        let destination = Dimension::THE_NETHER;
+        assert_eq!(block("minecraft:dirt"), block_on_disk(&work, source, 1, 0, 1), "{first}");
+        assert_eq!(block("minecraft:stone"), block_on_disk(&work, destination, 1, 0, 1), "{first}");
+        assert_eq!(block("minecraft:glass"), block_on_disk(&work, destination, 5, 0, 5), "{first}");
+        std::fs::remove_dir_all(&work).unwrap();
+    }
+}
+
+#[test]
+fn 別のワールドへ写したあとはどちらを先に閉じても編集が混ざらない() {
+    // 閉じる順を入れ替えて確かめる
+    for source_first in [true, false] {
+        let source_work = make_copy_world("copy-from");
+        let destination_work = make_world("copy-to", &[(0, 0)]);
+
+        {
+            let mut source = open_writable(&source_work);
+            let mut destination = open_writable(&destination_work);
+            let from = source.dimension("overworld").unwrap().unwrap();
+            let chunk = from.chunk(0, 0).unwrap().unwrap().clone();
+            let to = destination.dimension("overworld").unwrap().unwrap();
+            to.save_chunk(&chunk).unwrap();
+            to.set_block(2, 0, 2, "minecraft:cobblestone").unwrap();
+            from.set_block(1, 0, 1, "minecraft:dirt").unwrap();
+
+            // 指定の順に閉じる
+            if source_first {
+                source.close().unwrap();
+                destination.close().unwrap();
+            } else {
+                destination.close().unwrap();
+                source.close().unwrap();
+            }
+        }
+
+        let id = Dimension::OVERWORLD;
+        assert_eq!(block("minecraft:dirt"), block_on_disk(&source_work, id, 1, 0, 1));
+        assert_eq!(block("minecraft:stone"), block_on_disk(&source_work, id, 2, 0, 2));
+        assert_eq!(block("minecraft:stone"), block_on_disk(&destination_work, id, 1, 0, 1));
+        assert_eq!(block("minecraft:cobblestone"), block_on_disk(&destination_work, id, 2, 0, 2));
+        assert_eq!(block("minecraft:glass"), block_on_disk(&destination_work, id, 5, 0, 5));
+        std::fs::remove_dir_all(&source_work).unwrap();
+        std::fs::remove_dir_all(&destination_work).unwrap();
+    }
+}
+
+#[test]
+fn 未保存の変更があるまま写すと写し元と写し先の両方に保存される() {
+    let work = make_copy_world("copy-unsaved");
+
+    {
+        let mut world = open_writable(&work);
+        let overworld = world.dimension("overworld").unwrap().unwrap();
+        overworld.set_block(1, 0, 1, "minecraft:dirt").unwrap();
+        copy_to_nether(&mut world);
+        world.close().unwrap();
+    }
+
+    assert_eq!(block("minecraft:dirt"), block_on_disk(&work, Dimension::OVERWORLD, 1, 0, 1));
+    assert_eq!(block("minecraft:dirt"), block_on_disk(&work, Dimension::THE_NETHER, 1, 0, 1));
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+// ------------------------------------------------------------------
+// 書き出しに失敗したときのflushとclose
+// ------------------------------------------------------------------
+
+#[test]
+fn flushは1つのチャンクで失敗しても残りをすべて書き戻す() {
+    let slots: Vec<(i32, i32)> = (0..32).map(|x| (x, 0)).collect();
+    let work = make_world("flush-rest", &slots);
+    // 1.13より前のチャンクは、書き戻そうとすると必ず失敗する
+    // 失敗するチャンクはリージョン(-1, 0)に置くので、書き戻す順の先頭になる
+    write_chunk(&work, -8, 0, &chunk_nbt_versioned(-8, 0, 1400));
+
+    {
+        let mut world = open_writable(&work);
+        let dimension = world.dimension("overworld").unwrap().unwrap();
+
+        // 正しいチャンクをすべて書き換える
+        for (x, _) in &slots {
+            dimension.set_block(x * 16, 0, 0, "minecraft:dirt").unwrap();
+        }
+
+        dimension.chunk_mut(-8, 0).unwrap().unwrap().set_is_modified(true);
+        assert_eq!(ErrorCode::UnsupportedDataVersion, code_of(dimension.flush()));
+
+        // 書けたチャンクは印が下り、書けなかったチャンクは印が残る
+        for (x, _) in &slots {
+            assert!(!dimension.chunk(*x, 0).unwrap().unwrap().is_modified(), "{x}");
+        }
+
+        assert!(dimension.chunk(-8, 0).unwrap().unwrap().is_modified());
+
+        // 書けたチャンクは、ディスクにも反映されている
+        for (x, _) in &slots {
+            let found = block_on_disk(&work, Dimension::OVERWORLD, x * 16, 0, 0);
+            assert_eq!(block("minecraft:dirt"), found, "{x}");
+        }
+    }
+
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn flushはリージョンごとにまとめた順に書き戻して最初のエラーを返す() {
+    // リージョンのz、x、チャンクのz、xの順なら、（31, 30）が最初になる
+    // ほかの3つは、別の並べ方をしたときに最初になる位置に置く
+    let failing = [(31, 30, 1400), (0, 31, 1300), (32, 0, 1200), (-32, 32, 1100)];
+    let work = make_world("flush-order", &[]);
+
+    // 1.13より前のチャンクは書き戻しに失敗するので、エラーの文でどれが先かが分かる
+    for (x, z, data_version) in failing {
+        write_chunk(&work, x, z, &chunk_nbt_versioned(x, z, data_version));
+    }
+
+    {
+        let mut world = open_writable(&work);
+        let dimension = world.dimension("overworld").unwrap().unwrap();
+
+        // すべてに変更の印を立てる
+        for (x, z, _) in failing {
+            dimension.chunk_mut(x, z).unwrap().unwrap().set_is_modified(true);
+        }
+
+        let error = dimension.flush().unwrap_err();
+        assert!(error.message().contains("DataVersion 1400のチャンク"), "{error}");
+    }
+
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn flushは地形のリージョンが書けなくてもentitiesとpoiを書き出す() {
+    let work = make_world("flush-folders", &[(0, 0)]);
+    let overworld = overworld_region(&work).parent().unwrap().to_path_buf();
+    let terrain = region_path(&work, 0, 0);
+    let mut extra = NbtCompound::new();
+    extra.set_int("Value", 1);
+
+    {
+        let mut world = open_writable(&work);
+        let dimension = world.dimension("overworld").unwrap().unwrap();
+        dimension.set_block(1, 0, 1, "minecraft:dirt").unwrap();
+        let entities = dimension.entity_folder().unwrap().unwrap();
+        entities.write_chunk_nbt(0, 0, &extra).unwrap();
+        let poi = dimension.poi_folder().unwrap().unwrap();
+        poi.write_chunk_nbt(0, 0, &extra).unwrap();
+        block_region(&terrain);
+
+        assert_eq!(ErrorCode::Io, code_of(dimension.flush()));
+
+        // entitiesとpoiは、closeや破棄を待たず、flushの直後に書かれている
+        for name in ["entities", "poi"] {
+            let path = overworld.join(name).join("r.0.0.mca");
+            let file = RegionFile::open(path, RegionFileMode::ReadOnly).unwrap();
+            assert_eq!(Some(extra.clone()), file.read_chunk(0, 0).unwrap(), "{name}");
+        }
+
+        unblock_region(&terrain);
+    }
+
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn 追い出せないリージョンがあってもflushは残りのリージョンを書き出す() {
+    // 同時に開いておける8件を超える12リージョンに、1つずつチャンクを置く
+    let slots: Vec<(i32, i32)> = (0..12).map(|region| (region * 32, 0)).collect();
+    let work = make_world("flush-evict", &slots);
+    let oldest = region_path(&work, 0, 0);
+
+    {
+        let mut world = open_writable(&work);
+        let dimension = world.dimension("overworld").unwrap().unwrap();
+
+        // 最初に書き戻す(0, 0)は最後に読み、そのリージョンを開いたままにしておく
+        for (x, _) in slots.iter().rev() {
+            dimension.set_block(x * 16, 0, 0, "minecraft:dirt").unwrap();
+        }
+
+        block_region(&oldest);
+        assert_eq!(ErrorCode::Io, code_of(dimension.flush()));
+        assert!(dimension.region_folder().unwrap().unwrap().cached_region_count() <= 8);
+
+        // 書けないリージョンのほかは、すべてディスクに反映されている
+        for (x, _) in &slots[1..] {
+            let found = block_on_disk(&work, Dimension::OVERWORLD, x * 16, 0, 0);
+            assert_eq!(block("minecraft:dirt"), found, "{x}");
+        }
+
+        // 書けるようにして呼び直すと、残りも書かれる
+        unblock_region(&oldest);
+        dimension.flush().unwrap();
+        let found = block_on_disk(&work, Dimension::OVERWORLD, 0, 0, 0);
+        assert_eq!(block("minecraft:dirt"), found);
+    }
+
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn 次元のcloseは失敗しても残りのフォルダを書き出し呼び直せる() {
+    let work = make_world("dimension-close", &[(0, 0)]);
+    let overworld = overworld_region(&work).parent().unwrap().to_path_buf();
+    let terrain = region_path(&work, 0, 0);
+    let mut extra = NbtCompound::new();
+    extra.set_int("Value", 1);
+
+    {
+        let mut world = open_writable(&work);
+        let dimension = world.dimension("overworld").unwrap().unwrap();
+        dimension.set_block(1, 0, 1, "minecraft:dirt").unwrap();
+        let entities = dimension.entity_folder().unwrap().unwrap();
+        entities.write_chunk_nbt(0, 0, &extra).unwrap();
+        let poi = dimension.poi_folder().unwrap().unwrap();
+        poi.write_chunk_nbt(0, 0, &extra).unwrap();
+        block_region(&terrain);
+
+        assert_eq!(ErrorCode::Io, code_of(dimension.close()));
+
+        // 書けるフォルダは書き出されている
+        for name in ["entities", "poi"] {
+            let path = overworld.join(name).join("r.0.0.mca");
+            let file = RegionFile::open(path, RegionFileMode::ReadOnly).unwrap();
+            assert_eq!(Some(extra.clone()), file.read_chunk(0, 0).unwrap(), "{name}");
+        }
+
+        // 閉じ終わったフォルダは手放すので、取り直すとリージョンを1つも開いていないフォルダが返る
+        let entities = dimension.entity_folder().unwrap().unwrap();
+        assert_eq!(0, entities.cached_region_count());
+        assert_eq!(Some(extra.clone()), entities.read_chunk(0, 0).unwrap());
+        let poi = dimension.poi_folder().unwrap().unwrap();
+        assert_eq!(0, poi.cached_region_count());
+        assert_eq!(Some(extra.clone()), poi.read_chunk(0, 0).unwrap());
+
+        // 閉じた扱いになっていないので、続けて編集できる
+        dimension.set_block(2, 0, 2, "minecraft:glass").unwrap();
+        unblock_region(&terrain);
+        dimension.close().unwrap();
+        assert_eq!(ErrorCode::InvalidArgument, code_of(dimension.chunk(0, 0)));
+    }
+
+    assert_eq!(block("minecraft:dirt"), block_on_disk(&work, Dimension::OVERWORLD, 1, 0, 1));
+    assert_eq!(block("minecraft:glass"), block_on_disk(&work, Dimension::OVERWORLD, 2, 0, 2));
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn 書き戻せないチャンクで次元のcloseが失敗したあとも編集して閉じ直せる() {
+    let work = make_world("dimension-retry", &[(0, 0)]);
+    write_chunk(&work, 40, 0, &chunk_nbt_versioned(40, 0, 1400));
+
+    {
+        let mut world = open_writable(&work);
+        let dimension = world.dimension("overworld").unwrap().unwrap();
+        dimension.set_block(1, 0, 1, "minecraft:dirt").unwrap();
+        dimension.chunk_mut(40, 0).unwrap().unwrap().set_is_modified(true);
+        assert_eq!(ErrorCode::UnsupportedDataVersion, code_of(dimension.close()));
+
+        // 地形のフォルダは閉じ終わっているが、次の書き込みで開き直す
+        dimension.set_block(2, 0, 2, "minecraft:glass").unwrap();
+        dimension.chunk_mut(40, 0).unwrap().unwrap().set_is_modified(false);
+        dimension.close().unwrap();
+    }
+
+    assert_eq!(block("minecraft:dirt"), block_on_disk(&work, Dimension::OVERWORLD, 1, 0, 1));
+    assert_eq!(block("minecraft:glass"), block_on_disk(&work, Dimension::OVERWORLD, 2, 0, 2));
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn ワールドのcloseは1つの次元で失敗しても残りの次元を閉じる() {
+    // 次元を閉じる順は決まっていないので、書ける次元を多く用意する
+    let others = [
+        "minecraft:the_nether",
+        "minecraft:the_end",
+        "test:a",
+        "test:b",
+        "test:c",
+        "test:d",
+        "test:e",
+    ];
+    let work = make_world("world-close", &[(0, 0)]);
+    let broken = region_path(&work, 0, 0);
+
+    // ほかの次元にも同じ位置のチャンクを置く
+    for id in others {
+        write_dimension_chunk(&work, id, 0, 0);
+    }
+
+    {
+        let mut world = open_writable(&work);
+
+        // すべての次元を書き換える
+        for id in others.iter().copied().chain([Dimension::OVERWORLD]) {
+            let dimension = world.dimension(id).unwrap().unwrap();
+            dimension.set_block(1, 0, 1, "minecraft:dirt").unwrap();
+        }
+
+        block_region(&broken);
+        assert_eq!(ErrorCode::Io, code_of(world.close()));
+
+        // 書ける次元の変更は、すべて書かれている
+        for id in others {
+            assert_eq!(block("minecraft:dirt"), block_on_disk(&work, id, 1, 0, 1), "{id}");
+        }
+
+        // ワールドは閉じた扱いになっていない
+        assert_eq!(others.len() + 1, world.dimension_ids().unwrap().len());
+
+        unblock_region(&broken);
+        world.close().unwrap();
+        assert_eq!(ErrorCode::InvalidArgument, code_of(world.dimension_ids()));
+    }
+
+    assert_eq!(block("minecraft:dirt"), block_on_disk(&work, Dimension::OVERWORLD, 1, 0, 1));
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+// ------------------------------------------------------------------
+// save_levelの後始末
+// ------------------------------------------------------------------
+
+#[test]
+fn save_levelが置き換えに失敗したら一時ファイルを残さない() {
+    let work = make_world("level-cleanup", &[]);
+    let temporary = work.join("level.dat.tmp");
+    let backup = work.join("level.dat_old");
+    // 退避先をディレクトリにすると、一時ファイルを書いたあとの複製が失敗する
+    std::fs::create_dir(&backup).unwrap();
+
+    {
+        let mut world = open_writable(&work);
+        assert_eq!(ErrorCode::Io, code_of(world.save_level()));
+        assert!(!temporary.exists());
+
+        std::fs::remove_dir(&backup).unwrap();
+        world.save_level().unwrap();
+        assert!(backup.is_file());
+        assert!(!temporary.exists());
+    }
+
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn save_levelは同じ名前のディレクトリを消さない() {
+    let work = make_world("level-tmp-directory", &[]);
+    let temporary = work.join("level.dat.tmp");
+    std::fs::create_dir(&temporary).unwrap();
+
+    {
+        let mut world = open_writable(&work);
+        assert_eq!(ErrorCode::Io, code_of(world.save_level()));
+        assert!(temporary.is_dir());
+    }
+
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn save_levelは書き込めずに残っていた一時ファイルを消さない() {
+    let work = make_world("level-tmp-readonly", &[]);
+    let temporary = work.join("level.dat.tmp");
+    std::fs::write(&temporary, b"keep").unwrap();
+    let original = std::fs::metadata(&temporary).unwrap().permissions();
+    let mut read_only = original.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&temporary, read_only).unwrap();
+
+    // 権限による制限が効かない環境では確かめられない
+    if std::fs::OpenOptions::new().write(true).open(&temporary).is_err() {
+        let mut world = open_writable(&work);
+        assert_eq!(ErrorCode::Io, code_of(world.save_level()));
+        assert_eq!(b"keep".to_vec(), std::fs::read(&temporary).unwrap());
+    }
+
+    std::fs::set_permissions(&temporary, original).unwrap();
     std::fs::remove_dir_all(&work).unwrap();
 }
 

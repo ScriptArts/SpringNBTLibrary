@@ -8,11 +8,13 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assumptions.assumeFalse;
 
 import io.github.scriptarts.springnbt.ErrorCode;
 import io.github.scriptarts.springnbt.SpringNbtException;
 import io.github.scriptarts.springnbt.anvil.RegionFile;
 import io.github.scriptarts.springnbt.anvil.RegionFileMode;
+import io.github.scriptarts.springnbt.anvil.RegionFolder;
 import io.github.scriptarts.springnbt.nbt.NamedTag;
 import io.github.scriptarts.springnbt.nbt.NbtCompound;
 import io.github.scriptarts.springnbt.nbt.NbtFloat;
@@ -32,6 +34,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -42,6 +45,7 @@ import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * ワールドとチャンクの、データを失わないための振る舞い
@@ -122,6 +126,10 @@ class WorldBehaviorTest {
     }
 
     private void writeLevel(int dataVersion, Map<String, NbtTag> extra) throws IOException {
+        writeLevel(work, dataVersion, extra);
+    }
+
+    private static void writeLevel(Path directory, int dataVersion, Map<String, NbtTag> extra) throws IOException {
         NbtCompound data = new NbtCompound();
         data.setInt("DataVersion", dataVersion);
 
@@ -132,7 +140,7 @@ class WorldBehaviorTest {
 
         NbtCompound root = new NbtCompound();
         root.set("Data", data);
-        NbtIo.writeFile(work.resolve("level.dat"), new NamedTag("", root), null);
+        NbtIo.writeFile(directory.resolve("level.dat"), new NamedTag("", root), null);
     }
 
     private Path overworldRegion() {
@@ -167,10 +175,72 @@ class WorldBehaviorTest {
     }
 
     private MinecraftWorld openWritable() {
+        return openWritable(work);
+    }
+
+    private static MinecraftWorld openWritable(Path directory) {
         WorldOpenOptions options = new WorldOpenOptions()
                 .setWritable(true)
                 .setChunkRead(new ChunkReadOptions().setOnVersionMismatch(VersionMismatchAction.IGNORE));
-        return MinecraftWorld.open(work, options);
+        return MinecraftWorld.open(directory, options);
+    }
+
+    private static Path dimensionRegion(Path world, String dimension) {
+        return world.resolve("dimensions/minecraft/" + dimension + "/region/r.0.0.mca");
+    }
+
+    /** 指定の次元に、1種類のブロックで埋めたチャンク(0, 0)を置く */
+    private static void writeDimensionChunk(Path world, String dimension, String fill) throws IOException {
+        NbtCompound nbt = chunkNbt(0, 0);
+        firstOf(nbt.getList("sections")).getCompound("block_states").set("palette", stringList(fill));
+        Path path = dimensionRegion(world, dimension);
+        Files.createDirectories(path.getParent());
+
+        try (RegionFile file = RegionFile.open(path, RegionFileMode.READ_WRITE)) {
+            file.writeChunk(0, 0, nbt);
+        }
+    }
+
+    /** overworldが石、the_netherがネザーラックのチャンク(0, 0)を持つワールドを作る */
+    private Path makeCopyWorld(String folder) throws IOException {
+        Path world = work.resolve(folder);
+        Files.createDirectories(world);
+        writeLevel(world, 5023, Map.of());
+        writeDimensionChunk(world, "overworld", "minecraft:stone");
+        writeDimensionChunk(world, "the_nether", "minecraft:netherrack");
+        return world;
+    }
+
+    /** ディスクに書かれたチャンク(0, 0)のブロック(x, 0, 0) */
+    private static BlockState stored(Path world, String dimension, int x) {
+        try (RegionFile file = RegionFile.open(dimensionRegion(world, dimension), RegionFileMode.READ_ONLY)) {
+            return Chunk.fromNbt(file.readChunk(0, 0), null).getBlock(x, 0, 0);
+        }
+    }
+
+    /** 写し元と写し先を、指定の順に閉じる */
+    private static void closeInOrder(boolean sourceFirst, Runnable closeSource, Runnable closeTarget) {
+        // 先に閉じた側の書き出しが、あとで閉じる側に影響しないことを両方の順で確かめる
+        if (sourceFirst) {
+            closeSource.run();
+            closeTarget.run();
+        } else {
+            closeTarget.run();
+            closeSource.run();
+        }
+    }
+
+    /**
+     * ファイルを読み取り専用にする
+     * 権限が効かない環境（rootなど）ではテストを飛ばす
+     */
+    private static void makeReadOnly(Path path) throws IOException {
+        Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("r--r--r--"));
+        assumeFalse(Files.isWritable(path), "この環境では権限による制限が効かない");
+    }
+
+    private static void makeWritable(Path path) throws IOException {
+        Files.setPosixFilePermissions(path, PosixFilePermissions.fromString("rw-r--r--"));
     }
 
     private static ErrorCode codeOf(Executable action) {
@@ -312,20 +382,22 @@ class WorldBehaviorTest {
     // ------------------------------------------------------------------
 
     @Test
-    void save_chunkは書いたチャンクをキャッシュに置く() throws IOException {
+    void save_chunkで別のチャンクを書くとキャッシュを外して読み直す() throws IOException {
         makeWorld(new int[] {0, 0});
 
         try (MinecraftWorld world = openWritable()) {
             Dimension dimension = world.dimension("overworld");
-            assertEquals(block("minecraft:stone"), dimension.getBlock(1, 0, 1));
+            Chunk cached = dimension.chunk(0, 0);
             Chunk other = Chunk.fromNbt(dimension.regionFolder().readChunk(0, 0), null);
             other.setBlock(1, 0, 1, "minecraft:dirt");
 
             dimension.saveChunk(other);
 
             assertFalse(other.isModified());
-            assertSame(other, dimension.chunk(0, 0));
-            assertEquals(block("minecraft:dirt"), dimension.getBlock(1, 0, 1));
+            Chunk reread = dimension.chunk(0, 0);
+            assertNotSame(cached, reread);
+            assertNotSame(other, reread);
+            assertEquals(block("minecraft:dirt"), reread.getBlock(1, 0, 1));
             dimension.setBlock(2, 0, 2, "minecraft:glass");
         }
 
@@ -333,6 +405,72 @@ class WorldBehaviorTest {
             Dimension dimension = world.dimension("overworld");
             assertEquals(block("minecraft:dirt"), dimension.getBlock(1, 0, 1));
             assertEquals(block("minecraft:glass"), dimension.getBlock(2, 0, 2));
+        }
+    }
+
+    @Test
+    void from_nbtで作ったチャンクはsave_chunkのあとキャッシュに置かない() throws IOException {
+        makeWorld(new int[] {0, 0});
+        Chunk made = Chunk.fromNbt(chunkNbt(0, 0), null);
+        made.setBlock(1, 0, 1, "minecraft:dirt");
+
+        try (MinecraftWorld world = openWritable()) {
+            Dimension dimension = world.dimension("overworld");
+            dimension.saveChunk(made);
+
+            assertFalse(made.isModified());
+            Chunk reread = dimension.chunk(0, 0);
+            assertNotSame(made, reread);
+            assertEquals(block("minecraft:dirt"), reread.getBlock(1, 0, 1));
+
+            // 渡したインスタンスを書き換えても、flushでは書かれない
+            made.setBlock(2, 0, 2, "minecraft:glass");
+            dimension.flush();
+        }
+
+        Chunk saved = Chunk.fromNbt(readSlot(0, 0), null);
+        assertEquals(block("minecraft:dirt"), saved.getBlock(1, 0, 1));
+        assertEquals(block("minecraft:stone"), saved.getBlock(2, 0, 2));
+    }
+
+    @Test
+    void その次元が読んだチャンクはsave_chunkのあともキャッシュに残る() throws IOException {
+        makeWorld(new int[] {0, 0});
+
+        try (MinecraftWorld world = openWritable()) {
+            Dimension dimension = world.dimension("overworld");
+            Chunk chunk = dimension.chunk(0, 0);
+            chunk.setBlock(1, 0, 1, "minecraft:dirt");
+
+            dimension.saveChunk(chunk);
+
+            assertFalse(chunk.isModified());
+            assertSame(chunk, dimension.chunk(0, 0));
+            chunk.setBlock(2, 0, 2, "minecraft:glass");
+            dimension.flush();
+
+            Chunk saved = Chunk.fromNbt(readSlot(0, 0), null);
+            assertEquals(block("minecraft:dirt"), saved.getBlock(1, 0, 1));
+            assertEquals(block("minecraft:glass"), saved.getBlock(2, 0, 2));
+        }
+    }
+
+    @Test
+    void キャッシュから外れたチャンクのsave_chunkは変更の印を下ろさない() throws IOException {
+        makeWorld(new int[] {0, 0});
+
+        try (MinecraftWorld world = openWritable()) {
+            Dimension dimension = world.dimension("overworld");
+            Chunk stale = dimension.chunk(0, 0);
+            // 別のチャンクを書くと、読んだチャンクはキャッシュから外れる
+            dimension.saveChunk(Chunk.fromNbt(chunkNbt(0, 0), null));
+            stale.setBlock(1, 0, 1, "minecraft:dirt");
+
+            dimension.saveChunk(stale);
+
+            assertTrue(stale.isModified());
+            assertNotSame(stale, dimension.chunk(0, 0));
+            assertEquals(block("minecraft:dirt"), dimension.getBlock(1, 0, 1));
         }
     }
 
@@ -398,19 +536,64 @@ class WorldBehaviorTest {
         try (MinecraftWorld world = openWritable()) {
             Dimension dimension = world.dimension("overworld");
             Chunk chunk = dimension.chunk(0, 0);
+            chunk.setBlock(1, 0, 1, "minecraft:dirt");
             chunk.raw().setInt("xPos", 5);
             dimension.saveChunk(chunk);
 
-            assertSame(chunk, dimension.chunk(5, 0));
-            // 元の位置はディスクから読み直す
+            assertFalse(chunk.isModified());
+            // 元の位置も書いた位置も、ディスクから読み直す
+            assertNotSame(chunk, dimension.chunk(5, 0));
             assertNotSame(chunk, dimension.chunk(0, 0));
-            chunk.setBlock(1, 0, 1, "minecraft:dirt");
         }
 
         assertEquals(untouched, readSlot(0, 0));
         Chunk saved = Chunk.fromNbt(readSlot(5, 0), null);
         assertEquals(5, saved.x());
         assertEquals(block("minecraft:dirt"), saved.getBlock(1, 0, 1));
+    }
+
+    @Test
+    void キャッシュに残したチャンクは書いた位置を読んだ位置として覚え直す() throws IOException {
+        writeLevel(5023, Map.of());
+        // 位置(0, 0)に、xPosが食い違うチャンクを置く
+        writeChunk(0, 0, chunkNbt(7, 0));
+
+        try (MinecraftWorld world = openWritable()) {
+            Dimension dimension = world.dimension("overworld");
+            Chunk chunk = dimension.chunk(0, 0);
+            chunk.raw().setInt("xPos", 0);
+            dimension.saveChunk(chunk);
+
+            // 覚え直した値と比べるので、もう一度xPosを7にすると書き換えとみなす
+            chunk.raw().setInt("xPos", 7);
+            chunk.setBlock(1, 0, 1, "minecraft:dirt");
+            dimension.saveChunk(chunk);
+        }
+
+        assertEquals(block("minecraft:dirt"), Chunk.fromNbt(readSlot(7, 0), null).getBlock(1, 0, 1));
+        assertEquals(block("minecraft:stone"), Chunk.fromNbt(readSlot(0, 0), null).getBlock(1, 0, 1));
+    }
+
+    @Test
+    void 別の位置へ移したチャンクは書いた位置を読んだ位置として覚え直す() throws IOException {
+        writeLevel(5023, Map.of());
+        writeChunk(0, 0, chunkNbt(7, 0));
+        NbtCompound untouched = readSlot(0, 0);
+
+        try (MinecraftWorld world = openWritable()) {
+            Dimension dimension = world.dimension("overworld");
+            Chunk chunk = dimension.chunk(0, 0);
+            chunk.raw().setInt("xPos", 3);
+            dimension.saveChunk(chunk);
+
+            chunk.raw().setInt("xPos", 7);
+            chunk.setBlock(1, 0, 1, "minecraft:dirt");
+            dimension.saveChunk(chunk);
+        }
+
+        assertEquals(untouched, readSlot(0, 0));
+        assertEquals(block("minecraft:stone"), Chunk.fromNbt(readSlot(3, 0), null).getBlock(1, 0, 1));
+        assertEquals(block("minecraft:dirt"), Chunk.fromNbt(readSlot(7, 0), null).getBlock(1, 0, 1));
     }
 
     @Test
@@ -448,6 +631,313 @@ class WorldBehaviorTest {
             for (int x = 0; x < 32; x++) {
                 assertEquals(block("minecraft:dirt"), dimension.getBlock(x * 16, 0, 0));
             }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 別の次元やワールドへの写し
+    // ------------------------------------------------------------------
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void 別の次元へ写したあと写し先だけを編集すると写し元は変わらない(boolean sourceFirst) throws IOException {
+        Path path = makeCopyWorld("world");
+
+        try (MinecraftWorld world = openWritable(path)) {
+            Dimension source = world.dimension("overworld");
+            Dimension target = world.dimension("the_nether");
+            target.saveChunk(source.chunk(0, 0));
+            target.setBlock(0, 0, 0, "minecraft:diamond_block");
+            closeInOrder(sourceFirst, source::close, target::close);
+        }
+
+        assertEquals(block("minecraft:stone"), stored(path, "overworld", 0));
+        assertEquals(block("minecraft:diamond_block"), stored(path, "the_nether", 0));
+        assertEquals(block("minecraft:stone"), stored(path, "the_nether", 1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void 別の次元へ写したあと写し元だけを編集すると写し先は変わらない(boolean sourceFirst) throws IOException {
+        Path path = makeCopyWorld("world");
+
+        try (MinecraftWorld world = openWritable(path)) {
+            Dimension source;
+            Dimension target;
+            // 次元を取得する順を入れ替える
+            if (sourceFirst) {
+                source = world.dimension("overworld");
+                target = world.dimension("the_nether");
+            } else {
+                target = world.dimension("the_nether");
+                source = world.dimension("overworld");
+            }
+
+            target.saveChunk(source.chunk(0, 0));
+            source.setBlock(0, 0, 0, "minecraft:diamond_block");
+            closeInOrder(sourceFirst, source::close, target::close);
+        }
+
+        assertEquals(block("minecraft:diamond_block"), stored(path, "overworld", 0));
+        assertEquals(block("minecraft:stone"), stored(path, "the_nether", 0));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    void 別のワールドへ写したチャンクは写し元と切り離される(boolean sourceFirst, boolean editSource) throws IOException {
+        Path sourcePath = makeCopyWorld("source");
+        Path targetPath = makeCopyWorld("target");
+        writeDimensionChunk(targetPath, "overworld", "minecraft:netherrack");
+
+        try (MinecraftWorld source = openWritable(sourcePath);
+                MinecraftWorld target = openWritable(targetPath)) {
+            Dimension from = source.dimension("overworld");
+            Dimension to = target.dimension("overworld");
+            to.saveChunk(from.chunk(0, 0));
+
+            // 写し元か写し先の片方だけを編集する
+            if (editSource) {
+                from.setBlock(0, 0, 0, "minecraft:diamond_block");
+            } else {
+                to.setBlock(0, 0, 0, "minecraft:diamond_block");
+            }
+
+            closeInOrder(sourceFirst, source::close, target::close);
+        }
+
+        BlockState expectedSource = block("minecraft:stone");
+        BlockState expectedTarget = block("minecraft:diamond_block");
+        // 編集した側だけが変わる
+        if (editSource) {
+            expectedSource = block("minecraft:diamond_block");
+            expectedTarget = block("minecraft:stone");
+        }
+
+        assertEquals(expectedSource, stored(sourcePath, "overworld", 0));
+        assertEquals(expectedTarget, stored(targetPath, "overworld", 0));
+    }
+
+    @Test
+    void 未保存の変更があるまま写すと写し元と写し先の両方に保存される() throws IOException {
+        Path path = makeCopyWorld("world");
+
+        try (MinecraftWorld world = openWritable(path)) {
+            Dimension source = world.dimension("overworld");
+            source.setBlock(0, 0, 0, "minecraft:diamond_block");
+            Chunk chunk = source.chunk(0, 0);
+
+            world.dimension("the_nether").saveChunk(chunk);
+
+            // 写し元のflushで書けるように、変更の印は残る
+            assertTrue(chunk.isModified());
+        }
+
+        assertEquals(block("minecraft:diamond_block"), stored(path, "overworld", 0));
+        assertEquals(block("minecraft:diamond_block"), stored(path, "the_nether", 0));
+    }
+
+    // ------------------------------------------------------------------
+    // 書けないときの書き出しと閉じる処理
+    // ------------------------------------------------------------------
+
+    @Test
+    void flushはリージョンの順に書き戻し失敗しても残りをすべて試す() throws IOException {
+        writeLevel(5023, Map.of());
+        // 1.13より前のチャンクは書き戻せないので、DataVersionを変えて処理の順を見分ける
+        // リージョンのz、x、チャンクのz、xの昇順に並べている
+        int[][] broken = {{-1, 0, 1399}, {1, 0, 1400}, {0, 1, 1401}, {33, 0, 1402}, {0, 32, 1403}};
+
+        // 書き戻せないチャンクを置く
+        for (int[] slot : broken) {
+            writeChunk(slot[0], slot[1], chunkNbt(slot[0], slot[1], slot[2]));
+        }
+
+        // 順番が最後になる位置には、書けるチャンクを置く
+        writeChunk(2, 40, chunkNbt(2, 40));
+
+        try (MinecraftWorld world = openWritable()) {
+            Dimension dimension = world.dimension("overworld");
+            List<Chunk> failing = new ArrayList<>();
+
+            // 書き戻せないチャンクに変更の印を立てる
+            for (int[] slot : broken) {
+                Chunk chunk = dimension.chunk(slot[0], slot[1]);
+                chunk.setIsModified(true);
+                failing.add(chunk);
+            }
+
+            dimension.setBlock(2 * 16, 0, 40 * 16, "minecraft:dirt");
+
+            SpringNbtException error = assertThrows(SpringNbtException.class, dimension::flush);
+
+            assertEquals(ErrorCode.UNSUPPORTED_DATA_VERSION, error.code());
+            List<Throwable> errors = new ArrayList<>();
+            errors.add(error);
+            errors.addAll(List.of(error.getSuppressed()));
+            assertEquals(broken.length, errors.size());
+
+            // 最初のエラーと添えられたエラーは、処理した順に並ぶ
+            for (int index = 0; index < broken.length; index++) {
+                String message = errors.get(index).getMessage();
+                assertTrue(message.contains("DataVersion " + broken[index][2] + "の"), message);
+            }
+
+            assertEquals(block("minecraft:dirt"),
+                    Chunk.fromNbt(readSlot(2, 40), null).getBlock(0, 0, 0));
+
+            // 書けなかったチャンクの印は残る
+            // 印を下ろせば閉じられる
+            for (Chunk chunk : failing) {
+                assertTrue(chunk.isModified());
+                chunk.setIsModified(false);
+            }
+        }
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void 書けないフォルダがあっても残りを書き次元のcloseをやり直せる() throws IOException {
+        makeWorld(new int[] {0, 0});
+        Path region = regionPath(0, 0);
+        Path entityFile = work.resolve("dimensions/minecraft/overworld/entities/r.0.0.mca");
+
+        try (MinecraftWorld world = openWritable()) {
+            Dimension dimension = world.dimension("overworld");
+            dimension.setBlock(1, 0, 1, "minecraft:dirt");
+            dimension.entityFolder().writeChunk(0, 0, chunkNbt(0, 0));
+            makeReadOnly(region);
+
+            assertEquals(ErrorCode.IO, codeOf(dimension::close));
+            assertTrue(Files.exists(entityFile));
+            // 閉じた扱いにならず、閉じ終わったフォルダは開き直して使える
+            assertEquals(chunkNbt(0, 0), dimension.entityFolder().readChunk(0, 0));
+
+            makeWritable(region);
+            dimension.close();
+            assertEquals(ErrorCode.INVALID_ARGUMENT, codeOf(() -> dimension.chunk(0, 0)));
+        }
+
+        assertEquals(block("minecraft:dirt"), Chunk.fromNbt(readSlot(0, 0), null).getBlock(1, 0, 1));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"overworld", "the_nether"})
+    @DisabledOnOs(OS.WINDOWS)
+    void 一つの次元に書けなくてもほかの次元は書きcloseをやり直せる(String broken) throws IOException {
+        Path path = makeCopyWorld("world");
+        String other = "overworld";
+        // 壊す次元ではない方を、書ける次元にする
+        if (broken.equals("overworld")) {
+            other = "the_nether";
+        }
+
+        MinecraftWorld world = openWritable(path);
+        world.dimension("overworld").setBlock(0, 0, 0, "minecraft:diamond_block");
+        world.dimension("the_nether").setBlock(0, 0, 0, "minecraft:diamond_block");
+        makeReadOnly(dimensionRegion(path, broken));
+
+        assertEquals(ErrorCode.IO, codeOf(world::close));
+        assertEquals(block("minecraft:diamond_block"), stored(path, other, 0));
+        // 閉じた扱いにならないので、ワールドはまだ使える
+        assertEquals(2, world.dimensionIds().size());
+
+        makeWritable(dimensionRegion(path, broken));
+        world.close();
+
+        assertEquals(block("minecraft:diamond_block"), stored(path, broken, 0));
+        assertEquals(ErrorCode.INVALID_ARGUMENT, codeOf(world::dimensionIds));
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void regionに書けなくてもflushはentitiesとpoiを書き出す() throws IOException {
+        makeWorld(new int[] {0, 0});
+        Path region = regionPath(0, 0);
+        Path overworld = work.resolve("dimensions/minecraft/overworld");
+
+        try (MinecraftWorld world = openWritable()) {
+            Dimension dimension = world.dimension("overworld");
+            dimension.setBlock(1, 0, 1, "minecraft:dirt");
+            dimension.entityFolder().writeChunk(0, 0, chunkNbt(0, 0));
+            dimension.poiFolder().writeChunk(0, 0, chunkNbt(0, 0));
+            makeReadOnly(region);
+
+            assertEquals(ErrorCode.IO, codeOf(dimension::flush));
+            // closeはフォルダを閉じるときにも書き出すので、呼ぶ前に確かめる
+            assertTrue(Files.exists(overworld.resolve("entities/r.0.0.mca")));
+            assertTrue(Files.exists(overworld.resolve("poi/r.0.0.mca")));
+            makeWritable(region);
+        }
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void regionを閉じられなくてもcloseはentitiesとpoiを閉じる() throws IOException {
+        makeWorld(new int[] {0, 0});
+        Path region = regionPath(0, 0);
+
+        try (MinecraftWorld world = openWritable()) {
+            Dimension dimension = world.dimension("overworld");
+            dimension.setBlock(1, 0, 1, "minecraft:dirt");
+            RegionFolder regions = dimension.regionFolder();
+            RegionFolder entities = dimension.entityFolder();
+            RegionFolder poi = dimension.poiFolder();
+            entities.writeChunk(0, 0, chunkNbt(0, 0));
+            poi.writeChunk(0, 0, chunkNbt(0, 0));
+            makeReadOnly(region);
+
+            assertEquals(ErrorCode.IO, codeOf(dimension::close));
+            assertEquals(ErrorCode.INVALID_ARGUMENT, codeOf(() -> entities.readChunk(0, 0)));
+            assertEquals(ErrorCode.INVALID_ARGUMENT, codeOf(() -> poi.readChunk(0, 0)));
+            // 閉じられなかったフォルダは同じものを返し、閉じ終わったフォルダは開き直す
+            assertSame(regions, dimension.regionFolder());
+            assertNotSame(entities, dimension.entityFolder());
+            assertNotSame(poi, dimension.poiFolder());
+
+            makeWritable(region);
+            dimension.close();
+            assertEquals(ErrorCode.INVALID_ARGUMENT, codeOf(() -> regions.readChunk(0, 0)));
+        }
+
+        assertEquals(block("minecraft:dirt"), Chunk.fromNbt(readSlot(0, 0), null).getBlock(1, 0, 1));
+    }
+
+    @Test
+    @DisabledOnOs(OS.WINDOWS)
+    void 上限を超える数のリージョンは一つに書けなくてもほかをすべて書く() throws IOException {
+        writeLevel(5023, Map.of());
+        int count = RegionFolder.DEFAULT_MAX_CACHED_REGIONS + 4;
+
+        // リージョンごとに1つずつチャンクを置く
+        for (int region = 0; region < count; region++) {
+            writeChunk(region * 32, 0, chunkNbt(region * 32, 0));
+        }
+
+        // 書き戻す順がいちばん早いリージョンを書けなくする
+        Path blocked = regionPath(0, 0);
+        makeReadOnly(blocked);
+
+        try (MinecraftWorld world = openWritable()) {
+            Dimension dimension = world.dimension("overworld");
+
+            // すべてのリージョンのチャンクを書き換える
+            for (int region = 0; region < count; region++) {
+                dimension.setBlock(region * 512, 0, 0, "minecraft:dirt");
+            }
+
+            SpringNbtException error = assertThrows(SpringNbtException.class, dimension::flush);
+            assertEquals(ErrorCode.IO, error.code());
+            assertEquals(0, error.getSuppressed().length);
+
+            // 書けないリージョンのほかは、すべて書かれている
+            for (int region = 1; region < count; region++) {
+                Chunk saved = Chunk.fromNbt(readSlot(region * 32, 0), null);
+                assertEquals(block("minecraft:dirt"), saved.getBlock(0, 0, 0), "リージョン" + region);
+            }
+
+            makeWritable(blocked);
+            dimension.flush();
+            assertEquals(block("minecraft:dirt"), Chunk.fromNbt(readSlot(0, 0), null).getBlock(0, 0, 0));
         }
     }
 
@@ -603,6 +1093,35 @@ class WorldBehaviorTest {
             assertArrayEquals(new int[] {467, 4, -120}, world.level().spawnPos());
             assertEquals("minecraft:the_end", world.level().spawnDimension());
         }
+    }
+
+    @Test
+    void save_levelに失敗したら一時ファイルを残さない() throws IOException {
+        writeLevel(5023, Map.of());
+        // level.dat_oldが空でないフォルダだと、退避に失敗する
+        Path backup = work.resolve("level.dat_old");
+        Files.createDirectory(backup);
+        Files.writeString(backup.resolve("keep"), "keep");
+
+        try (MinecraftWorld world = openWritable()) {
+            assertEquals(ErrorCode.IO, codeOf(world::saveLevel));
+        }
+
+        assertFalse(Files.exists(work.resolve("level.dat.tmp")));
+    }
+
+    @Test
+    void save_levelは自分で作っていないlevel_dat_tmpを消さない() throws IOException {
+        writeLevel(5023, Map.of());
+        // 同じ名前のフォルダがあると、一時ファイルを作れない
+        Path temporary = work.resolve("level.dat.tmp");
+        Files.createDirectory(temporary);
+
+        try (MinecraftWorld world = openWritable()) {
+            assertEquals(ErrorCode.IO, codeOf(world::saveLevel));
+        }
+
+        assertTrue(Files.isDirectory(temporary));
     }
 
     @Test

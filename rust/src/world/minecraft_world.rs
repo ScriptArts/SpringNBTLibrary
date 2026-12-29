@@ -97,7 +97,7 @@ impl LevelData {
 
     /// スポーン地点の次元ID
     ///
-    /// 26.1より前の`level.dat`には無いので、`UnsupportedFeature`になる
+    /// `Data.spawn`が無い`level.dat`（1.21.8まで）でだけ`UnsupportedFeature`になる
     pub fn spawn_dimension(&self) -> Result<&str> {
         self.layout.spawn_dimension(self.data()?)
     }
@@ -291,10 +291,12 @@ impl Dimension {
         Ok(self.chunk_cache.get_mut(&(chunk_x, chunk_z)))
     }
 
-    /// チャンクを書き戻し、キャッシュをそのチャンクの複製に置き換える
+    /// チャンクをリージョンへ書き戻す
     ///
     /// `flush`を待たずに反映したいときに使う
     /// [`Dimension::chunk`]で読んだチャンクの複製は読んだ位置へ、ほかのチャンクはxPosとzPosの位置へ書く
+    /// 渡したチャンクはキャッシュに置かず、変更の印も下ろさない
+    /// 書いた位置のキャッシュは外すので、次の[`Dimension::chunk`]はリージョンから読み直す
     ///
     /// 同じ位置のキャッシュに未保存の変更があれば[`ErrorCode::InvalidArgument`]を返す
     pub fn save_chunk(&mut self, chunk: &Chunk) -> Result<()> {
@@ -340,11 +342,9 @@ impl Dimension {
             folder.write_chunk_nbt(target.0, target.1, &nbt)?;
         }
 
-        // キャッシュには、書き戻した内容の複製を置く
-        let mut saved = chunk.clone();
-        saved.set_is_modified(false);
-        saved.read_position = Some(target);
-        self.chunk_cache.insert(target, saved);
+        // 書いた位置のキャッシュは古い内容なので外す
+        // 書けなかった場合はここまで来ないので、キャッシュは残る
+        self.chunk_cache.remove(&target);
         Ok(())
     }
 
@@ -420,6 +420,9 @@ impl Dimension {
     }
 
     /// 変更したチャンクをすべて書き戻し、リージョンをディスクへ反映する
+    ///
+    /// 1つのチャンクやフォルダで失敗しても残りをすべて試し、最初のエラーを返す
+    /// 書けなかったチャンクの変更の印は残る
     pub fn flush(&mut self) -> Result<()> {
         self.ensure_open()?;
 
@@ -428,55 +431,93 @@ impl Dimension {
         }
 
         let write_options = self.chunk_write;
+        let mut first_error = None;
 
         // 書き戻すチャンクがあるときだけ、地形のフォルダを開く
         if self.chunk_cache.values().any(Chunk::is_modified) {
-            self.region_folder()?;
+            // 開けなくても、ほかのフォルダは書き出す
+            if let Err(error) = self.region_folder() {
+                first_error = Some(error);
+            }
         }
 
-        // 印の立っているチャンクだけを、読んだ位置へ書き戻す
-        for (key, chunk) in self.chunk_cache.iter_mut() {
-            // 触っていないチャンクは書き戻さない
-            if !chunk.is_modified() {
-                continue;
-            }
+        // 印の立っているチャンクだけを、リージョンごとにまとまる順に並べる
+        // ばらばらの順では、開いておけるリージョンの数を超えると同じリージョンを何度も書き出す
+        let mut modified: Vec<(&(i32, i32), &mut Chunk)> =
+            self.chunk_cache.iter_mut().filter(|(_, chunk)| chunk.is_modified()).collect();
+        // リージョンのz、x、チャンクのz、xの順に比べる
+        modified.sort_unstable_by_key(|(key, _)| {
+            let region = ChunkPos::new(key.0, key.1).region();
+            (region.z, region.x, key.1, key.0)
+        });
 
-            // 印は、書けたあとに下ろす
-            // 失敗したら次のflushでもう一度書く
+        // 並べた順に、読んだ位置へ書き戻す
+        for (key, chunk) in modified {
+            // フォルダを開けなかった場合は書き戻せないので、印を残す
             if let Some(folder) = self.regions.as_mut() {
-                folder.write_chunk_nbt(key.0, key.1, &chunk.to_nbt(&write_options)?)?;
-                chunk.set_is_modified(false);
+                let written = chunk
+                    .to_nbt(&write_options)
+                    .and_then(|nbt| folder.write_chunk_nbt(key.0, key.1, &nbt));
+
+                // 印は、書けたあとに下ろす
+                // 失敗したら次のflushでもう一度書く
+                if written.is_ok() {
+                    chunk.set_is_modified(false);
+                }
+
+                keep_first_error(&mut first_error, written);
             }
         }
 
-        // 開いているフォルダだけを書き出す
+        // 開いているフォルダは、失敗があってもすべて書き出す
         for folder in [&mut self.regions, &mut self.entities, &mut self.poi]
             .into_iter()
             .flatten()
         {
-            folder.flush()?;
+            keep_first_error(&mut first_error, folder.flush());
         }
 
-        Ok(())
+        // 失敗があれば、最初のエラーを返す
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// 変更を書き戻してから閉じる
+    ///
+    /// 書き戻しやフォルダを閉じる処理が失敗しても残りをすべて試し、最初のエラーを返す
+    /// 失敗した次元は閉じた扱いにならないので、もう一度呼べばやり直せる
     pub fn close(&mut self) -> Result<()> {
         if self.closed {
             return Ok(());
         }
 
+        let mut first_error = None;
+
         // 書き込みモードなら、閉じる前に変更を反映する
         if self.writable {
-            self.flush()?;
+            keep_first_error(&mut first_error, self.flush());
         }
 
-        // 開いているフォルダだけを閉じる
-        for folder in [&mut self.regions, &mut self.entities, &mut self.poi]
-            .into_iter()
-            .flatten()
-        {
-            folder.close()?;
+        // 開いているフォルダは、失敗があってもすべて閉じる
+        for slot in [&mut self.regions, &mut self.entities, &mut self.poi] {
+            // 開いていないフォルダは飛ばす
+            if let Some(folder) = slot {
+                let result = folder.close();
+
+                // 閉じ終わったフォルダは外し、やり直しで必要になれば開き直す
+                if result.is_ok() {
+                    *slot = None;
+                }
+
+                keep_first_error(&mut first_error, result);
+            }
+        }
+
+        // 失敗があれば、閉じた扱いにせずに返す
+        if let Some(error) = first_error {
+            return Err(error);
         }
 
         self.chunk_cache.clear();
@@ -520,6 +561,17 @@ impl Dimension {
         }
 
         Ok(())
+    }
+}
+
+/// 残りの処理を続けられるように、最初のエラーだけを覚えておく
+fn keep_first_error(first_error: &mut Option<Error>, result: Result<()>) {
+    // 覚えるのは失敗した場合だけ
+    if let Err(error) = result {
+        // 2つ目からのエラーは捨てる
+        if first_error.is_none() {
+            *first_error = Some(error);
+        }
     }
 }
 
@@ -704,6 +756,7 @@ impl MinecraftWorld {
     ///
     /// `level.dat`がおかしくなるとワールド全体が開けなくなるため、
     /// 一時ファイルへ書いて内容をディスクへ確実に書き出してから、既存の`level.dat`を`level.dat_old`へ退避し、最後に置き換える
+    /// 失敗した場合は、作った一時ファイル`level.dat.tmp`を消してからエラーを返す
     pub fn save_level(&mut self) -> Result<()> {
         self.ensure_open()?;
 
@@ -720,31 +773,52 @@ impl MinecraftWorld {
 
         let encoded = write_bytes(&self.level.to_named_tag(), &NbtWriteOptions::default())?;
 
-        // 一時ファイルへ書き、置き換える前に内容をディスクへ確実に書き出す
-        {
-            let mut file = std::fs::File::create(&temporary)?;
-            file.write_all(&encoded)?;
-            file.sync_all()?;
+        // 作れなかった場合は、同じ名前のものがあっても自分で作っていないので消さない
+        let mut file = std::fs::File::create(&temporary)?;
+        // 置き換える前に、内容をディスクへ確実に書き出す
+        let written = file.write_all(&encoded).and_then(|()| file.sync_all());
+        // 名前を変えたり消したりする前に閉じる
+        drop(file);
+
+        let replaced = written.and_then(|()| {
+            // 既存のlevel.datは、置き換える前にlevel.dat_oldへ退避する
+            if path.exists() {
+                std::fs::copy(&path, &backup)?;
+            }
+
+            std::fs::rename(&temporary, &path)
+        });
+
+        // 置き換えに至らなければ、作った一時ファイルを消す
+        if let Err(error) = replaced {
+            // 後始末の失敗で、元のエラーを隠さない
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.into());
         }
 
-        // 既存のlevel.datは、置き換える前にlevel.dat_oldへ退避する
-        if path.exists() {
-            std::fs::copy(&path, &backup)?;
-        }
-
-        std::fs::rename(&temporary, &path)?;
         Ok(())
     }
 
     /// 開いている次元をすべて閉じる
+    ///
+    /// 1つの次元で失敗しても残りをすべて閉じ、最初のエラーを返す
+    /// 失敗したワールドは閉じた扱いにならないので、もう一度呼べばやり直せる
     pub fn close(&mut self) -> Result<()> {
         if self.closed {
             return Ok(());
         }
 
+        let mut first_error = None;
+
         // 開いている次元をすべて閉じる
+        // 前の呼び出しで閉じ終わった次元は、何もせずに戻る
         for dimension in self.dimensions.values_mut() {
-            dimension.close()?;
+            keep_first_error(&mut first_error, dimension.close());
+        }
+
+        // 失敗した次元があれば、閉じた扱いにせずに返す
+        if let Some(error) = first_error {
+            return Err(error);
         }
 
         self.dimensions.clear();

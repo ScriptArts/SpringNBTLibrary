@@ -502,9 +502,17 @@ impl RegionFile {
     }
 
     /// 存在するチャンクの座標を、ロケーションテーブルの並び順で返す
+    /// チャンク座標がi32に収まらないチャンクは返さない
     pub fn chunk_positions(&self) -> Result<Vec<ChunkPos>> {
         self.ensure_open()?;
         let mut result = Vec::new();
+
+        // i32の範囲の両端はリージョンの境目と一致するので、先頭のチャンクが収まれば全チャンクが収まる
+        let (Some(base_x), Some(base_z)) =
+            (self.region_x.checked_mul(32), self.region_z.checked_mul(32))
+        else {
+            return Ok(result);
+        };
 
         // 添字の昇順に走査する（local_zが外、local_xが内）
         for index in 0..CHUNK_COUNT {
@@ -514,10 +522,7 @@ impl RegionFile {
 
             let local_x = (index % 32) as i32;
             let local_z = (index / 32) as i32;
-            result.push(ChunkPos::new(
-                (self.region_x * 32) + local_x,
-                (self.region_z * 32) + local_z,
-            ));
+            result.push(ChunkPos::new(base_x + local_x, base_z + local_z));
         }
 
         Ok(result)

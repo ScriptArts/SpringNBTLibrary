@@ -2453,6 +2453,7 @@ class WorldTest {
                 SpringNbtException error = assertThrows(SpringNbtException.class,
                         () -> world.level().spawnDimension());
                 assertEquals(ErrorCode.UNSUPPORTED_FEATURE, error.code());
+                assertEquals("Data.spawnの無いlevel.dat（1.21.8まで）には、スポーン地点の次元が無い", error.getMessage());
             }
         }
 

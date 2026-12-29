@@ -2360,6 +2360,9 @@ test("WorldLayout: level_data_l1_getters", () => {
       assert.equal(world.level.difficulty, "normal");
       assert.equal(world.level.isHardcore, true);
       assertErrorCode(ErrorCode.UnsupportedFeature, () => world.level.spawnDimension);
+      assert.throws(() => world.level.spawnDimension, {
+        message: /Data\.spawnの無いlevel\.dat（1\.21\.8まで）には、スポーン地点の次元が無い/,
+      });
     } finally {
       world.close();
     }

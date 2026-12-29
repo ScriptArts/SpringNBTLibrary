@@ -397,7 +397,7 @@ final class WorldLayout {
     String spawnDimension(NbtCompound data) {
         // 1.21.8までのlevel.datには、スポーン地点の次元を持つキーが無い
         if (legacy && !data.containsKey("spawn")) {
-            throw SpringNbtException.unsupportedFeature("26.1より前のlevel.datにはスポーン地点の次元が無い");
+            throw SpringNbtException.unsupportedFeature("Data.spawnの無いlevel.dat（1.21.8まで）には、スポーン地点の次元が無い");
         }
 
         return data.getCompound("spawn").getString("dimension");

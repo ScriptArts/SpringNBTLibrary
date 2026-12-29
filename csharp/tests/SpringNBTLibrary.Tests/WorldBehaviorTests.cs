@@ -134,6 +134,46 @@ public class WorldBehaviorTests
         return MinecraftWorld.Open(directory, options);
     }
 
+    private static string NetherRegion(string directory) =>
+        Path.Combine(directory, "dimensions", "minecraft", "the_nether", "region");
+
+    /// <summary>overworldとthe_netherに、石だけのチャンクを1つずつ置く</summary>
+    private static void MakeOverworldAndNether(string directory)
+    {
+        MakeWorld(directory, (0, 0));
+        System.IO.Directory.CreateDirectory(NetherRegion(directory));
+        using RegionFile file = RegionFile.Open(Path.Combine(NetherRegion(directory), "r.0.0.mca"), RegionFileMode.ReadWrite);
+        file.WriteChunk(0, 0, ChunkNbt(0, 0));
+    }
+
+    /// <summary>指定した順に次元を取り出す
+    /// ワールドのCloseは取り出した順に次元を閉じる</summary>
+    private static (Dimension Overworld, Dimension Nether) OpenBoth(MinecraftWorld world, bool netherFirst)
+    {
+        // netherを先に閉じる場合は、先に取り出しておく
+        if (netherFirst)
+        {
+            world.Dimension("the_nether");
+        }
+
+        return (world.Dimension("overworld")!, world.Dimension("the_nether")!);
+    }
+
+    /// <summary>ディスクに書かれたチャンクの、セクション内の位置のブロックを読む</summary>
+    private static BlockState SavedBlock(string regionDirectory, int slotX, int slotZ, int x, int y, int z)
+    {
+        string path = Path.Combine(regionDirectory, $"r.{slotX >> 5}.{slotZ >> 5}.mca");
+        using RegionFile file = RegionFile.Open(path, RegionFileMode.ReadOnly);
+        return Chunk.FromNbt(file.ReadChunk(slotX, slotZ)!).GetBlock(x, y, z)!;
+    }
+
+    /// <summary>読み込み済みのリージョンファイルをディレクトリに置き換えて、書き出せなくする</summary>
+    private static void BlockRegionFile(string path)
+    {
+        File.Delete(path);
+        System.IO.Directory.CreateDirectory(path);
+    }
+
     private static void WithTempWorld(Action<string> body)
     {
         string root = Path.Combine(Path.GetTempPath(), "springnbt-behavior-" + Guid.NewGuid().ToString("N"));
@@ -290,7 +330,7 @@ public class WorldBehaviorTests
     // ------------------------------------------------------------------
 
     [Fact]
-    public void save_chunkは書いたチャンクをキャッシュに置く()
+    public void chunkが返していないチャンクをsave_chunkすると次のchunkは読み直す()
     {
         WithTempWorld(root =>
         {
@@ -299,22 +339,470 @@ public class WorldBehaviorTests
             using (MinecraftWorld world = OpenWritable(root))
             {
                 Dimension dimension = world.Dimension("overworld")!;
-                Assert.Equal(Block("minecraft:stone"), dimension.GetBlock(1, 0, 1));
-                Chunk other = Chunk.FromNbt(dimension.RegionFolder!.ReadChunk(0, 0)!);
+                Chunk before = dimension.Chunk(0, 0)!;
+                Chunk other = Chunk.FromNbt(ChunkNbt(0, 0));
                 other.SetBlock(1, 0, 1, "minecraft:dirt");
 
                 dimension.SaveChunk(other);
 
                 Assert.False(other.IsModified);
-                Assert.Same(other, dimension.Chunk(0, 0));
-                Assert.Equal(Block("minecraft:dirt"), dimension.GetBlock(1, 0, 1));
-                dimension.SetBlock(2, 0, 2, "minecraft:glass");
+                Chunk after = dimension.Chunk(0, 0)!;
+                Assert.NotSame(other, after);
+                Assert.NotSame(before, after);
+                Assert.Equal(Block("minecraft:dirt"), after.GetBlock(1, 0, 1));
+
+                // 渡したインスタンスをあとから書き換えても、flushでは書かれない
+                other.SetBlock(2, 0, 2, "minecraft:glass");
+                dimension.Flush();
             }
 
-            using MinecraftWorld reopened = MinecraftWorld.Open(root);
-            Dimension after = reopened.Dimension("overworld")!;
-            Assert.Equal(Block("minecraft:dirt"), after.GetBlock(1, 0, 1));
-            Assert.Equal(Block("minecraft:glass"), after.GetBlock(2, 0, 2));
+            Assert.Equal(Block("minecraft:dirt"), SavedBlock(OverworldRegion(root), 0, 0, 1, 0, 1));
+            Assert.Equal(Block("minecraft:stone"), SavedBlock(OverworldRegion(root), 0, 0, 2, 0, 2));
+        });
+    }
+
+    [Fact]
+    public void chunkが返したチャンクをsave_chunkすると同じインスタンスが残る()
+    {
+        WithTempWorld(root =>
+        {
+            MakeWorld(root, (0, 0));
+
+            using (MinecraftWorld world = OpenWritable(root))
+            {
+                Dimension dimension = world.Dimension("overworld")!;
+                Chunk chunk = dimension.Chunk(0, 0)!;
+                chunk.SetBlock(1, 0, 1, "minecraft:dirt");
+
+                dimension.SaveChunk(chunk);
+
+                Assert.False(chunk.IsModified);
+                Assert.Same(chunk, dimension.Chunk(0, 0));
+                chunk.SetBlock(2, 0, 2, "minecraft:glass");
+            }
+
+            Assert.Equal(Block("minecraft:dirt"), SavedBlock(OverworldRegion(root), 0, 0, 1, 0, 1));
+            Assert.Equal(Block("minecraft:glass"), SavedBlock(OverworldRegion(root), 0, 0, 2, 0, 2));
+        });
+    }
+
+    [Fact]
+    public void キャッシュから外れたチャンクのsave_chunkは変更の印を残す()
+    {
+        WithTempWorld(root =>
+        {
+            MakeWorld(root, (0, 0));
+            using MinecraftWorld world = OpenWritable(root);
+            Dimension dimension = world.Dimension("overworld")!;
+            Chunk old = dimension.Chunk(0, 0)!;
+            // 同じ位置へ別のチャンクを書くと、読んだチャンクはキャッシュから外れる
+            dimension.SaveChunk(Chunk.FromNbt(ChunkNbt(0, 0)));
+            old.SetBlock(1, 0, 1, "minecraft:dirt");
+
+            dimension.SaveChunk(old);
+
+            Assert.True(old.IsModified);
+            Assert.NotSame(old, dimension.Chunk(0, 0));
+            Assert.Equal(Block("minecraft:dirt"), dimension.GetBlock(1, 0, 1));
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // 次元やワールドをまたぐsave_chunk
+    // ------------------------------------------------------------------
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void 別の次元へ写したあと写し先を編集しても写し元は変わらない(bool netherFirst)
+    {
+        WithTempWorld(root =>
+        {
+            MakeOverworldAndNether(root);
+
+            using (MinecraftWorld world = OpenWritable(root))
+            {
+                (Dimension overworld, Dimension nether) = OpenBoth(world, netherFirst);
+                nether.SaveChunk(overworld.Chunk(0, 0)!);
+                nether.SetBlock(1, 0, 1, "minecraft:dirt");
+            }
+
+            Assert.Equal(Block("minecraft:stone"), SavedBlock(OverworldRegion(root), 0, 0, 1, 0, 1));
+            Assert.Equal(Block("minecraft:dirt"), SavedBlock(NetherRegion(root), 0, 0, 1, 0, 1));
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void 別の次元へ写したあと写し元を編集しても写し先は写した時点のまま(bool netherFirst)
+    {
+        WithTempWorld(root =>
+        {
+            MakeOverworldAndNether(root);
+
+            using (MinecraftWorld world = OpenWritable(root))
+            {
+                (Dimension overworld, Dimension nether) = OpenBoth(world, netherFirst);
+                nether.SaveChunk(overworld.Chunk(0, 0)!);
+                overworld.SetBlock(1, 0, 1, "minecraft:dirt");
+            }
+
+            Assert.Equal(Block("minecraft:dirt"), SavedBlock(OverworldRegion(root), 0, 0, 1, 0, 1));
+            Assert.Equal(Block("minecraft:stone"), SavedBlock(NetherRegion(root), 0, 0, 1, 0, 1));
+        });
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void 別のワールドへ写したあとの編集は編集した側だけに書かれる(bool editTarget, bool targetFirst)
+    {
+        WithTempWorld(root =>
+        {
+            string sourceRoot = Path.Combine(root, "source");
+            string targetRoot = Path.Combine(root, "target");
+            MakeWorld(sourceRoot, (0, 0));
+            MakeWorld(targetRoot, (0, 0));
+            MinecraftWorld sourceWorld = OpenWritable(sourceRoot);
+            MinecraftWorld targetWorld = OpenWritable(targetRoot);
+            Dimension source = sourceWorld.Dimension("overworld")!;
+            Dimension target = targetWorld.Dimension("overworld")!;
+            target.SaveChunk(source.Chunk(0, 0)!);
+
+            Dimension edited = source;
+            string editedRoot = sourceRoot;
+            string keptRoot = targetRoot;
+            // 写し先を編集する場合は、調べる側も入れ替える
+            if (editTarget)
+            {
+                edited = target;
+                editedRoot = targetRoot;
+                keptRoot = sourceRoot;
+            }
+
+            edited.SetBlock(1, 0, 1, "minecraft:dirt");
+            MinecraftWorld[] order = { sourceWorld, targetWorld };
+            // 写し先を先に閉じる場合は、並びを逆にする
+            if (targetFirst)
+            {
+                Array.Reverse(order);
+            }
+
+            // 指定の順にワールドを閉じる
+            foreach (MinecraftWorld world in order)
+            {
+                world.Close();
+            }
+
+            Assert.Equal(Block("minecraft:dirt"), SavedBlock(OverworldRegion(editedRoot), 0, 0, 1, 0, 1));
+            Assert.Equal(Block("minecraft:stone"), SavedBlock(OverworldRegion(keptRoot), 0, 0, 1, 0, 1));
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void 未保存の変更があるまま写すと写し元と写し先の両方に書かれる(bool netherFirst)
+    {
+        WithTempWorld(root =>
+        {
+            MakeOverworldAndNether(root);
+
+            using (MinecraftWorld world = OpenWritable(root))
+            {
+                (Dimension overworld, Dimension nether) = OpenBoth(world, netherFirst);
+                overworld.SetBlock(1, 0, 1, "minecraft:dirt");
+                Chunk source = overworld.Chunk(0, 0)!;
+
+                nether.SaveChunk(source);
+
+                Assert.True(source.IsModified);
+                Assert.Same(source, overworld.Chunk(0, 0));
+                Assert.NotSame(source, nether.Chunk(0, 0));
+            }
+
+            Assert.Equal(Block("minecraft:dirt"), SavedBlock(OverworldRegion(root), 0, 0, 1, 0, 1));
+            Assert.Equal(Block("minecraft:dirt"), SavedBlock(NetherRegion(root), 0, 0, 1, 0, 1));
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // 書き戻しに失敗したとき
+    // ------------------------------------------------------------------
+
+    [Fact]
+    public void flushはリージョン順に書き戻し失敗しても残りをすべて試す()
+    {
+        WithTempWorld(root =>
+        {
+            MakeWorld(root);
+            // 1.13より前のチャンクは、書き戻そうとすると必ず失敗する
+            WriteChunk(root, 33, 0, ChunkNbt(33, 0, 1001));
+            WriteChunk(root, 0, 32, ChunkNbt(0, 32, 1002));
+            WriteChunk(root, 0, 1, ChunkNbt(0, 1, 1003));
+            WriteChunk(root, 40, 40, ChunkNbt(40, 40));
+
+            using (MinecraftWorld world = OpenWritable(root))
+            {
+                Dimension dimension = world.Dimension("overworld")!;
+                Chunk eastRegion = dimension.Chunk(33, 0)!;
+                Chunk southRegion = dimension.Chunk(0, 32)!;
+                Chunk firstRegion = dimension.Chunk(0, 1)!;
+                Chunk[] broken = { eastRegion, southRegion, firstRegion };
+
+                // 必ず失敗する3つに、変更の印を立てる
+                foreach (Chunk chunk in broken)
+                {
+                    chunk.IsModified = true;
+                }
+
+                dimension.SetBlock((40 * 16) + 1, 0, (40 * 16) + 1, "minecraft:dirt");
+
+                // 最初のエラーは、リージョンのz、x、チャンクのz、xの順でいちばん前のチャンクのもの
+                SpringNbtException error = Assert.Throws<SpringNbtException>(dimension.Flush);
+                Assert.Contains("DataVersion 1003", error.Message);
+                Assert.All(broken, chunk => Assert.True(chunk.IsModified));
+                Assert.False(dimension.Chunk(40, 40)!.IsModified);
+                Assert.Equal(Block("minecraft:dirt"), SavedBlock(OverworldRegion(root), 40, 40, 1, 0, 1));
+
+                // リージョンのzが小さいほうが先になる
+                firstRegion.IsModified = false;
+                error = Assert.Throws<SpringNbtException>(dimension.Flush);
+                Assert.Contains("DataVersion 1001", error.Message);
+                eastRegion.IsModified = false;
+                southRegion.IsModified = false;
+            }
+        });
+    }
+
+    [Fact]
+    public void flushとcloseは1つのフォルダで失敗しても残りを試しやり直せる()
+    {
+        WithTempWorld(root =>
+        {
+            MakeWorld(root, (0, 0));
+            string blocked = RegionPath(root, 0, 0);
+            string overworld = Path.GetDirectoryName(OverworldRegion(root))!;
+            MinecraftWorld world = OpenWritable(root);
+            Dimension dimension = world.Dimension("overworld")!;
+            dimension.SetBlock(1, 0, 1, "minecraft:dirt");
+            dimension.EntityFolder!.WriteChunk(0, 0, ChunkNbt(0, 0));
+            dimension.PoiFolder!.WriteChunk(0, 0, ChunkNbt(0, 0));
+            BlockRegionFile(blocked);
+
+            Assert.Equal(ErrorCode.Io, CodeOf(dimension.Flush));
+            Assert.True(File.Exists(Path.Combine(overworld, "entities", "r.0.0.mca")));
+            Assert.True(File.Exists(Path.Combine(overworld, "poi", "r.0.0.mca")));
+
+            Assert.Equal(ErrorCode.Io, CodeOf(dimension.Close));
+
+            // 閉じた扱いにならないので、続けて使える
+            Assert.Equal(Block("minecraft:dirt"), dimension.GetBlock(1, 0, 1));
+            dimension.EntityFolder!.WriteChunk(1, 0, ChunkNbt(1, 0));
+
+            System.IO.Directory.Delete(blocked);
+            dimension.Close();
+            world.Close();
+
+            Assert.Equal(Block("minecraft:dirt"), SavedBlock(OverworldRegion(root), 0, 0, 1, 0, 1));
+            using RegionFile entities = RegionFile.Open(Path.Combine(overworld, "entities", "r.0.0.mca"));
+            Assert.True(entities.HasChunk(1, 0));
+        });
+    }
+
+    [Fact]
+    public void closeに失敗しても書けるフォルダは閉じてやり直せる()
+    {
+        WithTempWorld(root =>
+        {
+            MakeWorld(root, (0, 0));
+            string blocked = RegionPath(root, 0, 0);
+            using MinecraftWorld world = OpenWritable(root);
+            Dimension dimension = world.Dimension("overworld")!;
+            dimension.SetBlock(1, 0, 1, "minecraft:dirt");
+            RegionFolder entities = dimension.EntityFolder!;
+            RegionFolder poi = dimension.PoiFolder!;
+            entities.WriteChunk(0, 0, ChunkNbt(0, 0));
+            poi.WriteChunk(0, 0, ChunkNbt(0, 0));
+            BlockRegionFile(blocked);
+
+            Assert.Equal(ErrorCode.Io, CodeOf(dimension.Close));
+
+            // region/以外のフォルダは閉じていて、閉じたフォルダの参照は手放している
+            Assert.Equal(0, entities.CachedRegionCount);
+            Assert.Equal(0, poi.CachedRegionCount);
+            Assert.Equal(ErrorCode.InvalidArgument, CodeOf(entities.Flush));
+            Assert.Equal(ErrorCode.InvalidArgument, CodeOf(poi.Flush));
+            Assert.NotSame(entities, dimension.EntityFolder);
+            Assert.NotSame(poi, dimension.PoiFolder);
+
+            System.IO.Directory.Delete(blocked);
+            dimension.Close();
+
+            Assert.Equal(Block("minecraft:dirt"), SavedBlock(OverworldRegion(root), 0, 0, 1, 0, 1));
+        });
+    }
+
+    [Fact]
+    public void いちばん古いリージョンが書けなくてもほかのリージョンはflushで書かれる()
+    {
+        WithTempWorld(root =>
+        {
+            // 開いておける上限の8件を超える数のリージョンに、チャンクを1つずつ置く
+            const int Regions = 12;
+            MakeWorld(root, Enumerable.Range(0, Regions).Select(region => (region * 32, 0)).ToArray());
+            string blocked = RegionPath(root, 0, 0);
+            using MinecraftWorld world = OpenWritable(root);
+            Dimension dimension = world.Dimension("overworld")!;
+
+            // 後ろのリージョンから読み、書き戻しの順で最初のリージョンがいちばん古くなるようにする
+            for (int region = Regions - 1; region >= 0; region--)
+            {
+                dimension.SetBlock((region * 32 * 16) + 1, 0, 1, "minecraft:dirt");
+            }
+
+            BlockRegionFile(blocked);
+
+            Assert.Equal(ErrorCode.Io, CodeOf(dimension.Flush));
+
+            // 書けないリージョンのほかは、すべて書かれている
+            for (int region = 1; region < Regions; region++)
+            {
+                Assert.Equal(Block("minecraft:dirt"), SavedBlock(OverworldRegion(root), region * 32, 0, 1, 0, 1));
+            }
+
+            System.IO.Directory.Delete(blocked);
+            dimension.Flush();
+
+            Assert.Equal(Block("minecraft:dirt"), SavedBlock(OverworldRegion(root), 0, 0, 1, 0, 1));
+        });
+    }
+
+    [Fact]
+    public void closeでチャンクの書き戻しに失敗しても次元は使える()
+    {
+        WithTempWorld(root =>
+        {
+            MakeWorld(root, (0, 0));
+            WriteChunk(root, 1, 0, ChunkNbt(1, 0, 1400));
+            using MinecraftWorld world = OpenWritable(root);
+            Dimension dimension = world.Dimension("overworld")!;
+            Chunk old = dimension.Chunk(1, 0)!;
+            old.IsModified = true;
+
+            Assert.Equal(ErrorCode.UnsupportedDataVersion, CodeOf(dimension.Close));
+
+            Assert.Equal(Block("minecraft:stone"), dimension.GetBlock(0, 0, 0));
+            Assert.Same(old, dimension.Chunk(1, 0));
+            old.IsModified = false;
+            dimension.Close();
+            Assert.Equal(ErrorCode.InvalidArgument, CodeOf(() => dimension.Chunk(0, 0)));
+        });
+    }
+
+    [Fact]
+    public void ワールドのcloseは1つの次元で失敗しても残りを書きやり直せる()
+    {
+        WithTempWorld(root =>
+        {
+            MakeOverworldAndNether(root);
+            string blocked = RegionPath(root, 0, 0);
+            MinecraftWorld world = OpenWritable(root);
+            // 失敗する次元を先に閉じさせる
+            (Dimension overworld, Dimension nether) = OpenBoth(world, netherFirst: false);
+            overworld.SetBlock(1, 0, 1, "minecraft:dirt");
+            nether.SetBlock(1, 0, 1, "minecraft:dirt");
+            BlockRegionFile(blocked);
+
+            Assert.Equal(ErrorCode.Io, CodeOf(world.Dispose));
+
+            Assert.Equal(Block("minecraft:dirt"), SavedBlock(NetherRegion(root), 0, 0, 1, 0, 1));
+            // ワールドは閉じた扱いにならず、書けなかった次元はそのまま使える
+            Assert.Same(overworld, world.Dimension("overworld"));
+
+            System.IO.Directory.Delete(blocked);
+            world.Close();
+
+            Assert.Equal(Block("minecraft:dirt"), SavedBlock(OverworldRegion(root), 0, 0, 1, 0, 1));
+            Assert.Equal(ErrorCode.InvalidArgument, CodeOf(() => world.Dimension("overworld")));
+        });
+    }
+
+    [Fact]
+    public void save_levelは権限の無いフォルダでIOになる()
+    {
+        WithTempWorld(root =>
+        {
+            // 権限による制限が効かない環境では確かめられない
+            if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+            {
+                return;
+            }
+
+            WriteLevel(root);
+            using MinecraftWorld world = OpenWritable(root);
+            UnixFileMode original = File.GetUnixFileMode(root);
+            File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+
+            try
+            {
+                Assert.Equal(ErrorCode.Io, CodeOf(world.SaveLevel));
+            }
+            finally
+            {
+                File.SetUnixFileMode(root, original);
+            }
+        });
+    }
+
+    [Fact]
+    public void save_levelに失敗するとlevel_dat_tmpを残さない()
+    {
+        WithTempWorld(root =>
+        {
+            WriteLevel(root);
+            string level = Path.Combine(root, "level.dat");
+            byte[] original = File.ReadAllBytes(level);
+            using MinecraftWorld world = OpenWritable(root);
+            // 空でないフォルダがあると、level.datを退避できない
+            System.IO.Directory.CreateDirectory(Path.Combine(root, "level.dat_old", "child"));
+
+            Assert.Equal(ErrorCode.Io, CodeOf(world.SaveLevel));
+
+            Assert.False(File.Exists(level + ".tmp"));
+            Assert.Equal(original, File.ReadAllBytes(level));
+        });
+    }
+
+    [Fact]
+    public void save_levelは自分で作っていないlevel_dat_tmpを消さない()
+    {
+        WithTempWorld(root =>
+        {
+            WriteLevel(root);
+            string temporary = Path.Combine(root, "level.dat.tmp");
+            using MinecraftWorld world = OpenWritable(root);
+            System.IO.Directory.CreateDirectory(temporary);
+
+            Assert.Equal(ErrorCode.Io, CodeOf(world.SaveLevel));
+            Assert.True(System.IO.Directory.Exists(temporary));
+
+            // 権限による制限が効かない環境では、書けないファイルは確かめられない
+            if (OperatingSystem.IsWindows() || Environment.IsPrivilegedProcess)
+            {
+                return;
+            }
+
+            // 書き込み用に開けないファイルは上書きも削除もしない
+            System.IO.Directory.Delete(temporary);
+            File.WriteAllBytes(temporary, new byte[] { 1 });
+            File.SetUnixFileMode(temporary, UnixFileMode.UserRead);
+
+            Assert.Equal(ErrorCode.Io, CodeOf(world.SaveLevel));
+            Assert.Equal(new byte[] { 1 }, File.ReadAllBytes(temporary));
         });
     }
 
@@ -399,18 +887,52 @@ public class WorldBehaviorTests
                 Dimension dimension = world.Dimension("overworld")!;
                 Chunk chunk = dimension.Chunk(0, 0)!;
                 chunk.Raw.SetInt("xPos", 5);
+                chunk.IsModified = true;
                 dimension.SaveChunk(chunk);
 
-                Assert.Same(chunk, dimension.Chunk(5, 0));
-                // 元の位置はディスクから読み直す
+                Assert.False(chunk.IsModified);
+                // 書いた位置も元の位置もディスクから読み直す
+                Chunk moved = dimension.Chunk(5, 0)!;
+                Assert.NotSame(chunk, moved);
                 Assert.NotSame(chunk, dimension.Chunk(0, 0));
-                chunk.SetBlock(1, 0, 1, "minecraft:dirt");
+                moved.SetBlock(1, 0, 1, "minecraft:dirt");
             }
 
             Assert.Equal(untouched, ReadSlot(root, 0, 0));
             Chunk saved = Chunk.FromNbt(ReadSlot(root, 5, 0));
             Assert.Equal(5, saved.X);
             Assert.Equal(Block("minecraft:dirt"), saved.GetBlock(1, 0, 1));
+        });
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void save_chunkのあとは書いた位置と今のxPosを読んだ位置にする(int firstX)
+    {
+        WithTempWorld(root =>
+        {
+            MakeWorld(root);
+            // 位置(0,0)に、xPosが食い違うチャンクを置く
+            WriteChunk(root, 0, 0, ChunkNbt(7, 0));
+
+            using (MinecraftWorld world = OpenWritable(root))
+            {
+                Dimension dimension = world.Dimension("overworld")!;
+                Chunk chunk = dimension.Chunk(0, 0)!;
+                // 0はキャッシュに残る場合、1は別の位置へ移す場合
+                chunk.Raw.SetInt("xPos", firstX);
+                dimension.SaveChunk(chunk);
+                chunk.Raw.SetInt("xPos", 7);
+                chunk.SetBlock(1, 0, 1, "minecraft:dirt");
+
+                dimension.SaveChunk(chunk);
+
+                Assert.True(dimension.RegionFolder!.HasChunk(7, 0));
+            }
+
+            Assert.Equal(Block("minecraft:dirt"), SavedBlock(OverworldRegion(root), 7, 0, 1, 0, 1));
+            Assert.Equal(Block("minecraft:stone"), SavedBlock(OverworldRegion(root), firstX, 0, 1, 0, 1));
         });
     }
 

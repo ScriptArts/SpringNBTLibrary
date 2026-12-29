@@ -29,17 +29,21 @@ internal static class RegionFiles
 
         try
         {
-            File.GetAttributes(ResolveLink(path));
-            return true;
-        }
-        catch (FileNotFoundException)
-        {
-            return false;
-        }
-        catch (DirectoryNotFoundException)
-        {
-            // 途中の要素がファイルの場合も同じ例外になるので、無いのとは区別する
-            EnsureNoFileAbove(path);
+            // ファイルの無いリージョンは何度も調べるので、ファイルが無いだけでは例外の出ない方法で調べる
+            // ファイルが無い場合、親が無い場合、途中がファイルの場合は、どれも-1になる
+            if (new FileInfo(ResolveLink(path)).Attributes != (FileAttributes)(-1))
+            {
+                return true;
+            }
+
+            string? parent = Path.GetDirectoryName(path);
+
+            // 親ディレクトリが無ければ途中の要素がファイルかを調べ、ファイルなら無いのと区別してIOにする
+            if (!string.IsNullOrEmpty(parent) && !Directory.Exists(parent))
+            {
+                EnsureNoFileAbove(path);
+            }
+
             return false;
         }
         catch (Exception error) when (error is IOException || error is UnauthorizedAccessException
@@ -222,7 +226,7 @@ internal static class RegionFiles
     }
 
     /// <summary>失敗の後始末として一時ファイルを消す</summary>
-    private static void Discard(string path)
+    internal static void Discard(string path)
     {
         try
         {

@@ -2774,7 +2774,11 @@ fn level_data_l1_getters() {
 
     match world.level().spawn_dimension() {
         Ok(_) => panic!("読めてしまった"),
-        Err(error) => assert_code(ErrorCode::UnsupportedFeature, error),
+        Err(error) => {
+            let message = "Data.spawnの無いlevel.dat（1.21.8まで）には、スポーン地点の次元が無い";
+            assert_eq!(message, error.message());
+            assert_code(ErrorCode::UnsupportedFeature, error);
+        }
     }
 
     std::fs::remove_dir_all(&work).unwrap();

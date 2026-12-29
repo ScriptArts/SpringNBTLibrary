@@ -5,7 +5,21 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  rmdirSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -193,6 +207,23 @@ function codeOf(action: () => unknown): ErrorCode {
   assert.fail("エラーにならなかった");
 }
 
+/**
+ * 権限を変える
+ * 制限が効かない環境（rootなど）では元へ戻してfalseを返す
+ */
+function restrict(path: string, mode: number, enforced: () => boolean): boolean {
+  const original = statSync(path).mode & 0o7777;
+  chmodSync(path, mode);
+
+  // 制限が効いていれば、変えた権限のまま使う
+  if (enforced()) {
+    return true;
+  }
+
+  chmodSync(path, original);
+  return false;
+}
+
 function blockNames(chunk: Chunk, key: string): string[] {
   return [...chunk.raw.getList(key)].map((entry) => (entry as NbtCompound).getString("id"));
 }
@@ -324,22 +355,49 @@ function assertBlock(dimension: Dimension, x: number, y: number, z: number, expe
   assert.equal(dimension.getBlock(x, y, z)!.toString(), expected);
 }
 
-test("save_chunkは書いたチャンクをキャッシュに置く", () => {
+test("chunkが返していないチャンクをsave_chunkしてもキャッシュに置かない", () => {
   withTempWorld((work) => {
     makeWorld(work, [[0, 0]]);
 
     using(openWritable(work), (world) => {
       const dimension = world.dimension("overworld")!;
-      assertBlock(dimension, 1, 0, 1, "minecraft:stone");
-      const other = Chunk.fromNbt(dimension.regionFolder!.readChunk(0, 0)!);
+      const old = dimension.chunk(0, 0)!;
+      const other = Chunk.fromNbt(chunkNbt(0, 0));
       other.setBlock(1, 0, 1, "minecraft:dirt");
 
       dimension.saveChunk(other);
-
       assert.equal(other.isModified, false);
-      assert.equal(dimension.chunk(0, 0), other);
+      // 渡したインスタンスの書き換えは、flushの対象にならない
+      other.setBlock(2, 0, 2, "minecraft:glass");
+      dimension.flush();
+
+      const loaded = dimension.chunk(0, 0)!;
+      assert.notEqual(loaded, other);
+      assert.notEqual(loaded, old);
       assertBlock(dimension, 1, 0, 1, "minecraft:dirt");
-      dimension.setBlock(2, 0, 2, "minecraft:glass");
+      assertBlock(dimension, 2, 0, 2, "minecraft:stone");
+
+      // もう一度書いても、同じように変更の印が下りる
+      dimension.saveChunk(other);
+      assert.equal(other.isModified, false);
+      assertBlock(dimension, 2, 0, 2, "minecraft:glass");
+    });
+  });
+});
+
+test("chunkが返したチャンクをsave_chunkするとキャッシュに残る", () => {
+  withTempWorld((work) => {
+    makeWorld(work, [[0, 0]]);
+
+    using(openWritable(work), (world) => {
+      const dimension = world.dimension("overworld")!;
+      const chunk = dimension.chunk(0, 0)!;
+      chunk.setBlock(1, 0, 1, "minecraft:dirt");
+
+      dimension.saveChunk(chunk);
+      assert.equal(chunk.isModified, false);
+      assert.equal(dimension.chunk(0, 0), chunk);
+      chunk.setBlock(2, 0, 2, "minecraft:glass");
     });
 
     using(MinecraftWorld.open(work), (world) => {
@@ -415,19 +473,59 @@ test("読んだあとにxPosを書き換えたチャンクのsave_chunkは書き
     using(openWritable(work), (world) => {
       const dimension = world.dimension("overworld")!;
       const chunk = dimension.chunk(0, 0)!;
+      chunk.setBlock(2, 0, 2, "minecraft:glass");
       chunk.raw.setInt("xPos", 5);
       dimension.saveChunk(chunk);
 
-      assert.equal(dimension.chunk(5, 0), chunk);
-      // 元の位置はディスクから読み直す
+      assert.equal(chunk.isModified, false);
+      // 書いた位置にもキャッシュせず、元の位置と合わせてリージョンから読み直す
+      assert.notEqual(dimension.chunk(5, 0), chunk);
       assert.notEqual(dimension.chunk(0, 0), chunk);
-      chunk.setBlock(1, 0, 1, "minecraft:dirt");
+      assertBlock(dimension, 82, 0, 2, "minecraft:glass");
+      dimension.setBlock(81, 0, 1, "minecraft:dirt");
     });
 
     assert.ok(readSlot(work, 0, 0).equals(untouched));
     const saved = Chunk.fromNbt(readSlot(work, 5, 0));
     assert.equal(saved.x, 5);
     assert.equal(saved.getBlock(1, 0, 1)!.toString(), "minecraft:dirt");
+  });
+});
+
+test("save_chunkしたチャンクは、書いた位置とそのときのxPosとzPosを覚え直す", () => {
+  withTempWorld((work) => {
+    writeLevel(work);
+    // xPosが位置と食い違うチャンクを2つ置く
+    writeChunk(work, 0, 0, chunkNbt(7, 0));
+    writeChunk(work, 0, 1, chunkNbt(7, 1));
+    const untouched = readSlot(work, 0, 1);
+
+    using(openWritable(work), (world) => {
+      const dimension = world.dimension("overworld")!;
+
+      // キャッシュに残るチャンクは、xPosを0にして書いたあとで7に戻すと、(7, 0)へ書く
+      const kept = dimension.chunk(0, 0)!;
+      kept.raw.setInt("xPos", 0);
+      dimension.saveChunk(kept);
+      kept.raw.setInt("xPos", 7);
+      kept.setBlock(1, 0, 1, "minecraft:dirt");
+      dimension.saveChunk(kept);
+
+      // 別の位置へ移したチャンクも、移した先を読んだ位置として覚え直す
+      const moved = dimension.chunk(0, 1)!;
+      moved.raw.setInt("xPos", 0);
+      moved.raw.setInt("zPos", 2);
+      dimension.saveChunk(moved);
+      moved.raw.setInt("xPos", 7);
+      moved.raw.setInt("zPos", 1);
+      moved.setBlock(1, 0, 1, "minecraft:dirt");
+      dimension.saveChunk(moved);
+    });
+
+    assert.equal(Chunk.fromNbt(readSlot(work, 0, 0)).getBlock(1, 0, 1)!.toString(), "minecraft:stone");
+    assert.equal(Chunk.fromNbt(readSlot(work, 7, 0)).getBlock(1, 0, 1)!.toString(), "minecraft:dirt");
+    assert.ok(readSlot(work, 0, 1).equals(untouched));
+    assert.equal(Chunk.fromNbt(readSlot(work, 7, 1)).getBlock(1, 0, 1)!.toString(), "minecraft:dirt");
   });
 });
 
@@ -466,6 +564,366 @@ test("flushに失敗しても変更は残りやり直せば書ける", () => {
         assertBlock(dimension, x * 16, 0, 0, "minecraft:dirt");
       }
     });
+  });
+});
+
+test("flushはリージョンのz、x、チャンクのz、xの順に書き戻す", () => {
+  withTempWorld((work) => {
+    // 順番がばらばらになるように読む
+    const slots: [number, number][] = [[33, 0], [1, 0], [0, 32], [0, 1], [-1, 0], [32, 0], [0, 0]];
+    makeWorld(work, slots);
+
+    using(openWritable(work), (world) => {
+      const dimension = world.dimension("overworld")!;
+      const written: string[] = [];
+
+      // 書き戻すときの呼び出しを記録して、順番を調べる
+      for (const [x, z] of slots) {
+        const chunk = dimension.chunk(x, z)!;
+        chunk.isModified = true;
+        const build = chunk.buildNbt.bind(chunk);
+        chunk.buildNbt = (options) => {
+          written.push(`${x},${z}`);
+          return build(options);
+        };
+      }
+
+      dimension.flush();
+
+      assert.deepEqual(written, ["-1,0", "0,0", "1,0", "0,1", "32,0", "33,0", "0,32"]);
+    });
+  });
+});
+
+test("flushは1つのチャンクで失敗しても残りを書き戻す", () => {
+  withTempWorld((work) => {
+    makeWorld(work, [[0, 0]]);
+    // 1.13より前のチャンクは書き戻せない
+    writeChunk(work, -40, 0, chunkNbt(-40, 0, 1400));
+
+    // 失敗の内容がcloseのエラーに隠れないよう、usingを使わない
+    const world = openWritable(work);
+    const dimension = world.dimension("overworld")!;
+    const old = dimension.chunk(-40, 0)!;
+    old.isModified = true;
+    dimension.setBlock(1, 0, 1, "minecraft:dirt");
+
+    // 書けないチャンクは変更の印が残り、ほかのチャンクは書かれる
+    assert.equal(codeOf(() => dimension.flush()), ErrorCode.UnsupportedDataVersion);
+    assert.equal(old.isModified, true);
+    assert.equal(dimension.chunk(0, 0)!.isModified, false);
+    assert.equal(Chunk.fromNbt(readSlot(work, 0, 0)).getBlock(1, 0, 1)!.toString(), "minecraft:dirt");
+
+    old.isModified = false;
+    world.close();
+  });
+});
+
+test("flushは1つのフォルダで失敗しても残りのフォルダを書き出す", () => {
+  withTempWorld((work) => {
+    makeWorld(work, [[0, 0]]);
+    const blocked = regionPath(work, 0, 0);
+    const entities = join(work, "dimensions", "minecraft", "overworld", "entities", "r.0.0.mca");
+    const poi = join(work, "dimensions", "minecraft", "overworld", "poi", "r.0.0.mca");
+
+    // 失敗の内容がcloseのエラーに隠れないよう、usingを使わない
+    const world = openWritable(work);
+    const dimension = world.dimension("overworld")!;
+    dimension.setBlock(1, 0, 1, "minecraft:dirt");
+    dimension.entityFolder!.writeChunk(0, 0, chunkNbt(0, 0));
+    dimension.poiFolder!.writeChunk(0, 0, chunkNbt(0, 0));
+
+    // 地形のリージョンだけ書けなくする
+    rmSync(blocked);
+    mkdirSync(blocked);
+    assert.equal(codeOf(() => dimension.flush()), ErrorCode.Io);
+    // closeを待たず、flushだけで残りのフォルダが書かれる
+    assert.ok(existsSync(entities));
+    assert.ok(existsSync(poi));
+
+    rmdirSync(blocked);
+    world.close();
+    assert.equal(Chunk.fromNbt(readSlot(work, 0, 0)).getBlock(1, 0, 1)!.toString(), "minecraft:dirt");
+  });
+});
+
+test("closeは1つのフォルダで失敗しても残りのフォルダを閉じ、呼び直せる", () => {
+  // 書けなくするフォルダを入れ替えて調べる
+  for (const failing of ["region", "entities", "poi"]) {
+    withTempWorld((work) => {
+      makeWorld(work, [[0, 0]]);
+      const blocked = join(work, "dimensions", "minecraft", "overworld", failing, "r.0.0.mca");
+
+      // 失敗の内容がcloseのエラーに隠れないよう、usingを使わない
+      const world = openWritable(work);
+      const dimension = world.dimension("overworld")!;
+      const folders = {
+        region: dimension.regionFolder!,
+        entities: dimension.entityFolder!,
+        poi: dimension.poiFolder!,
+      };
+
+      // どのフォルダにも、まだ書き出していない変更を作る
+      for (const folder of Object.values(folders)) {
+        folder.writeChunk(0, 0, chunkNbt(0, 0));
+      }
+
+      rmSync(blocked, { force: true });
+      mkdirSync(blocked, { recursive: true });
+      assert.equal(codeOf(() => dimension.close()), ErrorCode.Io);
+      assert.equal(world.dimension("overworld"), dimension);
+
+      // 失敗していないフォルダは閉じ、失敗したフォルダは変更を持ったまま残る
+      for (const [name, folder] of Object.entries(folders)) {
+        // 失敗したフォルダは開いたままになる
+        if (name === failing) {
+          assert.equal(folder.cachedRegionCount, 1, `${failing}: ${name}`);
+          continue;
+        }
+
+        assert.equal(folder.cachedRegionCount, 0, `${failing}: ${name}`);
+        assert.equal(codeOf(() => folder.flush()), ErrorCode.InvalidArgument, `${failing}: ${name}`);
+      }
+
+      // 閉じ終わったフォルダは手放しているので、呼び直すと残りだけを閉じる
+      rmdirSync(blocked);
+      dimension.close();
+      assert.equal(codeOf(() => dimension.chunk(0, 0)), ErrorCode.InvalidArgument);
+      assert.ok(statSync(blocked).isFile());
+      world.close();
+    });
+  }
+});
+
+test("closeに失敗した次元は、閉じ終わったフォルダを開き直して使える", () => {
+  withTempWorld((work) => {
+    makeWorld(work, [[0, 0]]);
+    const blocked = regionPath(work, 0, 0);
+    const world = openWritable(work);
+    const dimension = world.dimension("overworld")!;
+    dimension.setBlock(1, 0, 1, "minecraft:dirt");
+    const entities = dimension.entityFolder!;
+    entities.writeChunk(0, 0, chunkNbt(0, 0));
+
+    rmSync(blocked);
+    mkdirSync(blocked);
+    assert.equal(codeOf(() => dimension.close()), ErrorCode.Io);
+    assert.notEqual(dimension.entityFolder, entities);
+    assert.equal(dimension.entityFolder!.hasChunk(0, 0), true);
+
+    rmdirSync(blocked);
+    world.close();
+  });
+});
+
+test("flushは開いておける数を超えるリージョンがあっても、書けないリージョンのほかをすべて書く", () => {
+  withTempWorld((work) => {
+    const slots: [number, number][] = [];
+
+    // 10個のリージョンに1つずつチャンクを置く
+    for (let region = 0; region < 10; region++) {
+      slots.push([region * 32, 0]);
+    }
+
+    makeWorld(work, slots);
+    const blocked = regionPath(work, 0, 0);
+    const world = openWritable(work);
+    const dimension = world.dimension("overworld")!;
+
+    // 後ろのリージョンから順に編集し、r.0.0は開いたままにする
+    for (const [chunkX] of [...slots].reverse()) {
+      dimension.setBlock(chunkX * 16, 0, 0, "minecraft:dirt");
+    }
+
+    // 書き戻すあいだにいちばん古くなるr.0.0を書けなくする
+    rmSync(blocked);
+    mkdirSync(blocked);
+    assert.equal(codeOf(() => dimension.flush()), ErrorCode.Io);
+
+    // ほかのリージョンはすべて書かれている
+    for (const [chunkX] of slots.slice(1)) {
+      const saved = Chunk.fromNbt(readSlot(work, chunkX, 0));
+      assert.equal(saved.getBlock(0, 0, 0)!.toString(), "minecraft:dirt", `${chunkX}`);
+    }
+
+    // 書けるようにして呼び直すと、残りも書かれる
+    rmdirSync(blocked);
+    dimension.flush();
+    assert.equal(Chunk.fromNbt(readSlot(work, 0, 0)).getBlock(0, 0, 0)!.toString(), "minecraft:dirt");
+    world.close();
+  });
+});
+
+// ------------------------------------------------------------------
+// 次元やワールドをまたぐsave_chunk
+// ------------------------------------------------------------------
+
+/** overworldとthe_netherの(0, 0)にチャンクを置き、overworldの(0, 0, 0)だけをガラスにする */
+function makeCopySource(directory: string): void {
+  makeWorld(directory, []);
+  const source = Chunk.fromNbt(chunkNbt(0, 0));
+  source.setBlock(0, 0, 0, "minecraft:glass");
+  writeChunk(directory, 0, 0, source.toNbt());
+
+  const nether = join(directory, "dimensions", "minecraft", "the_nether", "region");
+  mkdirSync(nether, { recursive: true });
+  const file = RegionFile.open(join(nether, "r.0.0.mca"), RegionFileMode.ReadWrite);
+  file.writeChunk(0, 0, chunkNbt(0, 0));
+  file.close();
+}
+
+/** 保存されたワールドのブロックを調べる */
+function assertSaved(directory: string, dimensionId: string, x: number, z: number, expected: string): void {
+  using(MinecraftWorld.open(directory), (world) => {
+    assertBlock(world.dimension(dimensionId)!, x, 0, z, expected);
+  });
+}
+
+/** 次元を取得する順の違いを調べるための2通り */
+const DIMENSION_ORDERS: string[][] = [
+  ["overworld", "the_nether"],
+  ["the_nether", "overworld"],
+];
+
+test("別の次元へ写したあとの編集は、編集した側だけに保存される", () => {
+  // 次元を取得する順と、編集する側を入れ替えて調べる
+  for (const order of DIMENSION_ORDERS) {
+    // 編集する次元を入れ替える
+    for (const edited of ["overworld", "the_nether"]) {
+      withTempWorld((work) => {
+        makeCopySource(work);
+
+        using(openWritable(work), (world) => {
+          // 指定の順に次元を取得する
+          for (const id of order) {
+            world.dimension(id);
+          }
+
+          const overworld = world.dimension("overworld")!;
+          const nether = world.dimension("the_nether")!;
+          nether.saveChunk(overworld.chunk(0, 0)!);
+          world.dimension(edited)!.setBlock(1, 0, 1, "minecraft:dirt");
+        });
+
+        // 編集していない側は、写した時点の内容のまま
+        for (const id of order) {
+          let expected = "minecraft:stone";
+          // 編集した側の次元だけ土になっている
+          if (id === edited) {
+            expected = "minecraft:dirt";
+          }
+
+          assertSaved(work, id, 1, 1, expected);
+          assertSaved(work, id, 0, 0, "minecraft:glass");
+        }
+      });
+    }
+  }
+});
+
+test("別のワールドへ写したあとの編集は、編集した側だけに保存される", () => {
+  // 閉じる順と、編集する側を入れ替えて調べる
+  for (const sourceFirst of [true, false]) {
+    // 編集する側を入れ替える
+    for (const editSource of [true, false]) {
+      withTempWorld((work) => {
+        const sourceDirectory = join(work, "source");
+        const targetDirectory = join(work, "target");
+        makeWorld(sourceDirectory, [[0, 0]]);
+        makeWorld(targetDirectory, [[0, 0]]);
+
+        const source = openWritable(sourceDirectory);
+        const target = openWritable(targetDirectory);
+        const chunk = source.dimension("overworld")!.chunk(0, 0)!;
+        target.dimension("overworld")!.saveChunk(chunk);
+
+        let edited = target;
+        // 写し元を編集する回
+        if (editSource) {
+          edited = source;
+        }
+        edited.dimension("overworld")!.setBlock(1, 0, 1, "minecraft:dirt");
+
+        let order = [target, source];
+        // 写し元を先に閉じる回
+        if (sourceFirst) {
+          order = [source, target];
+        }
+        // 指定の順に閉じる
+        for (const world of order) {
+          world.close();
+        }
+
+        let inSource = "minecraft:stone";
+        let inTarget = "minecraft:dirt";
+        // 写し元を編集した回は、土になる側が入れ替わる
+        if (editSource) {
+          inSource = "minecraft:dirt";
+          inTarget = "minecraft:stone";
+        }
+        assertSaved(sourceDirectory, "overworld", 1, 1, inSource);
+        assertSaved(targetDirectory, "overworld", 1, 1, inTarget);
+      });
+    }
+  }
+});
+
+test("未保存の変更があるまま写すと、写し元と写し先の両方に保存される", () => {
+  // 次元を取得する順を入れ替えて調べる
+  for (const order of DIMENSION_ORDERS) {
+    withTempWorld((work) => {
+      makeCopySource(work);
+
+      using(openWritable(work), (world) => {
+        // 指定の順に次元を取得する
+        for (const id of order) {
+          world.dimension(id);
+        }
+
+        const overworld = world.dimension("overworld")!;
+        overworld.setBlock(1, 0, 1, "minecraft:dirt");
+        const chunk = overworld.chunk(0, 0)!;
+        world.dimension("the_nether")!.saveChunk(chunk);
+
+        // 写し元の次元が書くまで、変更の印は残る
+        assert.equal(chunk.isModified, true);
+      });
+
+      assertSaved(work, "overworld", 1, 1, "minecraft:dirt");
+      assertSaved(work, "the_nether", 1, 1, "minecraft:dirt");
+    });
+  }
+});
+
+test("1つの次元に書けなくても、closeはほかの次元を書き出し、呼び直せる", () => {
+  withTempWorld((work) => {
+    makeCopySource(work);
+    writeChunk(work, 32, 0, chunkNbt(32, 0));
+    const blocked = regionPath(work, 0, 0);
+    const world = openWritable(work);
+    // 先に取得した次元で失敗しても、後の次元が書かれることを調べる
+    const overworld = world.dimension("overworld")!;
+    const nether = world.dimension("the_nether")!;
+    overworld.setBlock(1, 0, 1, "minecraft:dirt");
+    overworld.setBlock(513, 0, 1, "minecraft:dirt");
+    nether.setBlock(1, 0, 1, "minecraft:dirt");
+
+    // overworldのr.0.0.mcaだけ書けなくする
+    rmSync(blocked);
+    mkdirSync(blocked);
+    assert.equal(codeOf(() => world.close()), ErrorCode.Io);
+    assertSaved(work, "the_nether", 1, 1, "minecraft:dirt");
+    assert.equal(Chunk.fromNbt(readSlot(work, 32, 0)).getBlock(1, 0, 1)!.toString(), "minecraft:dirt");
+
+    // ワールドも失敗した次元も、閉じた扱いにしない
+    assert.equal(world.dimension("overworld"), overworld);
+    assert.equal(codeOf(() => nether.chunk(0, 0)), ErrorCode.InvalidArgument);
+
+    rmdirSync(blocked);
+    world.close();
+    assert.equal(codeOf(() => world.dimension("overworld")), ErrorCode.InvalidArgument);
+    assertSaved(work, "overworld", 1, 1, "minecraft:dirt");
+    assertSaved(work, "overworld", 0, 0, "minecraft:glass");
   });
 });
 
@@ -566,6 +1024,94 @@ test("一つ目の構成でもData.spawnがあればそこから読む", () => {
     using(MinecraftWorld.open(work), (world) => {
       assert.deepEqual(Array.from(world.level.spawnPos), [467, 4, -120]);
       assert.equal(world.level.spawnDimension, "minecraft:the_end");
+    });
+  });
+});
+
+test("save_levelが失敗したらlevel.dat.tmpを残さない", () => {
+  withTempWorld((work) => {
+    writeLevel(work);
+    const original = readFileSync(join(work, "level.dat"));
+    // level.dat_oldが空でないフォルダなら、退避で失敗する
+    mkdirSync(join(work, "level.dat_old", "keep"), { recursive: true });
+
+    using(openWritable(work), (world) => {
+      assert.equal(codeOf(() => world.saveLevel()), ErrorCode.Io);
+    });
+
+    assert.ok(!existsSync(join(work, "level.dat.tmp")));
+    assert.deepEqual(readFileSync(join(work, "level.dat")), original);
+  });
+});
+
+test("save_levelは自分で作っていないlevel.dat.tmpを消さない", (context) => {
+  withTempWorld((work) => {
+    writeLevel(work);
+    const temporary = join(work, "level.dat.tmp");
+
+    using(openWritable(work), (world) => {
+      // 同じ名前のフォルダがあれば、開けずに失敗する
+      mkdirSync(temporary);
+      assert.equal(codeOf(() => world.saveLevel()), ErrorCode.Io);
+      assert.ok(statSync(temporary).isDirectory());
+
+      rmdirSync(temporary);
+      writeFileSync(temporary, "keep");
+      const writable = (): boolean => {
+        try {
+          closeSync(openSync(temporary, "r+"));
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      // 権限による制限が効かない環境では、書き込み禁止のファイルは確かめられない
+      if (!restrict(temporary, 0o444, () => !writable())) {
+        context.skip();
+        return;
+      }
+
+      assert.equal(codeOf(() => world.saveLevel()), ErrorCode.Io);
+      assert.equal(readFileSync(temporary, "utf8"), "keep");
+    });
+  });
+});
+
+test("save_levelの後始末に失敗しても、元のエラーを返す", (context) => {
+  withTempWorld((work) => {
+    writeLevel(work);
+    // 前から残っている一時ファイルには書けるが、フォルダが書き込み禁止なので退避も削除もできない
+    writeFileSync(join(work, "level.dat.tmp"), "");
+    const creatable = (): boolean => {
+      const probe = join(work, "probe");
+
+      try {
+        closeSync(openSync(probe, "wx"));
+      } catch {
+        return false;
+      }
+
+      unlinkSync(probe);
+      return true;
+    };
+
+    using(openWritable(work), (world) => {
+      // 権限による制限が効かない環境では確かめられない
+      if (!restrict(work, 0o555, () => !creatable())) {
+        context.skip();
+        return;
+      }
+
+      try {
+        assert.throws(
+          () => world.saveLevel(),
+          (error: SpringNbtError) =>
+            error.code === ErrorCode.Io && (error.cause as NodeJS.ErrnoException).syscall === "copyfile",
+        );
+      } finally {
+        chmodSync(work, 0o755);
+      }
     });
   });
 });

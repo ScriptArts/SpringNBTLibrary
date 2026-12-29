@@ -8,7 +8,7 @@
  *
  * `RegionFile`はファイル全体をメモリへ載せるため、キャッシュには`maxCachedRegions`件の上限がある
  * 上限を超えると、最も長く使われていないものから書き出して閉じる
- * 書き出せなかったリージョンは閉じずに残し、IOエラーになる
+ * 書き出せなかったリージョンは閉じずに残して次に古いものを閉じ、1つも閉じられなければIOエラーになる
  * 大きなワールドを端から走査してもメモリを使い切らない
  *
  * このため`region()`が返した参照は、**別のリージョンへアクセスすると閉じられている場合がある**
@@ -187,21 +187,47 @@ export class RegionFolder {
     this.#recentlyUsed.push(key);
   }
 
-  /** 新しく1件開けるよう、上限を下回るまで古いものを閉じる */
+  /**
+   * 新しく1件開けるよう、上限を下回るまで古いものから閉じる
+   *
+   * 閉じられないリージョンは変更を持ったまま残し、次に古いものを閉じる
+   * 閉じられなかったリージョンの並びは変えない
+   * 1つも閉じられなければ、最初のエラーを投げる
+   */
   #evictUntilBelowLimit(): void {
-    // 上限に達している間、いちばん長く使っていないものから閉じる
-    while (this.#cache.size >= this.maxCachedRegions && this.#recentlyUsed.length > 0) {
-      const oldest = this.#recentlyUsed[0];
-      const file = this.#cache.get(oldest);
+    let firstError: SpringNbtError | undefined;
 
-      if (file !== undefined) {
-        // 閉じる前に必ず書き出す
-        // 書き出せなければ例外が出るので、キャッシュに残したままになる
-        file.close();
-        this.#cache.delete(oldest);
+    // 閉じられたものから順にキャッシュから外すので、並びを写してから古い順にたどる
+    for (const key of [...this.#recentlyUsed]) {
+      // 空きができたら、残りは開いたままにする
+      if (this.#cache.size < this.maxCachedRegions) {
+        return;
       }
 
-      this.#recentlyUsed.shift();
+      try {
+        // 閉じる前に必ず書き出す
+        this.#cache.get(key)!.close();
+      } catch (error) {
+        // ライブラリのエラー以外は、そのまま呼び出し元へ伝える
+        if (!(error instanceof SpringNbtError)) {
+          throw error;
+        }
+
+        // 1つも閉じられないときに知らせるのは最初のエラー
+        if (firstError === undefined) {
+          firstError = error;
+        }
+
+        continue;
+      }
+
+      this.#cache.delete(key);
+      this.#recentlyUsed.splice(this.#recentlyUsed.indexOf(key), 1);
+    }
+
+    // 空きを作れないまま開くと、上限を超える
+    if (firstError !== undefined && this.#cache.size >= this.maxCachedRegions) {
+      throw firstError;
     }
   }
 

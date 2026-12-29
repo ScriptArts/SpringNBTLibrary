@@ -12,12 +12,16 @@ import { SpringNbtError } from "../errors.js";
  * @internal
  */
 export function ensureInt32Coordinates(x: number, z: number): void {
-  // XとZを順に調べる
-  for (const value of [x, z]) {
-    // 整数でない値とi32の外の値を弾く
-    if (!Number.isInteger(value) || value < -2147483648 || value > 2147483647) {
-      throw SpringNbtError.invalidArgument(`座標がi32の整数でない: ${value}`);
-    }
+  // 座標を作るたびに呼ぶので、配列を作らずに1つずつ調べる
+  ensureInt32(x);
+  ensureInt32(z);
+}
+
+/** 座標の片方が、i32に収まる整数であることを確かめる */
+function ensureInt32(value: number): void {
+  // 整数でない値とi32の外の値を弾く
+  if (!Number.isInteger(value) || value < -2147483648 || value > 2147483647) {
+    throw SpringNbtError.invalidArgument(`座標がi32の整数でない: ${value}`);
   }
 }
 
@@ -26,10 +30,16 @@ export function ensureInt32Coordinates(x: number, z: number): void {
  * 1リージョンは32×32チャンクを担当する
  */
 export class RegionPos {
+  /**
+   * @throws {SpringNbtError} i32に収まる整数でない座標の場合（INVALID_ARGUMENT）
+   */
   constructor(
     readonly x: number,
     readonly z: number,
-  ) {}
+  ) {
+    // 小数やi32の外の値を持つ座標は作らせない
+    ensureInt32Coordinates(x, z);
+  }
 
   /** このリージョンのファイル名（`r.X.Z.mca`） */
   get fileName(): string {
@@ -94,10 +104,16 @@ export class RegionPos {
 
 /** チャンクの絶対座標 */
 export class ChunkPos {
+  /**
+   * @throws {SpringNbtError} i32に収まる整数でない座標の場合（INVALID_ARGUMENT）
+   */
   constructor(
     readonly x: number,
     readonly z: number,
-  ) {}
+  ) {
+    // 小数やi32の外の値を持つ座標は作らせない
+    ensureInt32Coordinates(x, z);
+  }
 
   /**
    * このチャンクを含むリージョンの座標

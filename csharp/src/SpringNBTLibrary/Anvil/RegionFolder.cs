@@ -15,7 +15,7 @@ namespace SpringNBTLibrary.Anvil;
 /// <para>
 /// <see cref="RegionFile"/>はファイル全体をメモリへ載せるため、キャッシュには<see cref="MaxCachedRegions"/>件の上限がある
 /// 上限を超えると、最も長く使われていないものから書き出して閉じる
-/// 書き出せなかったリージョンは閉じずに残し、IOエラーになる
+/// 書き出せなかったリージョンは閉じずに残して次に古いものを閉じ、1つも閉じられなければIOエラーになる
 /// 大きなワールドを端から走査してもメモリを使い切らない
 /// </para>
 /// <para>
@@ -214,21 +214,48 @@ public sealed class RegionFolder : IDisposable
     }
 
     /// <summary>新しく1件開けるよう、上限を下回るまで古いものを閉じる</summary>
+    /// <remarks>
+    /// 閉じられないリージョンは開いたまま残し、次に古いものを閉じる
+    /// 1つも閉じられない場合は、最初のエラーを返す
+    /// </remarks>
     private void EvictUntilBelowLimit()
     {
-        // 上限に達している間、いちばん長く使っていないものから閉じる
-        while (cache.Count >= MaxCachedRegions && recentlyUsed.First is not null)
-        {
-            RegionPos oldest = recentlyUsed.First.Value;
+        SpringNbtException? firstError = null;
+        LinkedListNode<RegionPos>? node = recentlyUsed.First;
 
-            if (cache.TryGetValue(oldest, out RegionFile? file))
+        // 上限に達している間、いちばん長く使っていないものから閉じる
+        while (cache.Count >= MaxCachedRegions && node is not null)
+        {
+            RegionPos position = node.Value;
+            // 列から外すと次の要素をたどれなくなるので、先に覚える
+            node = node.Next;
+
+            // 閉じる前に必ず書き出す
+            if (cache.TryGetValue(position, out RegionFile? file))
             {
-                // 閉じる前に必ず書き出す
-                // 書き出せなければ例外が出るので、キャッシュに残したままになる
-                file.Close();
+                try
+                {
+                    file.Close();
+                }
+                catch (SpringNbtException error)
+                {
+                    // 書き出せないリージョンは並びを変えずに残す
+                    if (firstError is null)
+                    {
+                        firstError = error;
+                    }
+
+                    continue;
+                }
             }
 
-            Forget(oldest);
+            Forget(position);
+        }
+
+        // 1つも閉じられなければ、上限を超えて開かないよう、最初のエラーを知らせる
+        if (cache.Count >= MaxCachedRegions)
+        {
+            Rethrow(firstError);
         }
     }
 
@@ -388,7 +415,7 @@ public sealed class RegionFolder : IDisposable
     }
 
     /// <summary>覚えておいたエラーがあれば、元のスタックトレースのまま送出する</summary>
-    private static void Rethrow(SpringNbtException? error)
+    internal static void Rethrow(SpringNbtException? error)
     {
         // 失敗が1つも無ければ何もしない
         if (error is not null)

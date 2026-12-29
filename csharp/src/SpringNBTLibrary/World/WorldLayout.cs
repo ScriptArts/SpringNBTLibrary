@@ -445,7 +445,7 @@ internal sealed class WorldLayout
         // 1.21.8までのlevel.datには、スポーン地点の次元を持つキーが無い
         if (Legacy && !data.ContainsKey("spawn"))
         {
-            throw SpringNbtException.UnsupportedFeature("26.1より前のlevel.datにはスポーン地点の次元が無い");
+            throw SpringNbtException.UnsupportedFeature("Data.spawnの無いlevel.dat（1.21.8まで）には、スポーン地点の次元が無い");
         }
 
         return data.GetCompound("spawn").GetString("dimension");

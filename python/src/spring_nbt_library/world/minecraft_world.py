@@ -113,7 +113,7 @@ class LevelData:
     def spawn_dimension(self) -> str:
         """スポーン地点の次元ID
 
-        26.1より前の``level.dat``には無いので、``UNSUPPORTED_FEATURE``になる
+        ``Data.spawn``が無い``level.dat``（1.21.8まで）でだけ、``UNSUPPORTED_FEATURE``になる
         """
         return self._layout.spawn_dimension(self.data)
 
@@ -253,10 +253,17 @@ class Dimension:
         return chunk
 
     def save_chunk(self, chunk: Chunk) -> None:
-        """チャンクを書き戻し、キャッシュをそのチャンクに置き換える
+        """チャンクを書き戻す
 
         :meth:`chunk`が返したチャンクは読んだ位置へ書く
         読んだあとにxPosかzPosを書き換えたチャンクと、ほかのチャンクは、xPosとzPosの位置へ書く
+
+        書く位置にこの次元がキャッシュしているチャンク自身を渡した場合は、キャッシュに残して変更の印を下ろす
+        ほかのチャンクはキャッシュに置かず、書いた位置の別のチャンクもキャッシュから外すので、次の:meth:`chunk`は読み直す
+        キャッシュに無いチャンクをそのあと書き換えても、この次元の:meth:`flush`では書かれない
+
+        別の次元やワールドで読んだチャンクと、この次元のキャッシュから外れたチャンクは、変更の印も読んだ位置も変えない
+        読んだ次元の:meth:`flush`が、残っている変更を書き戻せるようにするため
 
         :raises SpringNbtError: 同じ位置のキャッシュに別のチャンクがあり、
             未保存の変更を持つ場合（INVALID_ARGUMENT）
@@ -278,16 +285,31 @@ class Dimension:
                 "チャンク (%d, %d) には未保存の変更がある。先にflushすること" % key)
 
         folder.write_chunk(key[0], key[1], chunk._build_nbt(self._options.chunk_write))
-        chunk.is_modified = False
+
+        # 書いた位置のキャッシュにあるチャンク自身は、そのまま使い続ける
+        if cached is chunk:
+            chunk.is_modified = False
+            # 次に書く位置が今回と同じになるよう、今のxPosとzPosを覚え直す
+            chunk._mark_read(key)
+            return
+
+        # 別のチャンクが残ると書いた内容が読めないので外し、次はリージョンから読み直す
+        if cached is not None:
+            del self._chunk_cache[key]
+
         previous = chunk._read_position
 
-        # 別の位置へ移したチャンクを元の位置のキャッシュに残すと、次のflushが元の位置へ書き戻す
-        # ほかのインスタンスはそのまま残す
-        if previous is not None and previous != key and self._chunk_cache.get(previous) is chunk:
-            del self._chunk_cache[previous]
+        # どの次元のchunkも返していないチャンクは、変更の印だけを下ろす
+        if previous is None:
+            chunk.is_modified = False
+            return
 
-        chunk._mark_read(key)
-        self._chunk_cache[key] = chunk
+        # 別の位置へ移したチャンクを元の位置のキャッシュに残すと、次のflushが元の位置へ書き戻す
+        # 別の次元やワールドが読んだチャンクなどは、読んだ側のflushで書けるよう何も変えない
+        if self._chunk_cache.get(previous) is chunk:
+            del self._chunk_cache[previous]
+            chunk.is_modified = False
+            chunk._mark_read(key)
 
     def get_block(self, x: int, y: int, z: int) -> Optional[BlockState]:
         """絶対座標でブロックを取得する
@@ -348,40 +370,96 @@ class Dimension:
         chunk.set_biome(x & 15, y, z & 15, biome)
 
     def flush(self) -> None:
-        """変更したチャンクをすべて書き戻し、リージョンをディスクへ反映する"""
+        """変更したチャンクをすべて書き戻し、リージョンをディスクへ反映する
+
+        1つのチャンクかフォルダで失敗しても残りをすべて試し、最初のエラーを返す
+        書き戻せなかったチャンクの変更の印は残る
+        """
         self._ensure_open()
 
         if not self._options.writable:
             return
 
+        first_error = None
+
         # 印の立っているチャンクだけを、読んだ位置へ書き戻す
-        for (chunk_x, chunk_z), chunk in self._chunk_cache.items():
+        # 開いておけるリージョンの数を超えても同じリージョンを何度も書き出さないよう、リージョンごとにまとめる
+        for (chunk_x, chunk_z), chunk in sorted(self._chunk_cache.items(), key=_write_order):
             # 触っていないチャンクは書き戻さない
-            if chunk.is_modified:
+            if not chunk.is_modified:
+                continue
+
+            try:
                 self.region_folder().write_chunk(
                     chunk_x, chunk_z, chunk._build_nbt(self._options.chunk_write))
-                chunk.is_modified = False
+            except SpringNbtError as error:
+                # 残りを書き戻してから、最初のエラーを知らせる
+                if first_error is None:
+                    first_error = error
+
+                continue
+
+            chunk.is_modified = False
 
         # 開いているフォルダだけを書き出す
         for folder in (self._regions, self._entities, self._poi):
             # 開いていないフォルダは触らない
-            if folder is not None:
+            if folder is None:
+                continue
+
+            try:
                 folder.flush()
+            except SpringNbtError as error:
+                # 残りを書き出してから、最初のエラーを知らせる
+                if first_error is None:
+                    first_error = error
+
+        # 失敗があれば、すべて試したあとで最初のエラーを知らせる
+        if first_error is not None:
+            raise first_error
 
     def close(self) -> None:
-        """変更を書き戻してから閉じる"""
+        """変更を書き戻してから閉じる
+
+        1つ失敗しても残りをすべて試し、最初のエラーを返す
+        失敗した場合は次元を閉じないので、もう一度呼べばやり直せる
+        """
         if self._closed:
             return
 
+        first_error = None
+
         # 書き込みモードなら、閉じる前に変更を反映する
         if self._options.writable:
-            self.flush()
+            try:
+                self.flush()
+            except SpringNbtError as error:
+                # フォルダを閉じてから知らせる
+                first_error = error
 
         # 開いているフォルダだけを閉じる
-        for folder in (self._regions, self._entities, self._poi):
+        for attribute in ("_regions", "_entities", "_poi"):
+            folder = getattr(self, attribute)
+
             # 開いていないフォルダは触らない
-            if folder is not None:
+            if folder is None:
+                continue
+
+            try:
                 folder.close()
+            except SpringNbtError as error:
+                # 残りを閉じてから、最初のエラーを知らせる
+                if first_error is None:
+                    first_error = error
+
+                continue
+
+            # 閉じたフォルダは手放し、次元を使い続ける場合は開き直す
+            setattr(self, attribute, None)
+
+        # 失敗があれば、次元を閉じた扱いにせず最初のエラーを知らせる
+        if first_error is not None:
+            raise first_error
 
         self._chunk_cache.clear()
         self._closed = True
@@ -551,6 +629,7 @@ class MinecraftWorld:
 
         ``level.dat``がおかしくなるとワールド全体が開けなくなるため、
         一時ファイルへ書いて内容をディスクへ確実に書き出してから、既存の``level.dat``を``level.dat_old``へ退避し、最後に置き換える
+        失敗した場合は、書き込み用に開いた一時ファイルを消す
         """
         self._ensure_open()
 
@@ -562,10 +641,13 @@ class MinecraftWorld:
         backup = path + "_old"
 
         encoded = write_bytes(self.level.to_named_tag())
+        # 同じ名前のフォルダなどを消さないよう、開けた一時ファイルだけを後始末する
+        leftover = False
 
         try:
             # 一時ファイルへ書き、置き換える前に内容をディスクへ確実に書き出す
             with open(temporary, "wb") as handle:
+                leftover = True
                 handle.write(encoded)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -575,17 +657,38 @@ class MinecraftWorld:
                 shutil.copyfile(path, backup)
 
             os.replace(temporary, path)
+            leftover = False
         except OSError as error:
             raise SpringNbtError(ErrorCode.IO, "level.dat を書けない: %s" % path) from error
+        finally:
+            # 置き換えに至らなかった一時ファイルを残さない
+            if leftover:
+                _discard_temporary(temporary)
 
     def close(self) -> None:
-        """開いている次元をすべて閉じる"""
+        """開いている次元をすべて閉じる
+
+        1つ失敗しても残りをすべて閉じてから、最初のエラーを返す
+        失敗した場合はワールドを閉じないので、もう一度呼べば残りを閉じられる
+        """
         if self._closed:
             return
 
+        first_error = None
+
         # 開いている次元をすべて閉じる
+        # 閉じ終わった次元のcloseは何もしない
         for dimension in self._dimensions.values():
-            dimension.close()
+            try:
+                dimension.close()
+            except SpringNbtError as error:
+                # 残りの次元を閉じてから、最初のエラーを知らせる
+                if first_error is None:
+                    first_error = error
+
+        # 失敗があれば、ワールドを閉じた扱いにせず最初のエラーを知らせる
+        if first_error is not None:
+            raise first_error
 
         self._dimensions.clear()
         self._closed = True
@@ -593,6 +696,15 @@ class MinecraftWorld:
     def _ensure_open(self) -> None:
         if self._closed:
             raise SpringNbtError.invalid_argument("既に閉じられたワールド")
+
+
+def _discard_temporary(path: str) -> None:
+    """失敗の後始末として一時ファイルを消す"""
+    try:
+        os.remove(path)
+    except OSError:
+        # 後始末の失敗で、元のエラーを隠さない
+        return
 
 
 def _check_session_lock(directory: str) -> None:
@@ -654,6 +766,14 @@ def _with_format_data_version(options: WorldOpenOptions) -> WorldOpenOptions:
         chunk_read=chunk_read,
         chunk_write=options.chunk_write,
         format_data_version=options.format_data_version)
+
+
+def _write_order(item: Tuple[Tuple[int, int], Chunk]) -> Tuple[int, int, int, int]:
+    """キャッシュのチャンクを書き戻す順の鍵
+    リージョンのz、x、チャンクのz、xの順に比べる
+    """
+    chunk_x, chunk_z = item[0]
+    return (chunk_z >> 5, chunk_x >> 5, chunk_z, chunk_x)
 
 
 def _normalize_dimension_id(dimension_id: str) -> str:

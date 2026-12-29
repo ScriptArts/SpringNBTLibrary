@@ -298,9 +298,17 @@ public sealed class RegionFile : IDisposable
     }
 
     /// <summary>存在するチャンクの座標を、ロケーションテーブルの並び順で列挙する</summary>
+    /// <remarks>座標がintに収まらないチャンクは、どのメソッドでも指せないので含めない</remarks>
     public IEnumerable<ChunkPos> ChunkPositions()
     {
         EnsureOpen();
+
+        // 1リージョンは32の倍数から始まる32チャンクなので、チャンク座標がintに収まるかはリージョンごとに決まる
+        if (RegionX < int.MinValue / 32 || RegionX > int.MaxValue / 32
+            || RegionZ < int.MinValue / 32 || RegionZ > int.MaxValue / 32)
+        {
+            yield break;
+        }
 
         // 添字の昇順に走査する（localZが外、localXが内）
         for (int index = 0; index < ChunkCount; index++)

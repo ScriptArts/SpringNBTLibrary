@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using SpringNBTLibrary.Anvil;
 using SpringNBTLibrary.Nbt;
 
@@ -1336,6 +1337,56 @@ public class RegionFileTests : IDisposable
     }
 
     [Fact]
+    public void FolderEvictionSkipsARegionThatCannotBeClosed()
+    {
+        string blocked = Path.Combine(workDirectory, "r.0.0.mca");
+        using RegionFolder folder = RegionFolder.Open(workDirectory, RegionFileMode.ReadWrite, 3);
+        folder.WriteChunk(0, 0, SampleChunk(0, 0));
+        // いちばん古いリージョンだけ書けなくする
+        Directory.CreateDirectory(blocked);
+        folder.WriteChunk(32, 0, SampleChunk(32, 0));
+        folder.WriteChunk(64, 0, SampleChunk(64, 0));
+
+        // 次に古いリージョンを閉じるので、上限を超えずに開ける
+        folder.WriteChunk(96, 0, SampleChunk(96, 0));
+        Assert.Equal(3, folder.CachedRegionCount);
+        Assert.True(File.Exists(Path.Combine(workDirectory, "r.1.0.mca")));
+
+        // 閉じられなかったリージョンは最近使った扱いにしないので、書けるようになれば最初に閉じる
+        Directory.Delete(blocked);
+        folder.WriteChunk(128, 0, SampleChunk(128, 0));
+        Assert.Equal(3, folder.CachedRegionCount);
+        Assert.False(File.Exists(Path.Combine(workDirectory, "r.2.0.mca")));
+        Assert.Equal(0, RegionFile.Open(blocked).ReadChunk(0, 0)!.GetInt("xPos"));
+    }
+
+    [Fact]
+    public void FolderEvictionFailsWithTheFirstErrorWhenNothingCanBeClosed()
+    {
+        using RegionFolder folder = RegionFolder.Open(workDirectory, RegionFileMode.ReadWrite, 2);
+        folder.WriteChunk(0, 0, SampleChunk(0, 0));
+        folder.WriteChunk(32, 0, SampleChunk(32, 0));
+        string first = Path.Combine(workDirectory, "r.0.0.mca");
+        string second = Path.Combine(workDirectory, "r.1.0.mca");
+        Directory.CreateDirectory(first);
+        Directory.CreateDirectory(second);
+
+        SpringNbtException error = Assert.Throws<SpringNbtException>(
+            () => folder.WriteChunk(64, 0, SampleChunk(64, 0)));
+
+        // いちばん古いリージョンのエラーを返し、どちらの変更も残す
+        Assert.Equal(ErrorCode.Io, error.Code);
+        Assert.Contains("r.0.0.mca", error.Message);
+        Assert.Equal(2, folder.CachedRegionCount);
+
+        Directory.Delete(first);
+        Directory.Delete(second);
+        folder.Flush();
+        Assert.True(RegionFile.Open(first).HasChunk(0, 0));
+        Assert.True(RegionFile.Open(second).HasChunk(32, 0));
+    }
+
+    [Fact]
     public void FolderFlushAndCloseTryEveryRegion()
     {
         string blocked = Path.Combine(workDirectory, "r.0.0.mca");
@@ -1400,6 +1451,47 @@ public class RegionFileTests : IDisposable
         }
 
         Assert.Empty(Names(workDirectory));
+    }
+
+    [Fact]
+    public void FolderChecksMissingRegionsWithoutExceptions()
+    {
+        int thread = Environment.CurrentManagedThreadId;
+        int thrown = 0;
+        EventHandler<FirstChanceExceptionEventArgs> count = (_, _) =>
+        {
+            // 同時に動くほかのテストの例外は数えない
+            if (Environment.CurrentManagedThreadId == thread)
+            {
+                thrown++;
+            }
+        };
+
+        // フォルダがある場合と無い場合の両方で確かめる
+        foreach (string directory in new[] { workDirectory, Path.Combine(workDirectory, "missing", "region") })
+        {
+            using RegionFolder folder = RegionFolder.Open(directory, RegionFileMode.ReadWrite);
+            AppDomain.CurrentDomain.FirstChanceException += count;
+
+            try
+            {
+                Assert.False(folder.HasChunk(0, 0));
+                Assert.Null(folder.ReadChunk(0, 0));
+                Assert.False(folder.DeleteChunk(0, 0));
+            }
+            finally
+            {
+                AppDomain.CurrentDomain.FirstChanceException -= count;
+            }
+        }
+
+        Assert.Equal(0, thrown);
+
+        // 途中がファイルのパスは、無いものとはみなさない
+        string file = Path.Combine(workDirectory, "file");
+        File.WriteAllBytes(file, Array.Empty<byte>());
+        AssertIo(() => RegionFolder.Open(Path.Combine(file, "region"), RegionFileMode.ReadWrite));
+        AssertIo(() => RegionFolder.Open(Path.Combine(file, "a", "region"), RegionFileMode.ReadWrite));
     }
 
     [Fact]
@@ -1530,6 +1622,43 @@ public class RegionFileTests : IDisposable
         Assert.Equal(
             new RegionPos(int.MaxValue, int.MinValue),
             RegionPos.FromFileName("r.2147483647.-2147483648.mca"));
+    }
+
+    [Theory]
+    [InlineData(67108863, 0, true)]
+    [InlineData(67108864, 0, false)]
+    [InlineData(-67108864, 0, true)]
+    [InlineData(-67108865, 0, false)]
+    [InlineData(0, 67108863, true)]
+    [InlineData(0, 67108864, false)]
+    [InlineData(0, -67108864, true)]
+    [InlineData(0, -67108865, false)]
+    public void ChunkPositionsSkipCoordinatesOutsideTheI32Range(int regionX, int regionZ, bool listed)
+    {
+        // 両端のチャンクを持つリージョンを作り、ファイル名だけを差し替える
+        string source = Path.Combine(workDirectory, "r.0.0.mca");
+
+        using (RegionFile writer = RegionFile.Open(source, RegionFileMode.ReadWrite))
+        {
+            writer.WriteChunk(0, 0, SampleChunk(0, 0));
+            writer.WriteChunk(31, 31, SampleChunk(31, 31));
+        }
+
+        string path = Path.Combine(workDirectory, new RegionPos(regionX, regionZ).FileName);
+        File.Move(source, path);
+        List<ChunkPos> expected = new List<ChunkPos>();
+
+        // 座標がintに収まるリージョンだけ、チャンクを返す
+        if (listed)
+        {
+            expected.Add(new ChunkPos(regionX * 32, regionZ * 32));
+            expected.Add(new ChunkPos((regionX * 32) + 31, (regionZ * 32) + 31));
+        }
+
+        using RegionFile file = RegionFile.Open(path);
+        using RegionFolder folder = RegionFolder.Open(workDirectory);
+        Assert.Equal(expected, file.ChunkPositions().ToList());
+        Assert.Equal(expected, folder.ChunkPositions().ToList());
     }
 
     // -- 乱数で操作を選ぶテスト ---------------------------------------------

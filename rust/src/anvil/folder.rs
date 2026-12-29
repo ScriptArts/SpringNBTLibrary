@@ -7,7 +7,7 @@
 //!
 //! [`RegionFile`]はファイル全体をメモリへ載せるため、キャッシュには[`RegionFolder::max_cached_regions`]件の上限がある
 //! 上限を超えると、最も長く使われていないものから書き出して閉じる
-//! 書き出せなかったリージョンは閉じずに残し、IOエラーになる
+//! 書き出せないリージョンは閉じずに残して次に古いものを閉じ、1つも閉じられなければIOエラーになる
 //! 大きなワールドを端から走査してもメモリを使い切らない
 //!
 //! このため[`RegionFolder::region`]が返す参照は`&mut self`の借用に縛られ、別のリージョンへアクセスする前に手放す必要がある
@@ -180,25 +180,45 @@ impl RegionFolder {
     }
 
     /// 新しく1件開けるよう、上限を下回るまで古いものを閉じる
+    ///
+    /// 書き出せないリージョンは開いたまま残し、次に古いものを閉じる
+    /// 1つも閉じられなければ、最初のエラーを返す
     fn evict_until_below_limit(&mut self) -> Result<()> {
-        // 上限に達している間、いちばん長く使っていないものから閉じる
+        let mut first_error = None;
+        let mut index = 0;
+
+        // 上限に達している間、長く使っていないものから順に閉じる
         while self.cache.len() >= self.max_cached_regions {
-            let oldest = match self.recently_used.front() {
+            // 列の終わりまで進んだら、閉じられるものは残っていない
+            let position = match self.recently_used.get(index) {
                 Some(position) => *position,
                 None => break,
             };
 
-            if let Some(file) = self.cache.get_mut(&oldest) {
+            // 列にあるリージョンは、必ずキャッシュにある
+            if let Some(file) = self.cache.get_mut(&position) {
                 // 閉じる前に必ず書き出す
-                // 書き出せなければエラーを返し、キャッシュに残したままにする
-                file.close()?;
+                // 書き出せなければ、キャッシュに残し、使った順も変えずに次へ進む
+                if let Err(error) = file.close() {
+                    // 覚えるのは最初のエラーだけ
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+
+                    index += 1;
+                    continue;
+                }
             }
 
-            self.recently_used.pop_front();
-            self.cache.remove(&oldest);
+            self.recently_used.remove(index);
+            self.cache.remove(&position);
         }
 
-        Ok(())
+        // 空きを作れなかった場合だけ、エラーを返す
+        match first_error {
+            Some(error) if self.cache.len() >= self.max_cached_regions => Err(error),
+            _ => Ok(()),
+        }
     }
 
     /// チャンクが存在するか
@@ -261,6 +281,7 @@ impl RegionFolder {
     }
 
     /// このフォルダに存在する全チャンクの座標を返す
+    /// チャンク座標がi32に収まらないチャンクは返さない
     pub fn chunk_positions(&mut self) -> Result<Vec<ChunkPos>> {
         let positions = self.region_positions()?;
         let mut result = Vec::new();

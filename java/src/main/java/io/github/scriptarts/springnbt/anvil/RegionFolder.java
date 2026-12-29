@@ -28,7 +28,8 @@ import java.util.Set;
  *
  * <p>{@link RegionFile}はファイル全体をメモリへ載せるため、キャッシュには{@link #maxCachedRegions()}件の上限がある
  * 上限を超えると、最も長く使われていないものから書き出して閉じる
- * 書き出せなかったリージョンは閉じずに残し、IOエラーになる
+ * 書き出せなかったリージョンは閉じずに残し、次に長く使われていないものを閉じる
+ * 1つも閉じられなければ、IOエラーになる
  * 大きなワールドを端から走査してもメモリを使い切らない
  *
  * <p>このため{@link #region(int, int)}が返した参照は、<b>別のリージョンへアクセスすると閉じられている場合がある</b>
@@ -227,20 +228,39 @@ public final class RegionFolder implements AutoCloseable {
         recentlyUsed.addLast(position);
     }
 
-    /** 新しく1件開けるよう、上限を下回るまで古いものを閉じる */
+    /**
+     * 新しく1件開けるよう、上限を下回るまで古いものを閉じる
+     * 閉じられないリージョンは残し、1つも閉じられなければ最初のエラーを投げる
+     */
     private void evictUntilBelowLimit() {
-        // 上限に達している間、いちばん長く使っていないものから閉じる
-        while (cache.size() >= maxCachedRegions && !recentlyUsed.isEmpty()) {
-            RegionPos oldest = recentlyUsed.getFirst();
-            RegionFile file = cache.get(oldest);
+        SpringNbtException firstError = null;
 
-            if (file != null) {
-                // 閉じる前に必ず書き出す
-                // 書き出せなければ例外が出るので、キャッシュに残したままになる
-                file.close();
+        // いちばん長く使っていないものから順に試す
+        // 閉じたものはキャッシュから外すので、並びを写してからたどる
+        for (RegionPos position : new ArrayList<>(recentlyUsed)) {
+            // 上限を下回れば、残りは開いたままにする
+            if (cache.size() < maxCachedRegions) {
+                return;
             }
 
-            forget(oldest);
+            try {
+                // 閉じる前に必ず書き出す
+                cache.get(position).close();
+            } catch (SpringNbtException error) {
+                // 変更を失わないようキャッシュに残し、次に古いものを試す
+                if (firstError == null) {
+                    firstError = error;
+                }
+
+                continue;
+            }
+
+            forget(position);
+        }
+
+        // 空きを作れなかった場合だけ、最初のエラーを知らせる
+        if (cache.size() >= maxCachedRegions) {
+            throw firstError;
         }
     }
 

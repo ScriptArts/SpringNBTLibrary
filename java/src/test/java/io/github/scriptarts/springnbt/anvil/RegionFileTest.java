@@ -1201,6 +1201,97 @@ class RegionFileTest {
     }
 
     @Test
+    void 追い出せないリージョンがあれば次に古いものを閉じる() throws IOException {
+        Path blocked = work.resolve("r.0.0.mca");
+        RegionFolder folder = RegionFolder.open(work, RegionFileMode.READ_WRITE, 3);
+
+        // 上限の数だけリージョンを開く
+        for (int chunkX : new int[] {0, 32, 64}) {
+            folder.writeChunk(chunkX, 0, sampleChunk(chunkX, 0));
+        }
+
+        // いちばん古いリージョンだけ書けなくする
+        Files.createDirectory(blocked);
+
+        folder.writeChunk(96, 0, sampleChunk(96, 0));
+        assertEquals(3, folder.cachedRegionCount());
+        assertEquals(32, RegionFile.open(work.resolve("r.1.0.mca")).readChunk(32, 0).getInt("xPos"));
+        assertFalse(Files.exists(work.resolve("r.2.0.mca")));
+
+        // 閉じられなかったリージョンは最近使った扱いにしないので、書けるようになれば最初に閉じる
+        Files.delete(blocked);
+        folder.writeChunk(128, 0, sampleChunk(128, 0));
+        assertEquals(3, folder.cachedRegionCount());
+        assertEquals(0, RegionFile.open(blocked).readChunk(0, 0).getInt("xPos"));
+        assertFalse(Files.exists(work.resolve("r.2.0.mca")));
+        folder.close();
+    }
+
+    @Test
+    void どのリージョンも追い出せなければ最初のエラーを返す() throws IOException {
+        Path oldest = work.resolve("r.0.0.mca");
+        Path newer = work.resolve("r.1.0.mca");
+        RegionFolder folder = RegionFolder.open(work, RegionFileMode.READ_WRITE, 2);
+        folder.writeChunk(0, 0, sampleChunk(0, 0));
+        folder.writeChunk(32, 0, sampleChunk(32, 0));
+        Files.createDirectory(oldest);
+        Files.createDirectory(newer);
+
+        SpringNbtException error = assertThrows(SpringNbtException.class,
+                () -> folder.writeChunk(64, 0, sampleChunk(64, 0)));
+        assertEquals(ErrorCode.IO, error.code());
+        assertTrue(error.getMessage().contains("r.0.0.mca"), error.getMessage());
+        assertEquals(2, folder.cachedRegionCount());
+
+        // 両方の変更はキャッシュに残っている
+        Files.delete(oldest);
+        Files.delete(newer);
+        folder.close();
+        assertEquals(0, RegionFile.open(oldest).readChunk(0, 0).getInt("xPos"));
+        assertEquals(32, RegionFile.open(newer).readChunk(32, 0).getInt("xPos"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "67108863, 0, true",
+        "67108864, 0, false",
+        "-67108864, 0, true",
+        "-67108865, 0, false",
+        "0, 67108863, true",
+        "0, 67108864, false",
+        "0, -67108864, true",
+        "0, -67108865, false",
+    })
+    void intに収まらない座標のチャンクは列挙しない(int regionX, int regionZ, boolean addressable) throws IOException {
+        Path source = work.resolve("r.0.0.mca");
+
+        try (RegionFile region = RegionFile.open(source, RegionFileMode.READ_WRITE)) {
+            region.writeChunk(0, 0, sampleChunk(0, 0));
+            region.writeChunk(31, 31, sampleChunk(31, 31));
+        }
+
+        // ファイル名だけを変えて、座標の大きいリージョンにする
+        Path directory = Files.createDirectory(work.resolve("far"));
+        Path path = directory.resolve(new RegionPos(regionX, regionZ).fileName());
+        Files.copy(source, path);
+        List<ChunkPos> expected = List.of();
+        // 座標がintに収まるリージョンだけ、両端のチャンクが返る
+        if (addressable) {
+            int x = regionX * 32;
+            int z = regionZ * 32;
+            expected = List.of(new ChunkPos(x, z), new ChunkPos(x + 31, z + 31));
+        }
+
+        try (RegionFile region = RegionFile.open(path)) {
+            assertEquals(expected, region.chunkPositions());
+        }
+
+        try (RegionFolder folder = RegionFolder.open(directory)) {
+            assertEquals(expected, folder.chunkPositions());
+        }
+    }
+
+    @Test
     void flushとcloseはすべてのリージョンを試す() throws IOException {
         Path blocked = work.resolve("r.0.0.mca");
         RegionFolder folder = RegionFolder.open(work, RegionFileMode.READ_WRITE);
