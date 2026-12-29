@@ -36,7 +36,7 @@
 | `GetBiome` / `SetBiome` | バイオームを数値のIDで持つ1.17までのチャンク |
 | `GetBiomeId` / `SetBiomeId` | バイオームを名前で持つ1.18以降のチャンク |
 | `InvalidateLighting` | `isLightOn`を持たない1.17までのチャンク |
-| `LevelData.SpawnDimension` | 1.21.xまでの`level.dat` |
+| `LevelData.SpawnDimension` | `Data.spawn`を持たない1.21.8までの`level.dat` |
 
 1.13より前のチャンクは中身を解釈しないので、ブロックとバイオームを扱うメソッド、`MinSectionY`、`ClearHeightmaps`、`InvalidateLighting`が`UNSUPPORTED_DATA_VERSION`になります。
 

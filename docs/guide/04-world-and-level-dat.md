@@ -114,7 +114,7 @@ NbtCompound data = level.Data;
 - `SpawnPos`は`SpawnX` / `SpawnY` / `SpawnZ`を読みます
 - `Difficulty`は数値の`Difficulty`を読み、`"peaceful"` / `"easy"` / `"normal"` / `"hard"`に直して返します
 - `IsHardcore`は`hardcore`を読みます
-- `SpawnDimension`は、スポーン地点の次元を持つキーが無いので`UNSUPPORTED_FEATURE`になります
+- 1.21.8までの`level.dat`にはスポーン地点の次元を持つキーが無いので、`SpawnDimension`は`UNSUPPORTED_FEATURE`になります
 
 1.21.9から1.21.11の`level.dat`は、スポーン地点を`Data.spawn`にまとめて持ちます。`Data.spawn`があれば、`SpawnPos`と`SpawnDimension`はそこから読みます。
 
@@ -190,15 +190,21 @@ overworld.Flush();     // 変更したチャンクを書き戻す
 world.SaveLevel();     // level.datを書き戻す
 ```
 
-`Flush`は、チャンクを読んだ位置へ書き戻します。書き戻せなかったチャンクは変更の印が残るので、原因を直してもう一度`Flush`を呼んでください。
+`Flush`は、チャンクを読んだ位置へ書き戻します。`Flush`がエラーになっても、書き出せなかった変更はメモリに残ります。原因を直してもう一度`Flush`を呼んでください。
 
-自分で作ったチャンクや、`RegionFolder`から直接読んだチャンクは`SaveChunk`で書き戻します。書いたあとは、そのチャンクがキャッシュに入ります。
+自分で作ったチャンクや、`RegionFolder`から直接読んだチャンクは`SaveChunk`で書き戻します。別の次元やワールドから読んだチャンクを渡すと、その内容を写せます。
+渡したチャンクはキャッシュに入りません。書いたあとでそのチャンクを変えたら、もう一度`SaveChunk`を呼んでください。
+
+`Chunk`で受け取ったチャンクを変えると、読んだ側のワールドの変更になります。別の次元やワールドへ`SaveChunk`しても、読んだ側の`Flush`で同じ変更が書き出されます。
+写し先だけを変えたいときは、変える前のチャンクを`SaveChunk`で写し、写し先の`SetBlock`などで変えてください。
+
 同じ位置のキャッシュに未保存の変更があるときは`INVALID_ARGUMENT`になるので、先に`Flush`してください。
 
 `SaveLevel`は一時ファイルへ書き、内容をディスクへ確実に書き出してから置き換えます。
 書き込み中に落ちても`level.dat`が破損しないようにするためです。直前の内容は`level.dat_old`へ退避されます。
 
 `using`（Javaはtry-with-resources、Pythonは`with`）を抜けるときに`Close`が呼ばれ、書き込みモードなら自動で`Flush`されます。
+書き出せないファイルがあると`Close`はエラーになります。書き出せなかった変更はメモリに残るので、原因を直してもう一度`Close`を呼んでください。`Close`が成功する前にプログラムを終えると、その変更は失われます。
 
 ---
 
