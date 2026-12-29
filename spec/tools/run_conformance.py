@@ -7,6 +7,8 @@
     3. decodeの結果をexpect/の正規化JSONと比べる
     4. encodeの結果を展開後の入力バイト列と比べる（ラウンドトリップ）
     5. 連なったNBTのテストベクタについて、各言語でnbt-listを実行する
+       SNBTとブロック状態の文字列のテストベクタでは、各言語でsnbt-parse / block-state-parse / snbtを実行し、
+       手で書き下した期待値と比べる
     6. リージョンのテストベクタについて、各言語でregion-list / region-rewriteを実行し、
        詰め直した結果がセクタ境界に揃っていることと、読み直しても中身が変わらないことを確かめる
     7. チャンクのテストベクタについて、各言語でchunk-report / chunk-editを実行し、
@@ -41,6 +43,13 @@ MANIFEST = os.path.join(TESTDATA, "manifest.json")
 REFERENCE_LANGUAGE = "csharp"
 
 LANGUAGE_ORDER = ["csharp", "java", "typescript", "python", "rust"]
+
+#: 期待する出力がテキストで決まっているベクタの種別と、実行するコマンド
+TEXT_COMMANDS = {
+    "snbt": "snbt-parse",
+    "block_state": "block-state-parse",
+    "snbt_write": "snbt",
+}
 
 
 class Runner:
@@ -192,6 +201,10 @@ def run_vector(runner, vector, workdir, report, outputs):
         run_concat_vector(runner, vector, workdir, report, outputs)
         return
 
+    if vector.get("kind") in TEXT_COMMANDS:
+        run_text_vector(runner, vector, workdir, report, outputs)
+        return
+
     vector_id = vector["id"]
     input_path = os.path.join(TESTDATA, vector["input"])
     prefix = os.path.join(workdir, "%s_%s" % (runner.name, vector_id.replace("/", "_")))
@@ -272,6 +285,47 @@ def run_vector(runner, vector, workdir, report, outputs):
 
 
 
+
+
+def run_text_vector(runner, vector, workdir, report, outputs):
+    """期待する出力がテキストで決まっているベクタを検証する。
+
+    文字列の解析とSNBTの書き出しが対象で、期待値は仕様から手で書き下してある。
+    """
+    vector_id = vector["id"]
+    input_path = os.path.join(TESTDATA, vector["input"])
+    output_path = os.path.join(workdir, "%s_%s.txt" % (runner.name, vector_id.replace("/", "_")))
+    command = TEXT_COMMANDS[vector["kind"]]
+
+    code, stderr = runner.run([command, input_path, output_path])
+
+    if code != 0:
+        report.fail("%s / %s: %s に失敗した -> %s" % (runner.name, vector_id, command, stderr.strip()))
+        return
+
+    actual = read_text(output_path)
+    outputs.setdefault(vector_id, {}).setdefault("text", {})[runner.name] = actual
+    expected = read_text(os.path.join(TESTDATA, vector["expect"]))
+
+    if actual != expected:
+        report.fail("%s / %s: 出力が期待値と違う -> %s"
+                    % (runner.name, vector_id, first_difference(expected, actual)))
+        return
+
+    report.ok()
+
+
+def first_difference(expected, actual):
+    """最初に食い違う行を、長い行は切り詰めて示す。"""
+    expected_lines = expected.split("\n")
+    actual_lines = actual.split("\n")
+
+    # 行ごとに比べる
+    for index, (left, right) in enumerate(zip(expected_lines, actual_lines)):
+        if left != right:
+            return "%d行目: 期待 %s / 実際 %s" % (index + 1, left[-120:], right[-120:])
+
+    return "行数が違う (期待 %d / 実際 %d)" % (len(expected_lines), len(actual_lines))
 
 
 def run_concat_vector(runner, vector, workdir, report, outputs):
@@ -493,7 +547,8 @@ def generate_expect(runner, vectors, report):
             continue
 
         # Anvil / World / 連結のベクタは正規化JSONの期待値を持たない
-        if vector.get("kind") in ("anvil", "world", "concat"):
+        # テキストの期待値を持つベクタは手で書き下してある
+        if vector.get("kind") in ("anvil", "world", "concat") or vector.get("kind") in TEXT_COMMANDS:
             continue
 
         input_path = os.path.join(TESTDATA, vector["input"])

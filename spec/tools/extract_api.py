@@ -158,6 +158,9 @@ EXCLUDED_FILES = {
     # ワールドの構成の世代の表。ライブラリの内部だけで使う
     "worldLayout",
     "world_layout",
+    # 圧縮の共通処理
+    # Javaは別のパッケージから使うためにpublicだが、ライブラリの内部だけで使う
+    "Compressions",
 }
 
 #: 言語のキーワード。正規表現が制御構文を拾ってしまった場合に落とす。
@@ -275,10 +278,17 @@ class Api:
         if logical in self.members and member in self.members[logical]:
             return self.members[logical][member]
 
-        # 所属が変わっている場合は全体から探す
-        for members in self.members.values():
-            if member in members:
-                return members[member]
+        # モジュール直下に置いている言語がある
+        if member in self.members.get(MODULE_LEVEL, {}):
+            return self.members[MODULE_LEVEL][member]
+
+        # モジュール直下のものは、型の関連定数として持つ言語がある
+        # 型のメンバは別の型から探さない
+        # 同じ名前の無関係なメンバを載せてしまうためである
+        if logical == MODULE_LEVEL:
+            for members in self.members.values():
+                if member in members:
+                    return members[member]
 
         return ""
 
@@ -316,6 +326,19 @@ class Api:
                         if member not in self.members[type_name]:
                             self.members[type_name][member] = actual
                             changed = True
+
+        # 等値比較は派生型がそれぞれ持つ
+        # すべての派生型が持つなら、基底の型の値も比べられる
+        for base in {name for bases in self.bases.values() for name in bases}:
+            derived = [name for name, bases in self.bases.items()
+                       if base in bases and name in self.members]
+
+            # 派生型が無いか、1つでも持たない型があれば足さない
+            if base not in self.members or len(derived) == 0:
+                continue
+
+            if all("equals" in self.members[name] for name in derived):
+                self.members[base].setdefault("equals", self.members[derived[0]]["equals"])
 
         # 内部専用の基底は公開APIではないので落とす
         for type_name in [name for name in self.members if name.startswith("_")]:
@@ -535,6 +558,10 @@ def extract_csharp() -> Api:
 
                 api.add_type(current, summary)
 
+                # 列挙の値は、言語の機能で比べられる
+                if in_enum:
+                    api.add_member(current, "equals", "Equals()")
+
                 # recordは等値比較と文字列表現を自動で持つ
                 if " record " in line:
                     api.add_member(current, "equals", "Equals()")
@@ -635,6 +662,10 @@ def extract_java() -> Api:
                         api.add_base(current, base.strip())
 
                 api.add_type(current)
+
+                # 列挙の値は、言語の機能で比べられる
+                if " enum " in line:
+                    api.add_member(current, "equals", "equals()")
 
                 # recordは括弧の中のコンポーネントがそのままアクセサになる
                 record_match = JAVA_RECORD.match(line)
@@ -751,6 +782,10 @@ def extract_typescript() -> Api:
                 in_interface = line.lstrip().startswith("export interface")
                 in_constructor = False
                 api.add_type(current)
+
+                # 列挙の値は、言語の機能で比べられる
+                if in_enum:
+                    api.add_member(current, "equals", "===")
 
                 # 継承元のメンバも論理的にはこの型が持っている
                 base_match = TS_BASE.search(line)
@@ -877,9 +912,9 @@ PY_ATTRIBUTE = re.compile(r"^\s{8,}self\.([a-z][A-Za-z0-9_]*)\s*[:=]")
 
 #: 論理APIにあたる特殊メソッドと、その論理名。
 PY_DUNDER_MEMBERS = {
-    "__eq__": "equals",
-    "__repr__": "to_string",
-    "__str__": "to_string",
+    "__eq__": ("equals", "=="),
+    "__repr__": ("to_string", "repr()"),
+    "__str__": ("to_string", "str()"),
 }
 
 
@@ -911,6 +946,10 @@ def extract_python() -> Api:
                 if bases is not None:
                     for base in bases.split(","):
                         api.add_base(current, base.strip())
+
+                        # 列挙の値は、言語の機能で比べられる
+                        if base.strip() == "enum.Enum":
+                            api.add_member(current, "equals", "==")
 
                 continue
 
@@ -947,7 +986,8 @@ def extract_python() -> Api:
 
             # 等値比較は__eq__で書くのがPythonの作法
             if method_match is not None and method_match.group(1) in PY_DUNDER_MEMBERS:
-                api.add_member(current, PY_DUNDER_MEMBERS[method_match.group(1)], "==")
+                member, actual = PY_DUNDER_MEMBERS[method_match.group(1)]
+                api.add_member(current, member, actual)
                 is_property = False
                 continue
 

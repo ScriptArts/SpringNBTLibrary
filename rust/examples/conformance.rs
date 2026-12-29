@@ -28,6 +28,8 @@ const USAGE: &str = "\
   conformance region-rewrite <入力mcaパス> <出力mcaパス>
   conformance chunk-report   <入力チャンクnbt> <出力テキストパス>
   conformance chunk-edit     <入力チャンクnbt> <出力nbtパス>
+  conformance snbt-parse         <入力テキストパス> <出力テキストパス>
+  conformance block-state-parse  <入力テキストパス> <出力テキストパス>
   conformance version";
 
 fn main() -> ExitCode {
@@ -44,7 +46,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "decode" | "encode" | "snbt" | "nbt-list" | "region-list" | "region-rewrite"
-        | "chunk-report" | "chunk-edit" => match run(&args) {
+        | "chunk-report" | "chunk-edit" | "snbt-parse" | "block-state-parse" => match run(&args) {
             Ok(code) => code,
             Err(error) => {
                 // 言語間で同じErrorCodeを出すことが検証対象なので、コードを機械可読な形で出す
@@ -88,10 +90,77 @@ fn nbt_list(data: &[u8], format: NbtFormat) -> Result<String> {
     Ok(lines.join("\n") + "\n")
 }
 
+/// 1行に1件の入力（UTF-8の16進）を順に解析し、入力に続けて結果かエラーコードを書く
+fn parse_lines(content: &str, parse: fn(&str) -> Result<String>) -> String {
+    let mut lines: Vec<&str> = content.split('\n').collect();
+
+    // 末尾の改行の後ろは1件に数えない
+    if lines.last() == Some(&"") {
+        lines.pop();
+    }
+
+    let mut result = String::new();
+
+    // 1件ずつ解析し、失敗しても次へ進む
+    for line in lines {
+        let text = String::from_utf8(decode_hex(line)).expect("入力がUTF-8でない");
+
+        match parse(&text) {
+            Ok(value) => result.push_str(&format!("{line} OK {value}\n")),
+            Err(error) => result.push_str(&format!("{line} ERROR {}\n", error.code().as_str())),
+        }
+    }
+
+    result
+}
+
+fn decode_hex(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len() / 2);
+
+    // 2文字ずつ1バイトにする
+    for index in (0..text.len()).step_by(2) {
+        bytes.push(u8::from_str_radix(&text[index..index + 2], 16).expect("入力が16進でない"));
+    }
+
+    bytes
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// SNBTを解析し、`{"": 値}`の無圧縮NBTの16進を返す
+fn parse_snbt_line(text: &str) -> Result<String> {
+    let mut root = NbtCompound::new();
+    root.set("", snbt::parse(text)?);
+    // 値を1段包むので、深さの上限いっぱいの値も書けるように上限を上げておく
+    let options = NbtWriteOptions { max_depth: 1024, ..NbtWriteOptions::uncompressed() };
+    let bytes = write_bytes(&NamedTag::new("", root), &options)?;
+    Ok(encode_hex(&bytes))
+}
+
+/// ブロック状態を解析し、文字列表現のUTF-8の16進を返す
+fn parse_block_state_line(text: &str) -> Result<String> {
+    Ok(encode_hex(BlockState::parse(text)?.to_string().as_bytes()))
+}
+
 fn run(args: &[String]) -> Result<ExitCode> {
     if args.len() < 3 {
         eprintln!("{USAGE}");
         return Ok(ExitCode::from(2));
+    }
+
+    // 1行に1件の文字列を解析する
+    if args[0] == "snbt-parse" || args[0] == "block-state-parse" {
+        let mut parse: fn(&str) -> Result<String> = parse_snbt_line;
+
+        if args[0] == "block-state-parse" {
+            parse = parse_block_state_line;
+        }
+
+        let content = std::fs::read_to_string(&args[1])?;
+        std::fs::write(&args[2], parse_lines(&content, parse))?;
+        return Ok(ExitCode::SUCCESS);
     }
 
     // チャンク系はWorld層を通す
@@ -139,12 +208,12 @@ fn run(args: &[String]) -> Result<ExitCode> {
             std::fs::write(&args[2], normalized_json(&named, format))?;
         }
         "encode" => {
-            let write_options = NbtWriteOptions { format, compression: Compression::None };
+            let write_options = NbtWriteOptions { format, ..NbtWriteOptions::uncompressed() };
             std::fs::write(&args[2], write_bytes(&named, &write_options)?)?;
         }
         _ => {
             let tag = NbtTag::Compound(named.tag.clone());
-            std::fs::write(&args[2], snbt::write(&tag) + "\n")?;
+            std::fs::write(&args[2], snbt::write(&tag)? + "\n")?;
         }
     }
 

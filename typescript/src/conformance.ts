@@ -69,6 +69,8 @@ const USAGE = `使い方:
   conformance region-rewrite <入力mcaパス> <出力mcaパス>
   conformance chunk-report   <入力チャンクnbt> <出力テキストパス>
   conformance chunk-edit     <入力チャンクnbt> <出力nbtパス>
+  conformance snbt-parse         <入力テキストパス> <出力テキストパス>
+  conformance block-state-parse  <入力テキストパス> <出力テキストパス>
   conformance version`;
 
 // ---------------------------------------------------------------------------
@@ -576,6 +578,49 @@ function writeTextFile(path: string, content: string): void {
   writeFileSync(path, Uint8Array.from(bytes));
 }
 
+/** 1行に1件の入力（UTF-8の16進）を順に解析し、入力に続けて結果かエラーコードを書く */
+function parseLines(content: string, parse: (text: string) => string): string {
+  const lines = content.split("\n");
+
+  // 末尾の改行の後ろは1件に数えない
+  if (lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+
+  let result = "";
+
+  // 1件ずつ解析し、失敗しても次へ進む
+  for (const line of lines) {
+    const text = Buffer.from(line, "hex").toString("utf8");
+
+    try {
+      result += `${line} OK ${parse(text)}\n`;
+    } catch (error) {
+      if (!(error instanceof SpringNbtError)) {
+        throw error;
+      }
+
+      result += `${line} ERROR ${error.code}\n`;
+    }
+  }
+
+  return result;
+}
+
+/** SNBTを解析し、`{"": 値}`の無圧縮NBTの16進を返す */
+function parseSnbtLine(text: string): string {
+  const root = new NbtCompoundClass();
+  root.set("", snbt.parse(text));
+  // 値を1段包むので、深さの上限いっぱいの値も書けるように上限を上げておく
+  const bytes = writeBytes(new NamedTag("", root), { compression: Compression.None, maxDepth: 1024 });
+  return Buffer.from(bytes).toString("hex");
+}
+
+/** ブロック状態を解析し、文字列表現のUTF-8の16進を返す */
+function parseBlockStateLine(text: string): string {
+  return Buffer.from(BlockState.parse(text).toString(), "utf8").toString("hex");
+}
+
 function main(argv: string[]): number {
   if (argv.length === 0) {
     process.stderr.write(`${USAGE}\n`);
@@ -596,6 +641,7 @@ function main(argv: string[]): number {
     "nbt-list",
     "region-list", "region-rewrite",
     "chunk-report", "chunk-edit",
+    "snbt-parse", "block-state-parse",
   ];
 
   // 知らないコマンドなら使い方を出して終わる
@@ -612,6 +658,16 @@ function main(argv: string[]): number {
   const format = parseFormat(argv);
 
   try {
+    if (command === "snbt-parse") {
+      writeTextFile(argv[2], parseLines(readFileSync(argv[1], "utf8"), parseSnbtLine));
+      return 0;
+    }
+
+    if (command === "block-state-parse") {
+      writeTextFile(argv[2], parseLines(readFileSync(argv[1], "utf8"), parseBlockStateLine));
+      return 0;
+    }
+
     if (command === "chunk-report") {
       writeTextFile(argv[2], chunkDescribe(readChunkFile(argv[1])));
       return 0;

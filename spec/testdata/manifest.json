@@ -232,6 +232,36 @@
       "roundtrip": false
     },
     {
+      "id": "snbt/parse",
+      "kind": "snbt",
+      "input": "snbt/parse.txt",
+      "expect": "expect/snbt/parse.txt",
+      "format": "java",
+      "compression": "none",
+      "description": "SNBTの解析の境目",
+      "roundtrip": false
+    },
+    {
+      "id": "block_state/parse",
+      "kind": "block_state",
+      "input": "block_state/parse.txt",
+      "expect": "expect/block_state/parse.txt",
+      "format": "java",
+      "compression": "none",
+      "description": "BlockState.parseの境目",
+      "roundtrip": false
+    },
+    {
+      "id": "snbt_write/canonical_decimal",
+      "kind": "snbt_write",
+      "input": "snbt_write/canonical_decimal.nbt",
+      "expect": "expect/snbt_write/canonical_decimal.txt",
+      "format": "java",
+      "compression": "none",
+      "description": "正準10進表記が偶数丸めになる値と、binary32の上限の近くの値",
+      "roundtrip": false
+    },
+    {
       "id": "concat/three_tags",
       "kind": "concat",
       "input": "concat/three_tags.nbt",

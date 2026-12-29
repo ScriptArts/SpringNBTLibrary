@@ -545,6 +545,261 @@ def build_all():
 
 
 # ---------------------------------------------------------------------------
+# SNBTとブロック状態の文字列
+# ---------------------------------------------------------------------------
+
+MALFORMED = "MALFORMED_DATA"
+UNSUPPORTED = "UNSUPPORTED_FEATURE"
+INVALID = "INVALID_ARGUMENT"
+TOO_DEEP = "LIMIT_EXCEEDED"
+
+
+def add_text_vector(vector_id, filename, data, expected, description):
+    """入力と期待する出力の両方を書き出すベクタを1件登録する。
+
+    期待値は仕様の記述から手で書き下し、基準実装の出力は使わない。
+    """
+    expect = "expect/%s.txt" % vector_id
+    write_if_changed(os.path.join(TESTDATA, filename), data)
+    write_if_changed(os.path.join(TESTDATA, expect), expected)
+
+    VECTORS.append({
+        "id": vector_id,
+        "kind": vector_id.split("/")[0],
+        "input": filename,
+        "expect": expect,
+        "format": "java",
+        "compression": "none",
+        "description": description,
+        "roundtrip": False,
+    })
+
+
+def add_lines_vector(vector_id, cases, encode_result, description):
+    """1行に1件の文字列を解析するベクタを登録する。
+
+    casesは (入力の文字列, 期待する結果) の並び。結果がエラーコードの名前ならエラーを期待する。
+    """
+    inputs = []
+    outputs = []
+
+    # 入力はUTF-8の16進、出力は入力に続けて結果を書く
+    for text, result in cases:
+        line = text.encode("utf-8").hex()
+        inputs.append(line + "\n")
+
+        if isinstance(result, str) and result in (MALFORMED, UNSUPPORTED, INVALID, TOO_DEEP):
+            outputs.append("%s ERROR %s\n" % (line, result))
+        else:
+            outputs.append("%s OK %s\n" % (line, encode_result(result)))
+
+    add_text_vector(
+        vector_id, vector_id + ".txt", "".join(inputs).encode("ascii"),
+        "".join(outputs).encode("ascii"), description)
+
+
+def snbt_result(value: Tag) -> str:
+    """値を{"": 値}のCompoundに入れた無圧縮NBTの16進にする。"""
+    return to_java_file("", t_compound([("", value)])).hex()
+
+
+def int_list(values: list) -> Tag:
+    return t_list(TAG_INT, [t_int(value) for value in values])
+
+
+def nested_list(depth: int) -> Tag:
+    """指定した段数のListを入れ子にする。一番内側は空のList。"""
+    tag = t_list(TAG_END, [])
+
+    # 内側から外側へ包んでいく
+    for _ in range(depth - 1):
+        tag = t_list(TAG_LIST, [tag])
+
+    return tag
+
+
+def snbt_cases():
+    """SNBTの解析の境目。"""
+    cases = []
+
+    # 空白は決まった表の文字だけ
+    spaces = "\u0009\u000a\u000b\u000c\u000d\u001c\u001d\u001e\u001f\u0020\u1680"
+    spaces += "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2008\u2009\u200a\u2028\u2029\u205f\u3000"
+    for space in spaces:
+        cases.append((space + "[1," + space + "2]" + space, int_list([1, 2])))
+
+    for other in "\u0085\u00a0\u2007\u202f\ufeff":
+        cases.append((other + "1", MALFORMED))
+
+    # 数値の文法に当たらない語は文字列
+    for word in ["_1", "_1b", "__1", "_Infinity", "_0x10", "nand", "infd", "nanf", "nan", "infinityf",
+                 "Infinitys", "e5", "a+1"]:
+        cases.append((word, t_string(word)))
+
+    # 数字や符号で始まるのに数値でないものはエラー
+    for broken in ["1ff", "1dd", "2.5df", "0o7d", "1_", "0x_10", "0x10_", "1i2", "1.20.1", "007", "0_0",
+                   "0x", "0b2", "+", "-", ".", "-a", "+_1", "--1", "1.e", "1._5", ".e1", "1e", "1uf",
+                   "1sf", "5u", "-Infinitys", "1 b"]:
+        cases.append((broken, MALFORMED))
+
+    cases += [
+        ("True", t_byte(1)), ("FALSE", t_byte(0)), ("tRuE", t_byte(1)),
+        ("63000000000000000000L", MALFORMED), ("0x1123456789ABCDEF0L", MALFORMED),
+        ("0x1FFFFFFFFFFFFFFFFuL", MALFORMED), ("18446744073709551616uL", MALFORMED),
+        ("9223372036854775808L", MALFORMED), ("-9223372036854775809L", MALFORMED),
+        ("-9223372036854775808L", t_long(-9223372036854775808)),
+        ("18446744073709551615uL", t_long(-1)),
+        ("2147483647", t_int(2147483647)), ("2147483648", MALFORMED), ("-2147483648", t_int(-2147483648)),
+        ("-1ub", MALFORMED), ("-200ub", MALFORMED), ("-1us", MALFORMED), ("-1uL", MALFORMED),
+        ("-0ub", MALFORMED), ("-0x1", MALFORMED), ("-0b1", MALFORMED),
+        ("0xFFFFFFFF", t_int(-1)), ("0b11111111b", t_byte(-1)), ("0xFFFFs", t_short(-1)),
+        ("0xFFFFFFFFFFFFFFFFL", t_long(-1)), ("0x100000000", MALFORMED), ("0xFFub", t_byte(-1)),
+        ("0x7Fsb", t_byte(127)), ("0x80sb", MALFORMED), ("-0x80sb", t_byte(-128)), ("0x1b", t_int(27)),
+        ("0X1F", t_int(31)), ("0B11", t_int(3)),
+        ("1i", t_int(1)), ("5ui", t_int(5)), ("5si", t_int(5)), ("1sb", t_byte(1)), ("1SS", t_short(1)),
+        ("1sl", t_long(1)), ("0sb", t_byte(0)), ("0ub", t_byte(0)), ("0b", t_byte(0)), ("0b1", t_int(1)),
+        ("1_000_000", t_int(1000000)), ("007.5", t_double(7.5)), ("00f", t_float(0.0)), ("+7", t_int(7)),
+        ("1.", t_double(1.0)), (".5", t_double(0.5)), ("2e3", t_double(2000.0)), ("1f", t_float(1.0)),
+    ]
+
+    # 型付き配列
+    cases += [
+        ("[B;0xFF]", t_byte_array([-1])), ("[L;0xFFFFFFFFFFFFFFFF]", t_long_array([-1])),
+        ("[L;5000000000]", t_long_array([5000000000])), ("[I;0xFFFFFFFF]", t_int_array([-1])),
+        ("[B;200ub]", t_byte_array([-56])), ("[I;255ub]", t_int_array([-1])),
+        ("[B;true,FALSE,1L,]", t_byte_array([1, 0, 1])), ("[B;bool(5)]", t_byte_array([1])),
+        ("[ B;1b]", t_byte_array([1])), ("[B ;1b]", t_byte_array([1])),
+        ("[ I ; 1, 2 ]", t_int_array([1, 2])), ("[L\n;]", t_long_array([])),
+        ("[B;200]", MALFORMED), ("[B;0x100]", MALFORMED), ("[B;128L]", MALFORMED),
+        ("[I;2147483648]", MALFORMED), ("[I;\"1\"]", MALFORMED), ("[I;{}]", MALFORMED),
+        ("[I;[1]]", MALFORMED), ("[I;1.0]", MALFORMED), ("[I;a]", MALFORMED), ("[B;,]", MALFORMED),
+        ("[b;1]", MALFORMED), ("[B]", t_list(TAG_STRING, [t_string("B")])),
+    ]
+
+    # 特殊値と小数
+    cases += [
+        ("NaN", t_double_bits(0x7FF8000000000000)), ("-NaN", t_double_bits(0x7FF8000000000000)),
+        ("+NaNd", t_double_bits(0x7FF8000000000000)), ("NaNf", t_float_bits(0x7FC00000)),
+        ("-NaNf", t_float_bits(0x7FC00000)), ("+Infinityd", t_double_bits(0x7FF0000000000000)),
+        ("-Infinityf", t_float_bits(0xFF800000)), ("-0.0", t_double_bits(0x8000000000000000)),
+        ("-0.0f", t_float_bits(0x80000000)),
+        ("7.038531e-26f", t_float_bits(0x15AE43FD)), ("-7.038531e-26f", t_float_bits(0x95AE43FD)),
+        ("1.00000005960464477539062500001f", t_float_bits(0x3F800001)),
+        ("340282356779733661637539395458142568447f", t_float_bits(0x7F7FFFFF)),
+        ("340282356779733661637539395458142568448f", MALFORMED),
+        ("1e999", MALFORMED), ("1e309d", MALFORMED), ("1e39f", MALFORMED), ("-1e39f", MALFORMED),
+        ("1e-999", t_double_bits(0)), ("1e-999f", t_float_bits(0)),
+    ]
+
+    # 指数の絶対値が大きくても、数字の並びと打ち消し合えば値は範囲に収まる
+    cases += [
+        ("1" + "0" * 2000 + "e-2000", t_double(1.0)),
+        ("0." + "0" * 2000 + "1e2001f", t_float(1.0)),
+        ("1000000059604644775390625" + "0" * 1500 + "1e-1525f", t_float_bits(0x3F800001)),
+        ("1e99999999999999999999", MALFORMED), ("1e-99999999999999999999", t_double_bits(0)),
+    ]
+
+    # bool()とuuid()
+    cases += [
+        ("bool(1.5)", t_byte(1)), ("bool(0.5)", t_byte(1)), ("bool(0.0)", t_byte(0)),
+        ("bool(-0.0d)", t_byte(0)), ("bool(NaN)", t_byte(1)), ("bool(2.5f)", t_byte(1)),
+        ("bool(256)", t_byte(1)), ("bool(0L)", t_byte(0)), ("bool(1,)", t_byte(1)),
+        ("bool (bool(1) , )", t_byte(1)), ("bool(\"1\")", MALFORMED), ("bool([1])", MALFORMED),
+        ("bool()", MALFORMED), ("bool(1,,)", MALFORMED), ("bool(1,2)", MALFORMED),
+        ("BOOL(1)", MALFORMED),
+        ("uuid(\"1-2-3-4-5\")", t_int_array([1, 0x00020003, 0x00040000, 5])),
+        ("uuid(\"123456789-1-2-3-4\")", t_int_array([0x23456789, 0x00010002, 0x00030000, 4])),
+        ("uuid(\"0123456789-abcdef-0123-4567-89abcdef\")",
+         t_int_array([0x23456789, 0xCDEF0123 - (1 << 32), 0x45670000, 0x89ABCDEF - (1 << 32)])),
+        ("uuid(\"7fffffffffffffff-1-2-3-4\")", t_int_array([-1, 0x00010002, 0x00030000, 4])),
+        ("uuid(abcd-1-2-3-4)", t_int_array([0xABCD, 0x00010002, 0x00030000, 4])),
+    ]
+
+    for source in ["00112233445566778899aabbccddeeff", "{00112233-4455-6677-8899-aabbccddeeff}",
+                   "urn:uuid:00112233-4455-6677-8899-aabbccddeeff", " 1-2-3-4-5", "+1-2-3-4-5",
+                   "1_1-2-3-4-5", "1-2-3-4-5-6", "1--3-4-5", "8000000000000000-1-2-3-4",
+                   "00112233-4455-6677-8899-aabbccddeeff0", "ああああああああああaa", "\uff11-2-3-4-5"]:
+        cases.append(("uuid(\"%s\")" % source, MALFORMED))
+
+    # 引用符付き文字列のエスケープ
+    cases += [
+        ("\"\\N\"", MALFORMED), ("\"\\Nabc\"", MALFORMED), ("\"\\N{abc\"", MALFORMED), ("\"\\N{\"", MALFORMED),
+        ("\"\\N{}\"", MALFORMED), ("\"\\N{a_b}\"", MALFORMED), ("\"\\N{SNOWMAN}\"", UNSUPPORTED),
+        ("\"\\N{abc}", UNSUPPORTED), ("{\"\\uD800\":1}", MALFORMED),
+    ]
+
+    # 長さの上限
+    cases += [
+        ("\"%s\"" % ("a" * 65536), INVALID),
+        ("{\"%s\":1}" % ("あ" * 21846), INVALID),
+    ]
+
+    # 入れ子の深さ。ルートの値を1段目と数える
+    cases += [
+        ("[" * 512 + "]" * 512, nested_list(512)),
+        ("[" * 513 + "]" * 513, TOO_DEEP),
+        ("{a:" * 512 + "1" + "}" * 512, TOO_DEEP),
+        ("bool(" * 513 + "1" + ")" * 513, TOO_DEEP),
+    ]
+
+    return cases
+
+
+def block_state_cases():
+    """BlockState.parseの境目。結果は文字列表現。"""
+    cases = [
+        ("stone", "minecraft:stone"),
+        ("minecraft:oak_stairs[half=top,facing=north]", "minecraft:oak_stairs[facing=north,half=top]"),
+        ("x[]", "minecraft:x"),
+        ("x[ a = b\u3000]", "minecraft:x[a=b]"),
+        ("x[\u001ca=\u2028b]", "minecraft:x[a=b]"),
+        ("x[a=b\u00a0]", "minecraft:x[a=b\u00a0]"),
+        ("x[a=\u0085b\ufeff]", "minecraft:x[a=\u0085b\ufeff]"),
+        ("x[a=]", "minecraft:x[a=]"),
+        # UTF-16の順では、サロゲートペアの文字がU+FFFFより前になる
+        ("a[\uffff=2,\U0001F600=1]", "minecraft:a[\U0001F600=1,\uffff=2]"),
+    ]
+
+    for source in ["", "x[a=b,]", "x[,]", "x[a=b,,]", "x[,a=b]", "[]", "[a=b]", "minecraft:", ":x",
+                   "x:[a=b]", "x[a=b", "x[]y", "x[a]", "x[=b]", "x[a=b,a=c]"]:
+        cases.append((source, INVALID))
+
+    return cases
+
+
+def canonical_decimal_vector():
+    """Float / Doubleの正準10進表記が言語で一致することを確かめるベクタ。"""
+    floats = [
+        (0x48575188, "220486.12f"), (0x39800000, "0.00024414062f"), (0x7F7FFFFF, "3.4028235E38f"),
+        (0xFF7FFFFF, "-3.4028235E38f"), (0x7F7FFFFE, "3.4028233E38f"), (0x15AE43FD, "7.038531E-26f"),
+        (0x00000001, "1.0E-45f"), (0x80000000, "-0.0f"), (0x7FC00000, "NaNf"),
+    ]
+    doubles = [
+        (0x3E70000000000000, "5.9604644775390625E-8d"), (0x0060000000000000, "7.1202363472230444E-307d"),
+        (0x7FEFFFFFFFFFFFFF, "1.7976931348623157E308d"), (0x0000000000000001, "5.0E-324d"),
+        (0x3FF0000000000001, "1.0000000000000002d"), (0x8000000000000000, "-0.0d"),
+    ]
+    tag = t_compound([
+        ("f", t_list(TAG_FLOAT, [t_float_bits(bits) for bits, _ in floats])),
+        ("d", t_list(TAG_DOUBLE, [t_double_bits(bits) for bits, _ in doubles])),
+    ])
+    expected = "{f:[%s],d:[%s]}\n" % (
+        ",".join(text for _, text in floats), ",".join(text for _, text in doubles))
+    add_text_vector(
+        "snbt_write/canonical_decimal", "snbt_write/canonical_decimal.nbt", to_java_file("", tag),
+        expected.encode("ascii"), "正準10進表記が偶数丸めになる値と、binary32の上限の近くの値")
+
+
+def build_text():
+    """文字列の解析と書き出しのベクタを組み立てる。"""
+    add_lines_vector("snbt/parse", snbt_cases(), snbt_result, "SNBTの解析の境目")
+    add_lines_vector(
+        "block_state/parse", block_state_cases(), lambda text: text.encode("utf-8").hex(),
+        "BlockState.parseの境目")
+    canonical_decimal_vector()
+
+
+# ---------------------------------------------------------------------------
 # Anvilリージョンファイル
 # ---------------------------------------------------------------------------
 
@@ -1749,6 +2004,7 @@ def write_handwritten_expectations():
 
 def main():
     build_all()
+    build_text()
     build_concat()
     build_anvil()
     build_world()

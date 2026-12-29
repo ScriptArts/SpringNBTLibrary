@@ -47,6 +47,10 @@ internal static class Program
                     return RunChunkReport(args);
                 case "chunk-edit":
                     return RunChunkEdit(args);
+                case "snbt-parse":
+                    return RunLines(args, ParseSnbtLine);
+                case "block-state-parse":
+                    return RunLines(args, ParseBlockStateLine);
                 case "version":
                     Console.Out.Write(VersionLine());
                     return 0;
@@ -221,6 +225,66 @@ internal static class Program
         return 0;
     }
 
+    /// <summary>
+    /// 1行に1件の入力（UTF-8の16進）を順に解析し、入力に続けて結果かエラーコードを書く
+    /// </summary>
+    private static int RunLines(string[] args, Func<string, string> parse)
+    {
+        if (args.Length < 3)
+        {
+            Console.Error.WriteLine(Usage());
+            return 2;
+        }
+
+        List<string> lines = File.ReadAllText(args[1]).Split('\n').ToList();
+
+        // 末尾の改行の後ろは1件に数えない
+        if (lines[^1].Length == 0)
+        {
+            lines.RemoveAt(lines.Count - 1);
+        }
+
+        StringBuilder builder = new StringBuilder();
+
+        // 1件ずつ解析し、失敗しても次へ進む
+        foreach (string line in lines)
+        {
+            string text = Encoding.UTF8.GetString(Convert.FromHexString(line));
+
+            try
+            {
+                // 解析に失敗したときに書きかけが残らないよう、結果を先に求める
+                string result = parse(text);
+                builder.Append(line).Append(" OK ").Append(result).Append('\n');
+            }
+            catch (SpringNbtException error)
+            {
+                builder.Append(line).Append(" ERROR ").Append(error.Code.AsString()).Append('\n');
+            }
+        }
+
+        WriteTextFile(args[2], builder.ToString());
+        return 0;
+    }
+
+    /// <summary>SNBTを解析し、<c>{"": 値}</c>の無圧縮NBTの16進を返す</summary>
+    private static string ParseSnbtLine(string text)
+    {
+        NbtCompound root = new NbtCompound();
+        root.Set(string.Empty, Snbt.Parse(text));
+
+        // 値を1段包むので、深さの上限いっぱいの値も書けるように上限を上げておく
+        NbtWriteOptions write = new NbtWriteOptions { Compression = Compression.None, MaxDepth = 1024 };
+        return Convert.ToHexString(NbtIo.WriteBytes(new NamedTag(string.Empty, root), write)).ToLowerInvariant();
+    }
+
+    /// <summary>ブロック状態を解析し、文字列表現のUTF-8の16進を返す</summary>
+    private static string ParseBlockStateLine(string text)
+    {
+        byte[] bytes = Encoding.UTF8.GetBytes(BlockState.Parse(text).ToString());
+        return Convert.ToHexString(bytes).ToLowerInvariant();
+    }
+
     /// <summary>チャンクNBTのファイルを読む</summary>
     private static Chunk ReadChunkFile(string path)
     {
@@ -274,6 +338,8 @@ internal static class Program
               springnbt-conformance region-rewrite <入力mcaパス> <出力mcaパス>
               springnbt-conformance chunk-report   <入力チャンクnbt> <出力テキストパス>
               springnbt-conformance chunk-edit     <入力チャンクnbt> <出力nbtパス>
+              springnbt-conformance snbt-parse         <入力テキストパス> <出力テキストパス>
+              springnbt-conformance block-state-parse  <入力テキストパス> <出力テキストパス>
               springnbt-conformance version
             """;
     }
