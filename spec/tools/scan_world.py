@@ -78,6 +78,7 @@ GENERATIONS = (
     ("C3", 2529),
     ("C4", 2844),
     ("C5", 5006),
+    ("C6", 5116),
 )
 
 #: どの世代でも解釈せず、元のNBTだけを持つチャンクの区分
@@ -90,6 +91,10 @@ LEGACY_GENERATIONS = ("C1", "C2", "C3")
 #: ``BlockStates``のビット詰めで、値が64bitの境目をまたぐ世代
 SPANNING_GENERATIONS = ("C1", "C2")
 
+#: 生成段階のキーが``status``で、``biomes``を1ブロックごとに持つ世代
+#: それより前は``Status``で、4×4×4ブロックごとに持つ
+BLOCK_BIOME_GENERATIONS = ("C6",)
+
 #: バイオームIDを列ごとに持つ世代（``int[256]``）
 #: C2とC3は4×4×4ブロックごと（``int[1024]``）
 COLUMN_BIOME_GENERATIONS = ("C1",)
@@ -97,7 +102,7 @@ COLUMN_BIOME_GENERATIONS = ("C1",)
 #: 1.15以降の数値のバイオームIDが持つ高さの上限
 BIOME_IDS_MAX_Y = 255
 
-#: 生成を終えたとみなす``Status``の値（名前空間を外した形）
+#: 生成を終えたとみなす生成段階の値（名前空間を外した形）
 #: ``postprocessed``と``fullchunk``は1.13だけで使われる
 GENERATED_STATUSES = ("full", "postprocessed", "fullchunk")
 
@@ -148,7 +153,7 @@ def data_version_sort_key(data_version: Optional[int]) -> int:
 
 
 def strip_namespace(status: str) -> str:
-    """``Status``の値から名前空間を外す
+    """生成段階の値から名前空間を外す
     1.19までは名前空間の無い``full``で、1.20以降は``minecraft:full``で入る
     """
     prefix = "minecraft:"
@@ -349,7 +354,7 @@ class Scanner:
         """チャンクの構造を集計する。仕様書と実データのズレを見つけるため。
 
         ライブラリの解釈を通さずに元のNBTから数えるので、
-        世代の表の値（BlockStatesの長さ、Statusの値など）を独立に確かめられる
+        世代の表の値（BlockStatesの長さ、生成段階の値など）を独立に確かめられる
         """
         version = root.opt_int("DataVersion")
 
@@ -379,11 +384,20 @@ class Scanner:
             for key in body.keys():
                 self.level_keys[key] += 1
 
-        status = body.opt_string("Status")
+        status_key = "Status"
+        biome_count = 64
+        # 26.4からは生成段階のキーとバイオームの数が違う
+        if generation in BLOCK_BIOME_GENERATIONS:
+            status_key = "status"
+            biome_count = 4096
 
-        # Statusの値は世代ごとに数える
+        status = body.opt_string(status_key)
+
+        # 生成段階の値は世代ごとに数える
         if status is not None:
-            self.chunk_statuses["%s %s" % (generation, status)] += 1
+            self.chunk_statuses["%s %s=%s" % (generation, status_key, status)] += 1
+        else:
+            self.chunk_statuses["%s %sが無い" % (generation, status_key)] += 1
 
         self.collect_light_flag(version, body, status)
 
@@ -409,7 +423,9 @@ class Scanner:
                 self.section_keys[key] += 1
 
             self.check_paletted_container(where, section, "block_states", 4096, 4)
-            self.check_paletted_container(where, section, "biomes", 64, 1)
+            self.check_paletted_container(where, section, "biomes", biome_count, 1)
+            # 生成途中のチャンクだけが持つ、4×4×4ブロックごとのバイオーム
+            self.check_paletted_container(where, section, "noise_biomes", 64, 1)
 
     def collect_light_flag(self, version: Optional[int], body: NbtCompound,
                            status: Optional[str]) -> None:
@@ -417,7 +433,7 @@ class Scanner:
 
         ``isLightOn``が入ったDataVersionを実データで確かめるため
         """
-        stage = "Status無し"
+        stage = "生成段階の値が無い"
         # 生成を終えたチャンクとそれ以外を分けて数える
         if status is not None:
             stage = "生成途中"
@@ -599,7 +615,7 @@ class Scanner:
             print_counter(title, counter, limit)
 
         # 世代の表と突き合わせる値は省略せずに出す
-        print_counter("世代ごとのStatus", self.chunk_statuses, None)
+        print_counter("世代ごとの生成段階", self.chunk_statuses, None)
         print_counter("1.17までのセクションの形", self.legacy_sections, None)
         print_counter("1.17までのBiomesの形", self.biome_shapes, None)
         print_counter("パレット付きコンテナのキーの並び（1.18以降）", self.container_orders, None)
@@ -984,10 +1000,15 @@ class WorldScanner:
             if generation in LEGACY_GENERATIONS:
                 continue
 
-            # バイオームは4×4×4単位なので4ブロックおきに読む
-            for y in range(0, 16, 4):
-                for z in range(0, 16, 4):
-                    for x in range(0, 16, 4):
+            step = 4
+            # 26.4からはバイオームも1ブロックごとに持つ
+            if generation in BLOCK_BIOME_GENERATIONS:
+                step = 1
+
+            # バイオームを、持っている単位ごとに1回ずつ読む
+            for y in range(0, 16, step):
+                for z in range(0, 16, step):
+                    for x in range(0, 16, step):
                         biome = chunk.get_biome(x, base + y, z)
 
                         if biome is not None:

@@ -294,7 +294,7 @@ class Dimension:
 
     def get_biome(self, x: int, y: int, z: int) -> Optional[str]:
         """絶対座標でバイオームを取得する
-        4×4×4の単位
+        26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位
         """
         chunk = self.chunk(x >> 4, z >> 4)
 
@@ -305,7 +305,7 @@ class Dimension:
 
     def set_biome(self, x: int, y: int, z: int, biome: str) -> None:
         """絶対座標でバイオームを設定する
-        4×4×4の単位
+        26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位
         """
         self._ensure_writable()
         chunk_x = x >> 4

@@ -162,7 +162,7 @@ fn reads_single_chunk() {
     assert!(region.has_chunk(0, 0).unwrap());
 
     let chunk = region.read_chunk(0, 0).unwrap().unwrap();
-    assert_eq!(chunk.get_int("DataVersion").unwrap(), TARGET_DATA_VERSION);
+    assert_eq!(chunk.get_int("DataVersion").unwrap(), 5023);
     assert_eq!(chunk.get_string("Status").unwrap(), "minecraft:full");
     assert_eq!(region.timestamp(0, 0).unwrap(), 1700000000);
 }

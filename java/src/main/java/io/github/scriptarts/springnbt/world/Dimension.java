@@ -257,7 +257,7 @@ public final class Dimension implements AutoCloseable {
 
     /**
      * 絶対座標でバイオームを取得する
-     * 4×4×4の単位
+     * 26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位
      *
      * @param x X座標
      * @param y Y座標
@@ -277,7 +277,7 @@ public final class Dimension implements AutoCloseable {
 
     /**
      * 絶対座標でバイオームを設定する
-     * 4×4×4の単位
+     * 26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位
      *
      * @param x     X座標
      * @param y     Y座標

@@ -804,7 +804,7 @@ public class WorldTests
         {
             Chunk chunk = LoadChunk("palette_1");
 
-            Assert.Equal(SpringNbt.TargetDataVersion, chunk.DataVersion);
+            Assert.Equal(5023, chunk.DataVersion);
             Assert.Equal(0, chunk.X);
             Assert.Equal(0, chunk.Z);
             Assert.Equal(-4, chunk.MinSectionY);
@@ -1232,9 +1232,9 @@ public class WorldTests
         /// <summary>対象より新しいDataVersionを持つチャンクを作る</summary>
         private static NbtCompound NewerChunk()
         {
-            NamedTag named = NbtIo.ReadFile(VectorPath("palette_1"));
+            NamedTag named = NbtIo.ReadFile(VectorPath("v5141_edit"));
             NbtCompound root = (NbtCompound)named.Tag;
-            root.SetInt("DataVersion", 5100);
+            root.SetInt("DataVersion", SpringNbt.TargetDataVersion + 100);
             return root;
         }
 
@@ -1250,7 +1250,7 @@ public class WorldTests
 
             // 形式が同じであれば、新しいバージョンでも警告を出さずに読める
             Chunk chunk = Chunk.FromNbt(NewerChunk(), options);
-            Assert.Equal(5100, chunk.DataVersion);
+            Assert.Equal(SpringNbt.TargetDataVersion + 100, chunk.DataVersion);
             Assert.Empty(warnings);
         }
 
@@ -1262,7 +1262,7 @@ public class WorldTests
                 OnVersionMismatch = VersionMismatchAction.Error,
             };
 
-            Assert.Equal(5100, Chunk.FromNbt(NewerChunk(), options).DataVersion);
+            Assert.Equal(SpringNbt.TargetDataVersion + 100, Chunk.FromNbt(NewerChunk(), options).DataVersion);
         }
 
         [Fact]
@@ -1271,13 +1271,13 @@ public class WorldTests
             Chunk chunk = Chunk.FromNbt(NewerChunk());
 
             // 許可を出さなくても書き戻せて、DataVersionも変わらない
-            Assert.Equal(5100, chunk.ToNbt().GetInt("DataVersion"));
+            Assert.Equal(SpringNbt.TargetDataVersion + 100, chunk.ToNbt().GetInt("DataVersion"));
         }
 
         [Fact]
         public void 対象バージョンのチャンクはそのまま書き戻せる()
         {
-            Chunk chunk = LoadChunk("palette_1");
+            Chunk chunk = LoadChunk("v5141_edit");
             Assert.Equal(SpringNbt.TargetDataVersion, chunk.ToNbt().GetInt("DataVersion"));
         }
     }
@@ -1354,7 +1354,7 @@ public class WorldTests
                 IdProperties("minecraft:oak_stairs", ("facing", "north")), newerPalette[newerPalette.Count - 2]);
             Assert.Equal(
                 Wrapped(new NbtString("minecraft:edited_plain")), newerPalette[newerPalette.Count - 1]);
-            Assert.Equal(SpringNbt.TargetDataVersion, newerWritten.GetInt("DataVersion"));
+            Assert.Equal(5023, newerWritten.GetInt("DataVersion"));
         }
 
         [Fact]
@@ -1476,6 +1476,262 @@ public class WorldTests
 
             Assert.Equal("full", chunk.Status);
             Assert.True(chunk.IsFullyGenerated);
+        }
+    }
+
+    /// <summary>26.4.1の形式のテストベクタにあるバイオームの種類</summary>
+    private static readonly string[] BlockBiomes =
+    {
+        "minecraft:plains", "minecraft:desert", "minecraft:forest", "minecraft:river", "minecraft:beach",
+    };
+
+    /// <summary>26.4.1の形式のテストベクタで、Y=-64を下端とするセクションのバイオーム</summary>
+    private static string BlockBiome(int x, int y, int z) => BlockBiomes[(x + (z * 2) + ((y & 15) * 3)) % 5];
+
+    /// <summary>最初のセクションのbiomesのdataを返す
+    /// 無ければnull</summary>
+    private static long[]? FirstBiomesData(NbtCompound root) =>
+        ((NbtCompound)root.GetList("sections")[0]).GetCompound("biomes").OptLongArray("data");
+
+    // ------------------------------------------------------------------
+    // 26.4からの形式（1ブロックごとのバイオームとstatus）のチャンク
+    // ------------------------------------------------------------------
+
+    public class BlockBiomesTests
+    {
+        [Fact]
+        public void DataVersion5141のチャンクを読み無変更で書き戻すと元と同じになる()
+        {
+            NbtCompound root = (NbtCompound)NbtIo.ReadFile(VectorPath("v5141_edit")).Tag;
+            byte[] before = ChunkBytes(root);
+            Chunk chunk = Chunk.FromNbt(root);
+
+            Assert.Equal(5141, chunk.DataVersion);
+            Assert.Equal(5141, chunk.FormatDataVersion);
+            Assert.Equal(-4, chunk.MinSectionY);
+            Assert.Equal("minecraft:full", chunk.Status);
+            Assert.True(chunk.IsFullyGenerated);
+            Assert.Equal("minecraft:stone", chunk.GetBlock(3, -64, 0)!.ToString());
+            Assert.Equal(before, ChunkBytes(chunk.ToNbt()));
+        }
+
+        [Fact]
+        public void DataVersion5141のバイオームは1ブロックごとに読める()
+        {
+            Chunk chunk = LoadChunk("v5141_edit");
+
+            // セクションの全ブロックで、軸を取り違えずに読めることを確かめる
+            for (int y = -64; y < -48; y++)
+            {
+                for (int z = 0; z < 16; z++)
+                {
+                    for (int x = 0; x < 16; x++)
+                    {
+                        Assert.Equal(BlockBiome(x, y, z), chunk.GetBiome(x, y, z));
+                    }
+                }
+            }
+
+            // dataの無いセクションは全体が1種類
+            Assert.Equal("minecraft:plains", chunk.GetBiome(15, -33, 15));
+            // セクションの無い高さは値を持たない
+            Assert.Null(chunk.GetBiome(0, 0, 0));
+        }
+
+        [Fact]
+        public void DataVersion5141のバイオームは1ブロックだけ変わる()
+        {
+            Chunk chunk = LoadChunk("v5141_edit");
+            chunk.SetBiome(5, -59, 6, "minecraft:jungle");
+            Assert.True(chunk.IsModified);
+            Chunk reread = Chunk.FromNbt(chunk.ToNbt());
+
+            // 書き換えた1ブロックのほかは、同じ4×4×4の枠内でも元のまま
+            for (int y = -64; y < -48; y++)
+            {
+                for (int z = 0; z < 16; z++)
+                {
+                    for (int x = 0; x < 16; x++)
+                    {
+                        string expected = BlockBiome(x, y, z);
+
+                        // 書き換えた位置だけが新しいバイオームになる
+                        if (x == 5 && y == -59 && z == 6)
+                        {
+                            expected = "minecraft:jungle";
+                        }
+
+                        Assert.Equal(expected, reread.GetBiome(x, y, z));
+                    }
+                }
+            }
+        }
+
+        [Fact]
+        public void DataVersion5141でバイオームが2種類に増えると4096個ぶんのdataを書く()
+        {
+            Chunk chunk = LoadChunk("v5141_single_biome");
+            Assert.Null(FirstBiomesData(chunk.Raw));
+
+            chunk.SetBiome(15, -49, 15, "minecraft:desert");
+            NbtCompound written = chunk.ToNbt();
+
+            // 1bitの添字を4096個なので64 long
+            Assert.Equal(64, FirstBiomesData(written)!.Length);
+
+            Chunk reread = Chunk.FromNbt(written);
+            Assert.Equal("minecraft:desert", reread.GetBiome(15, -49, 15));
+            Assert.Equal("minecraft:plains", reread.GetBiome(14, -49, 15));
+        }
+
+        [Fact]
+        public void 変換されたチャンクのnoise_biomesとretrogenは編集しても残る()
+        {
+            NbtCompound root = (NbtCompound)NbtIo.ReadFile(VectorPath("v5141_noise_biomes")).Tag;
+            NbtTag noiseBiomes = ((NbtCompound)root.GetList("sections")[0]).GetCompound("noise_biomes").Copy();
+            NbtTag retrogen = root.GetCompound("retrogen").Copy();
+            Chunk chunk = Chunk.FromNbt(root);
+
+            Assert.Equal("minecraft:noise_biomes", chunk.Status);
+
+            chunk.SetBiome(0, -64, 0, "minecraft:desert");
+            chunk.SetBlock(0, -64, 0, "minecraft:stone");
+            NbtCompound written = chunk.ToNbt();
+
+            Assert.Equal(noiseBiomes, ((NbtCompound)written.GetList("sections")[0]).GetCompound("noise_biomes"));
+            Assert.Equal(retrogen, written.GetCompound("retrogen"));
+            Assert.Equal("minecraft:noise_biomes", written.GetString("status"));
+            Assert.False(written.ContainsKey("Status"));
+        }
+
+        [Fact]
+        public void 変換されてバイオームの計算だけを待つチャンクは生成済みとみなす()
+        {
+            NbtCompound root = (NbtCompound)NbtIo.ReadFile(VectorPath("v5141_noise_biomes")).Tag;
+            // 「ワールドを最適化」で変換しただけのチャンクは、biomesを持たない
+            ((NbtCompound)root.GetList("sections")[0]).Remove("biomes");
+            Chunk chunk = Chunk.FromNbt(root);
+
+            Assert.True(chunk.IsFullyGenerated);
+            Assert.Equal("minecraft:air", chunk.GetBlock(0, -64, 0)!.ToString());
+
+            // バイオームはMinecraftが読み込んだときに計算するので、まだ無い
+            Assert.Null(chunk.GetBiome(0, -64, 0));
+            SpringNbtException error = Assert.Throws<SpringNbtException>(
+                () => chunk.SetBiome(0, -64, 0, "minecraft:desert"));
+            Assert.Equal(ErrorCode.InvalidArgument, error.Code);
+        }
+
+        [Theory]
+        [InlineData("minecraft:terrain", "minecraft:biomes")]
+        [InlineData("minecraft:full", "minecraft:biomes,minecraft:terrain")]
+        [InlineData(null, "minecraft:biomes")]
+        [InlineData("minecraft:full", null)]
+        public void バイオームのほかにも生成が残るチャンクは生成済みとみなさない(string? targetStatus, string? statusesToRerun)
+        {
+            NbtCompound root = (NbtCompound)NbtIo.ReadFile(VectorPath("v5141_noise_biomes")).Tag;
+            NbtCompound retrogen = new NbtCompound();
+
+            // nullなら、そのキーを持たないretrogenにする
+            if (targetStatus is not null)
+            {
+                retrogen.SetString("target_status", targetStatus);
+            }
+
+            if (statusesToRerun is not null)
+            {
+                NbtList statuses = new NbtList(TagType.String);
+
+                // 渡された順に入れる
+                foreach (string status in statusesToRerun.Split(','))
+                {
+                    statuses.Add(new NbtString(status));
+                }
+
+                retrogen.Set("statuses_to_rerun", statuses);
+            }
+
+            root.Set("retrogen", retrogen);
+            Assert.False(Chunk.FromNbt(root).IsFullyGenerated);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void retrogenを読めない生成途中のチャンクは生成済みとみなさない(bool hasWrongType)
+        {
+            NbtCompound root = (NbtCompound)NbtIo.ReadFile(VectorPath("v5141_noise_biomes")).Tag;
+            root.Remove("retrogen");
+
+            // retrogenを持たないチャンクと、型の違うretrogenを持つチャンクを確かめる
+            if (hasWrongType)
+            {
+                root.SetInt("retrogen", 1);
+            }
+
+            Assert.False(Chunk.FromNbt(root).IsFullyGenerated);
+        }
+
+        [Theory]
+        [InlineData(5115, "Status", 1)]
+        [InlineData(5116, "status", 64)]
+        public void 形式の境目は5116(int dataVersion, string statusKey, int longCount)
+        {
+            NbtCompound root = (NbtCompound)NbtIo.ReadFile(VectorPath("palette_1")).Tag;
+            root.Remove("Status");
+            root.SetString(statusKey, "minecraft:full");
+            root.SetInt("DataVersion", dataVersion);
+            Chunk chunk = Chunk.FromNbt(root);
+
+            Assert.True(chunk.IsFullyGenerated);
+            chunk.SetBiome(0, -64, 0, "minecraft:desert");
+            Assert.Equal(longCount, FirstBiomesData(chunk.ToNbt())!.Length);
+        }
+
+        [Theory]
+        [InlineData("v5141_upper_status")]
+        [InlineData("v5023_lower_status")]
+        public void 生成段階のキーが世代と合わないチャンクはMALFORMED_DATA(string name)
+        {
+            SpringNbtException error = Assert.Throws<SpringNbtException>(() => LoadChunk(name));
+            Assert.Equal(ErrorCode.MalformedData, error.Code);
+        }
+
+        [Theory]
+        [InlineData("v5141_single_biome", 5023)]
+        [InlineData("palette_1", 5141)]
+        public void 世代の指定と生成段階のキーが合わなければMALFORMED_DATA(string name, int formatDataVersion)
+        {
+            ChunkReadOptions options = new ChunkReadOptions { FormatDataVersion = formatDataVersion };
+
+            // バイオームが1種類だと、バイオームの数からは形式の違いに気づけない
+            SpringNbtException error = Assert.Throws<SpringNbtException>(() => LoadChunk(name, options));
+            Assert.Equal(ErrorCode.MalformedData, error.Code);
+        }
+
+        [Theory]
+        [InlineData(5023)]
+        [InlineData(5141)]
+        public void 生成段階のキーがどちらも無いチャンクは読める(int dataVersion)
+        {
+            NbtCompound root = (NbtCompound)NbtIo.ReadFile(VectorPath("palette_1")).Tag;
+            root.Remove("Status");
+            root.SetInt("DataVersion", dataVersion);
+            Chunk chunk = Chunk.FromNbt(root);
+
+            Assert.False(chunk.IsFullyGenerated);
+            Assert.Equal("minecraft:air", chunk.GetBlock(0, -64, 0)!.ToString());
+        }
+
+        [Fact]
+        public void DataVersion5023のバイオームは4ブロック単位のまま()
+        {
+            Chunk chunk = LoadChunk("palette_1");
+            chunk.SetBiome(0, -64, 0, "minecraft:desert");
+
+            // 26.3までの形式は、64個の添字のまま書き戻す
+            Assert.Single(FirstBiomesData(chunk.ToNbt())!);
+            Assert.Equal("minecraft:desert", chunk.GetBiome(3, -61, 3));
         }
     }
 
@@ -1699,6 +1955,7 @@ public class WorldTests
         [Theory]
         [InlineData("palette_1")]
         [InlineData("v4903_edit")]
+        [InlineData("v5141_edit")]
         public void バイオームIDのAPIは1_18以降のチャンクではUNSUPPORTED_FEATURE(string name)
         {
             Chunk chunk = LoadChunk(name);
@@ -2629,6 +2886,7 @@ public class WorldTests
                     new MixedChunk("minecraft:overworld", "region", "v2586_level", 37, 3, -10, 2586, true),
                     new MixedChunk("minecraft:overworld", "region", "v1976_biomes_2d", 69, 3, -26, 1976, true),
                     new MixedChunk("minecraft:overworld", "region", "v4903_edit", 5, -61, 6, 4903, false),
+                    new MixedChunk("minecraft:the_end", "DIM1/region", "v5141_edit", 5, -61, 6, 5141, false),
                     new MixedChunk("minecraft:the_nether", "DIM-1/region", "v2230_spanning", -43, 3, 86, 2230, true),
                 };
                 WriteLevel(root, new Dictionary<string, NbtTag> { ["DataVersion"] = new NbtInt(2586) });

@@ -261,10 +261,10 @@ fn chunk_describe(chunk: &Chunk) -> Result<String> {
             }
         }
 
-        // バイオームは4×4×4単位なので、4ブロックおきに見る
-        for y in (0..16).step_by(4) {
-            for z in (0..16).step_by(4) {
-                for x in (0..16).step_by(4) {
+        // バイオームは世代で単位が違うので、1ブロックずつ読んで数える
+        for y in 0..16 {
+            for z in 0..16 {
+                for x in 0..16 {
                     // 数値のIDで持つチャンクは、IDごとに数える
                     if numeric_biomes {
                         // Biomesを読めない位置は数えない

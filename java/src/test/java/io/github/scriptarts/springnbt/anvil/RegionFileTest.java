@@ -207,7 +207,7 @@ class RegionFileTest {
 
             NbtCompound chunk = region.readChunk(0, 0);
             assertNotNull(chunk);
-            assertEquals(SpringNbt.TARGET_DATA_VERSION, chunk.getInt("DataVersion"));
+            assertEquals(5023, chunk.getInt("DataVersion"));
             assertEquals("minecraft:full", chunk.getString("Status"));
             assertEquals(1700000000, region.timestamp(0, 0));
         }

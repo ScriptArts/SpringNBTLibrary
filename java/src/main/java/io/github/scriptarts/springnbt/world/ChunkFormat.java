@@ -17,6 +17,9 @@ final class ChunkFormat {
      */
     static final int PALETTE_ID_FORMAT_DATA_VERSION = 5006;
 
+    /** バイオームが1ブロックごとになり、生成段階のキーが{@code status}になるDataVersion（26.4） */
+    static final int BLOCK_BIOMES_DATA_VERSION = 5116;
+
     /** DataVersionを指定して読み書きできる最も古いDataVersion（1.13の正式版） */
     static final int OLDEST_FORMAT_DATA_VERSION = 1519;
 
@@ -37,8 +40,11 @@ final class ChunkFormat {
 
     /** バイオームの持ち方 */
     enum BiomeStorage {
-        /** セクションごとのパレット付きコンテナ */
+        /** 4×4×4ブロックごとに名前を持つ、セクションごとのパレット付きコンテナ */
         PALETTED,
+
+        /** 1ブロックごとに名前を持つ、セクションごとのパレット付きコンテナ */
+        PALETTED_PER_BLOCK,
 
         /** チャンクの列ごとの数値のバイオームID（{@code int[256]}） */
         IDS_2D,
@@ -56,7 +62,22 @@ final class ChunkFormat {
             List.of("TileEntities", "TileTicks", "LiquidTicks");
 
     /**
-     * 生成済みとみなす{@code Status}の値（名前空間を外した形）
+     * 26.3までの生成段階のキー
+     * 世代を引けないチャンクもこれで読む
+     */
+    static final String DEFAULT_STATUS_KEY = "Status";
+
+    /** 26.4以降の生成段階のキー */
+    private static final String LOWER_STATUS_KEY = "status";
+
+    /** 26.4以降で、古い形式から変換したチャンクが残りの生成段階を持つキー */
+    private static final String RETROGEN_KEY = "retrogen";
+
+    /** いずれかの世代で使う生成段階のキー */
+    static final List<String> STATUS_KEYS = List.of(DEFAULT_STATUS_KEY, LOWER_STATUS_KEY);
+
+    /**
+     * 生成済みとみなす生成段階の値（名前空間を外した形）
      * 世代を引けないチャンクもこれで判定する
      */
     static final List<String> DEFAULT_FULL_STATUSES = List.of("full");
@@ -79,6 +100,8 @@ final class ChunkFormat {
                     OLDEST_FORMAT_DATA_VERSION,
                     true,
                     "Sections",
+                    DEFAULT_STATUS_KEY,
+                    null,
                     OLDEST_FORMAT_DATA_VERSION,
                     true,
                     BlockStorage.SECTION_PALETTE,
@@ -93,6 +116,8 @@ final class ChunkFormat {
                     2203,
                     true,
                     "Sections",
+                    DEFAULT_STATUS_KEY,
+                    null,
                     2203,
                     true,
                     BlockStorage.SECTION_PALETTE,
@@ -108,6 +133,8 @@ final class ChunkFormat {
                     2529,
                     true,
                     "Sections",
+                    DEFAULT_STATUS_KEY,
+                    null,
                     2529,
                     false,
                     BlockStorage.SECTION_PALETTE,
@@ -122,6 +149,8 @@ final class ChunkFormat {
                     2844,
                     false,
                     "sections",
+                    DEFAULT_STATUS_KEY,
+                    null,
                     2844,
                     false,
                     BlockStorage.CONTAINER,
@@ -130,16 +159,34 @@ final class ChunkFormat {
                     true,
                     true,
                     DEFAULT_FULL_STATUSES),
-            // C5: 26.3以降
+            // C5: 26.3
             // パレットの要素は文字列かid / properties
             new ChunkFormat(
                     PALETTE_ID_FORMAT_DATA_VERSION,
                     false,
                     "sections",
+                    DEFAULT_STATUS_KEY,
+                    null,
                     PALETTE_ID_FORMAT_DATA_VERSION,
                     false,
                     BlockStorage.CONTAINER,
                     BiomeStorage.PALETTED,
+                    ROOT_BLOCK_DATA_KEYS,
+                    true,
+                    true,
+                    DEFAULT_FULL_STATUSES),
+            // C6: 26.4以降
+            // バイオームが1ブロックごとになり、生成段階のキーがstatusになる
+            new ChunkFormat(
+                    BLOCK_BIOMES_DATA_VERSION,
+                    false,
+                    "sections",
+                    LOWER_STATUS_KEY,
+                    RETROGEN_KEY,
+                    PALETTE_ID_FORMAT_DATA_VERSION,
+                    false,
+                    BlockStorage.CONTAINER,
+                    BiomeStorage.PALETTED_PER_BLOCK,
                     ROOT_BLOCK_DATA_KEYS,
                     true,
                     true,
@@ -148,6 +195,8 @@ final class ChunkFormat {
     private final int minDataVersion;
     private final boolean wrappedInLevel;
     private final String sectionsKey;
+    private final String statusKey;
+    private final String retrogenKey;
     private final int paletteDataVersion;
     private final boolean spanningBitStorage;
     private final BlockStorage blockStorage;
@@ -161,6 +210,8 @@ final class ChunkFormat {
             int minDataVersion,
             boolean wrappedInLevel,
             String sectionsKey,
+            String statusKey,
+            String retrogenKey,
             int paletteDataVersion,
             boolean spanningBitStorage,
             BlockStorage blockStorage,
@@ -172,6 +223,8 @@ final class ChunkFormat {
         this.minDataVersion = minDataVersion;
         this.wrappedInLevel = wrappedInLevel;
         this.sectionsKey = sectionsKey;
+        this.statusKey = statusKey;
+        this.retrogenKey = retrogenKey;
         this.paletteDataVersion = paletteDataVersion;
         this.spanningBitStorage = spanningBitStorage;
         this.blockStorage = blockStorage;
@@ -228,6 +281,25 @@ final class ChunkFormat {
      */
     String sectionsKey() {
         return sectionsKey;
+    }
+
+    /**
+     * 生成段階のキー
+     *
+     * @return キー
+     */
+    String statusKey() {
+        return statusKey;
+    }
+
+    /**
+     * 変換したあとに残る生成段階のキー
+     *
+     * @return キー
+     * 持たない世代ではnull
+     */
+    String retrogenKey() {
+        return retrogenKey;
     }
 
     /**
@@ -297,7 +369,7 @@ final class ChunkFormat {
     }
 
     /**
-     * 生成済みとみなす{@code Status}の値（名前空間を外した形）
+     * 生成済みとみなす生成段階の値（名前空間を外した形）
      *
      * @return 値の一覧
      */

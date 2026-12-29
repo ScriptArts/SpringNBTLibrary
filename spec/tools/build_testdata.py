@@ -35,8 +35,11 @@ TAG_COMPOUND = 10
 TAG_INT_ARRAY = 11
 TAG_LONG_ARRAY = 12
 
-#: テストベクタのチャンクに入れるDataVersion。動作を確かめた26.3の値
+#: テストベクタのチャンクに入れるDataVersion。26.3の値
 DATA_VERSION = 5023
+
+#: 26.4からの形式（バイオームが1ブロックごとで、生成段階のキーが`status`）のベクタに入れるDataVersion。26.4.1の値
+BLOCK_BIOMES_DATA_VERSION = 5141
 
 #: 26.2までの形式（パレットの要素がName / Properties）のベクタに入れるDataVersion。26.2の値
 OLD_PALETTE_DATA_VERSION = 4903
@@ -1088,6 +1091,26 @@ def make_section(y, block_palette, block_indices, biome_palette, biome_indices):
     ])
 
 
+def make_block_biomes_section(y, block_palette, block_indices, biome_palette, biome_indices,
+                              noise_biomes=None):
+    """26.4からの形式のセクションを1つ組み立てる。
+
+    `biomes`は1ブロックごとに4096個の添字を持つ。
+    noise_biomesを渡すと、生成途中のチャンクと同じく4×4×4ブロックごとの`noise_biomes`を足す。
+    キーは実データと同じく`noise_biomes` -> `block_states` -> `biomes` -> `Y`の順に置く。
+    """
+    entries = []
+
+    # noise_biomesは生成途中のチャンクだけが持つ
+    if noise_biomes is not None:
+        entries.append(("noise_biomes", noise_biomes))
+
+    entries.append(("block_states", paletted_container(block_palette, block_indices, 4)))
+    entries.append(("biomes", paletted_container(biome_palette, biome_indices, 1)))
+    entries.append(("Y", t_byte(y)))
+    return t_compound(entries)
+
+
 def block_entity(entity_id, x, y, z):
     """ブロックエンティティ1件。座標は絶対座標で持つ（実データと同じ）。"""
     return t_compound([
@@ -1112,14 +1135,18 @@ def block_tick(block_id, x, y, z):
 
 def make_chunk(x, z, sections, status="minecraft:full",
                block_entities=None, block_ticks=None, fluid_ticks=None,
-               data_version=DATA_VERSION):
-    """チャンクのNBTを組み立てる。実データの構造をなぞる。"""
+               data_version=DATA_VERSION, status_key="Status", extra=None):
+    """チャンクのNBTを組み立てる。実データの構造をなぞる。
+
+    status_keyは生成段階のキー。26.4からの形式では`status`になる。
+    extraを渡すと、ルートの末尾にそのキーと値の組を足す。
+    """
     entries = [
         ("DataVersion", t_int(data_version)),
         ("xPos", t_int(x)),
         ("zPos", t_int(z)),
         ("yPos", t_int(-4)),
-        ("Status", t_string(status)),
+        (status_key, t_string(status)),
         ("LastUpdate", t_long(449)),
         ("InhabitedTime", t_long(0)),
         ("isLightOn", t_byte(1)),
@@ -1140,6 +1167,11 @@ def make_chunk(x, z, sections, status="minecraft:full",
             entries.append((key, t_list(TAG_COMPOUND, values)))
 
     entries.append(("sections", t_list(TAG_COMPOUND, sections)))
+
+    # 足すキーがあるときだけ、末尾に続ける
+    if extra is not None:
+        entries.extend(extra)
+
     return to_java_file("", t_compound(entries))
 
 
@@ -1372,6 +1404,83 @@ def build_world():
             ],
             data_version=OLD_PALETTE_DATA_VERSION),
         "26.2の形式のチャンク（DataVersion 4903）。chunk-editで置いたブロックもName / Propertiesで書き出される")
+
+    # 26.4.1の形式のチャンク。バイオームは1ブロックごとで、生成段階のキーはstatus。
+    # x、y、zを取り違えると値が変わるよう、軸ごとに違う重みで5種類を割り当てる。
+    # 5種類でビット幅3になり、4096 / 21の端数で196 longになる
+    block_biome_palette = [
+        PLAINS,
+        t_string("minecraft:desert"),
+        t_string("minecraft:forest"),
+        t_string("minecraft:river"),
+        t_string("minecraft:beach"),
+    ]
+    block_biome_indices = [
+        ((position & 15) + ((position >> 4) & 15) * 2 + (position >> 8) * 3) % 5
+        for position in range(4096)
+    ]
+    mixed_palette5 = [AIR, STONE, block_palette_entry("minecraft:dirt"), stairs[0], stairs[3]]
+    add_vector(
+        "world/v5141_edit", "world/v5141_edit.nbt",
+        make_chunk(
+            0, 0,
+            [
+                make_block_biomes_section(
+                    -4, mixed_palette5, indices5, block_biome_palette, block_biome_indices),
+                # バイオームが1種類なのでdataを持たない
+                make_block_biomes_section(-3, [AIR], [0] * 4096, [PLAINS], [0] * 4096),
+            ],
+            block_entities=[
+                block_entity("minecraft:chest", 0, -64, 0),
+                block_entity("minecraft:barrel", 15, -50, 15),
+            ],
+            block_ticks=[
+                block_tick("minecraft:water", 1, -64, 1),
+            ],
+            data_version=BLOCK_BIOMES_DATA_VERSION, status_key="status"),
+        "26.4.1の形式のチャンク（DataVersion 5141）。バイオームは1ブロックごとに4096個で、生成段階のキーはstatus")
+
+    # バイオームが1種類のセクションは、26.3までの形式と見分けがつかない。
+    # chunk-editでバイオームを書き換えると、4096個ぶんのdataが要るようになる
+    add_vector(
+        "world/v5141_single_biome", "world/v5141_single_biome.nbt",
+        make_chunk(
+            0, 0,
+            [make_block_biomes_section(-4, palette5, indices5, [PLAINS], [0] * 4096)],
+            data_version=BLOCK_BIOMES_DATA_VERSION, status_key="status"),
+        "26.4.1の形式で、バイオームが1種類のセクション。chunk-editで4096個ぶんのdataを書く")
+
+    # 26.3から変換され、バイオームの計算だけを待つチャンク。
+    # noise_biomesとretrogenが、編集のあとも残ることを確かめる
+    add_vector(
+        "world/v5141_noise_biomes", "world/v5141_noise_biomes.nbt",
+        make_chunk(
+            0, 0,
+            [make_block_biomes_section(
+                -4, [AIR], [0] * 4096, [PLAINS], [0] * 4096,
+                noise_biomes=paletted_container(biome_palette, biome_indices, 1))],
+            status="minecraft:noise_biomes",
+            data_version=BLOCK_BIOMES_DATA_VERSION, status_key="status",
+            extra=[("retrogen", t_compound([
+                ("target_status", t_string("minecraft:full")),
+                ("statuses_to_rerun", t_list(TAG_STRING, [t_string("minecraft:biomes")])),
+            ]))]),
+        "26.3から26.4.1へ変換され、バイオームの計算を待つチャンク。4×4×4ブロックごとのnoise_biomesと、retrogenを持つ")
+
+    # 異常系: 生成段階のキーが、DataVersionで選んだ世代と合わない
+    add_vector(
+        "world/v5141_upper_status", "world/v5141_upper_status.nbt",
+        make_chunk(0, 0, [make_section(-4, [AIR], [0] * 4096, [PLAINS], [0] * 64)],
+                   data_version=BLOCK_BIOMES_DATA_VERSION),
+        "DataVersionは26.4.1なのに、生成段階のキーが26.3までのStatus",
+        expect_error="MALFORMED_DATA")
+    add_vector(
+        "world/v5023_lower_status", "world/v5023_lower_status.nbt",
+        make_chunk(
+            0, 0, [make_block_biomes_section(-4, [AIR], [0] * 4096, [PLAINS], [0] * 4096)],
+            status_key="status"),
+        "DataVersionは26.3なのに、生成段階のキーが26.4からのstatus",
+        expect_error="MALFORMED_DATA")
 
     # 1.16.5の形式のチャンク。本体はLevelの中で、バイオームは数値のIDの配列。
     # チャンク(2,-1)なので、絶対座標はx = 32 + 相対x、z = -16 + 相対z

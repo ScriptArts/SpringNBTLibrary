@@ -693,7 +693,7 @@ test("PalettedContainer: 範囲外の添字は INVALID_ARGUMENT", () => {
 test("Chunk: パレット 1 要素のチャンクを読める", () => {
   const chunk = loadChunk("palette_1");
 
-  assert.equal(chunk.dataVersion, TARGET_DATA_VERSION);
+  assert.equal(chunk.dataVersion, 5023);
   assert.equal(chunk.x, 0);
   assert.equal(chunk.z, 0);
   assert.equal(chunk.minSectionY, -4);
@@ -1034,8 +1034,8 @@ test("DataVersion: 許可すれば古いチャンクも元のバージョンの�
 
 /** 対象より新しいDataVersionを持つチャンクを作る */
 function newerChunk(): NbtCompound {
-  const root = readFile(vectorPath("palette_1")).tag;
-  root.setInt("DataVersion", 5100);
+  const root = readFile(vectorPath("v5141_edit")).tag;
+  root.setInt("DataVersion", TARGET_DATA_VERSION + 100);
   return root;
 }
 
@@ -1048,7 +1048,7 @@ test("DataVersion: 新しいバージョンのチャンクは警告を出さな�
     onWarning: (message) => warnings.push(message),
   });
 
-  assert.equal(chunk.dataVersion, 5100);
+  assert.equal(chunk.dataVersion, TARGET_DATA_VERSION + 100);
   assert.deepEqual(warnings, []);
 });
 
@@ -1057,18 +1057,18 @@ test("DataVersion: 新しいバージョンのチャンクはエラー設定で�
     onVersionMismatch: VersionMismatchAction.Error,
   });
 
-  assert.equal(chunk.dataVersion, 5100);
+  assert.equal(chunk.dataVersion, TARGET_DATA_VERSION + 100);
 });
 
 test("DataVersion: 新しいバージョンのチャンクはそのまま書き戻せる", () => {
   const chunk = Chunk.fromNbt(newerChunk());
 
   // 許可を出さなくても書き戻せて、DataVersionも変わらない
-  assert.equal(chunk.toNbt().getInt("DataVersion"), 5100);
+  assert.equal(chunk.toNbt().getInt("DataVersion"), TARGET_DATA_VERSION + 100);
 });
 
 test("DataVersion: 対象バージョンのチャンクはそのまま書き戻せる", () => {
-  const chunk = loadChunk("palette_1");
+  const chunk = loadChunk("v5141_edit");
   assert.equal(chunk.toNbt().getInt("DataVersion"), TARGET_DATA_VERSION);
 });
 
@@ -1142,7 +1142,7 @@ test("ChunkFormat: 形式の違うチャンクはそれぞれ読んだ形式で�
   assert.ok(
     newerPalette.get(newerPalette.size - 1).equals(wrapped(new NbtString("minecraft:edited_plain"))),
   );
-  assert.equal(newerWritten.getInt("DataVersion"), TARGET_DATA_VERSION);
+  assert.equal(newerWritten.getInt("DataVersion"), 5023);
 });
 
 test("ChunkFormat: 指定した世代と Level の有無が食い違えば MALFORMED_DATA", () => {
@@ -1231,6 +1231,242 @@ test("ChunkFormat: 名前空間の無い full も生成済みとみなす", () =
 
   assert.equal(chunk.status, "full");
   assert.equal(chunk.isFullyGenerated, true);
+});
+
+// ---------------------------------------------------------------------------
+// 26.4からの形式（1ブロックごとのバイオームとstatus）のチャンク
+// ---------------------------------------------------------------------------
+
+/** 26.4.1の形式のテストベクタにあるバイオームの種類 */
+const BLOCK_BIOMES = [
+  "minecraft:plains",
+  "minecraft:desert",
+  "minecraft:forest",
+  "minecraft:river",
+  "minecraft:beach",
+];
+
+/** 26.4.1の形式のテストベクタで、Y=-64を下端とするセクションのバイオーム */
+function blockBiome(x: number, y: number, z: number): string {
+  return BLOCK_BIOMES[(x + z * 2 + (y & 15) * 3) % 5]!;
+}
+
+/** セクションの全ブロックの座標を並べる */
+function sectionPositions(minY: number): [number, number, number][] {
+  const result: [number, number, number][] = [];
+
+  // Y、Z、Xの順に並べる
+  for (let y = minY; y < minY + 16; y++) {
+    for (let z = 0; z < 16; z++) {
+      for (let x = 0; x < 16; x++) {
+        result.push([x, y, z]);
+      }
+    }
+  }
+
+  return result;
+}
+
+/**
+ * 最初のセクションのbiomesのdataを返す
+ * 無ければundefined
+ */
+function firstBiomesData(root: NbtCompound): BigInt64Array | undefined {
+  const section = root.getList("sections").get(0) as NbtCompound;
+  return section.getCompound("biomes").optLongArray("data");
+}
+
+test("BlockBiomes: DataVersion 5141 のチャンクを読み無変更で書き戻すと元と同じになる", () => {
+  const root = readFile(vectorPath("v5141_edit")).tag;
+  const before = chunkBytes(root);
+  const chunk = Chunk.fromNbt(root);
+
+  assert.equal(chunk.dataVersion, 5141);
+  assert.equal(chunk.formatDataVersion, 5141);
+  assert.equal(chunk.minSectionY, -4);
+  assert.equal(chunk.status, "minecraft:full");
+  assert.equal(chunk.isFullyGenerated, true);
+  assert.equal(String(chunk.getBlock(3, -64, 0)), "minecraft:stone");
+  assert.deepEqual(chunkBytes(chunk.toNbt()), before);
+});
+
+test("BlockBiomes: DataVersion 5141 のバイオームは 1 ブロックごとに読める", () => {
+  const chunk = loadChunk("v5141_edit");
+
+  // セクションの全ブロックで、軸を取り違えずに読めることを確かめる
+  for (const [x, y, z] of sectionPositions(-64)) {
+    assert.equal(chunk.getBiome(x, y, z), blockBiome(x, y, z));
+  }
+
+  // dataの無いセクションは全体が1種類
+  assert.equal(chunk.getBiome(15, -33, 15), "minecraft:plains");
+  // セクションの無い高さは値を持たない
+  assert.equal(chunk.getBiome(0, 0, 0), undefined);
+});
+
+test("BlockBiomes: DataVersion 5141 のバイオームは 1 ブロックだけ変わる", () => {
+  const chunk = loadChunk("v5141_edit");
+  chunk.setBiome(5, -59, 6, "minecraft:jungle");
+  assert.equal(chunk.isModified, true);
+  const reread = Chunk.fromNbt(chunk.toNbt());
+
+  // 書き換えた1ブロックのほかは、同じ4×4×4の枠内でも元のまま
+  for (const [x, y, z] of sectionPositions(-64)) {
+    let expected = blockBiome(x, y, z);
+    // 書き換えた位置だけが新しいバイオームになる
+    if (x === 5 && y === -59 && z === 6) {
+      expected = "minecraft:jungle";
+    }
+
+    assert.equal(reread.getBiome(x, y, z), expected);
+  }
+});
+
+test("BlockBiomes: DataVersion 5141 でバイオームが 2 種類に増えると 4096 個ぶんの data を書く", () => {
+  const chunk = loadChunk("v5141_single_biome");
+  assert.equal(firstBiomesData(chunk.raw), undefined);
+
+  chunk.setBiome(15, -49, 15, "minecraft:desert");
+  const written = chunk.toNbt();
+
+  // 1bitの添字を4096個なので64 long
+  assert.equal(firstBiomesData(written)!.length, 64);
+
+  const reread = Chunk.fromNbt(written);
+  assert.equal(reread.getBiome(15, -49, 15), "minecraft:desert");
+  assert.equal(reread.getBiome(14, -49, 15), "minecraft:plains");
+});
+
+test("BlockBiomes: 変換されたチャンクの noise_biomes と retrogen は編集しても残る", () => {
+  const root = readFile(vectorPath("v5141_noise_biomes")).tag;
+  const noiseBiomes = (root.getList("sections").get(0) as NbtCompound).getCompound("noise_biomes").copy();
+  const retrogen = root.getCompound("retrogen").copy();
+  const chunk = Chunk.fromNbt(root);
+
+  assert.equal(chunk.status, "minecraft:noise_biomes");
+
+  chunk.setBiome(0, -64, 0, "minecraft:desert");
+  chunk.setBlock(0, -64, 0, "minecraft:stone");
+  const written = chunk.toNbt();
+  const section = written.getList("sections").get(0) as NbtCompound;
+
+  assert.equal(section.getCompound("noise_biomes").equals(noiseBiomes), true);
+  assert.equal(written.getCompound("retrogen").equals(retrogen), true);
+  assert.equal(written.getString("status"), "minecraft:noise_biomes");
+  assert.equal(written.containsKey("Status"), false);
+});
+
+test("BlockBiomes: 変換されてバイオームの計算だけを待つチャンクは生成済みとみなす", () => {
+  const root = readFile(vectorPath("v5141_noise_biomes")).tag;
+  // 「ワールドを最適化」で変換しただけのチャンクは、biomesを持たない
+  (root.getList("sections").get(0) as NbtCompound).remove("biomes");
+  const chunk = Chunk.fromNbt(root);
+
+  assert.equal(chunk.isFullyGenerated, true);
+  assert.equal(String(chunk.getBlock(0, -64, 0)), "minecraft:air");
+
+  // バイオームはMinecraftが読み込んだときに計算するので、まだ無い
+  assert.equal(chunk.getBiome(0, -64, 0), undefined);
+  assertErrorCode(ErrorCode.InvalidArgument, () => chunk.setBiome(0, -64, 0, "minecraft:desert"));
+});
+
+for (const [targetStatus, statusesToRerun] of [
+  ["minecraft:terrain", ["minecraft:biomes"]],
+  ["minecraft:full", ["minecraft:biomes", "minecraft:terrain"]],
+  [undefined, ["minecraft:biomes"]],
+  ["minecraft:full", undefined],
+] as const) {
+  test(`BlockBiomes: バイオームのほかにも生成が残るチャンクは生成済みとみなさない（${targetStatus} / ${statusesToRerun}）`, () => {
+    const root = readFile(vectorPath("v5141_noise_biomes")).tag;
+    const retrogen = new NbtCompound();
+
+    // undefinedなら、そのキーを持たないretrogenにする
+    if (targetStatus !== undefined) {
+      retrogen.setString("target_status", targetStatus);
+    }
+
+    if (statusesToRerun !== undefined) {
+      const statuses = new NbtList(TagType.String);
+
+      // 渡された順に入れる
+      for (const status of statusesToRerun) {
+        statuses.add(new NbtString(status));
+      }
+
+      retrogen.set("statuses_to_rerun", statuses);
+    }
+
+    root.set("retrogen", retrogen);
+    assert.equal(Chunk.fromNbt(root).isFullyGenerated, false);
+  });
+}
+
+for (const hasWrongType of [false, true]) {
+  test(`BlockBiomes: retrogen を読めない生成途中のチャンクは生成済みとみなさない（${hasWrongType}）`, () => {
+    const root = readFile(vectorPath("v5141_noise_biomes")).tag;
+    root.remove("retrogen");
+
+    // retrogenを持たないチャンクと、型の違うretrogenを持つチャンクを確かめる
+    if (hasWrongType) {
+      root.setInt("retrogen", 1);
+    }
+
+    assert.equal(Chunk.fromNbt(root).isFullyGenerated, false);
+  });
+}
+
+for (const [dataVersion, statusKey, longCount] of [
+  [5115, "Status", 1],
+  [5116, "status", 64],
+] as const) {
+  test(`BlockBiomes: 形式の境目は 5116（${dataVersion}）`, () => {
+    const root = readFile(vectorPath("palette_1")).tag;
+    root.remove("Status");
+    root.setString(statusKey, "minecraft:full");
+    root.setInt("DataVersion", dataVersion);
+    const chunk = Chunk.fromNbt(root);
+
+    assert.equal(chunk.isFullyGenerated, true);
+    chunk.setBiome(0, -64, 0, "minecraft:desert");
+    assert.equal(firstBiomesData(chunk.toNbt())!.length, longCount);
+  });
+}
+
+for (const name of ["v5141_upper_status", "v5023_lower_status"]) {
+  test(`BlockBiomes: 生成段階のキーが世代と合わないチャンクは MALFORMED_DATA（${name}）`, () => {
+    assertErrorCode(ErrorCode.MalformedData, () => loadChunk(name));
+  });
+}
+
+for (const [name, formatDataVersion] of [
+  ["v5141_single_biome", 5023],
+  ["palette_1", 5141],
+] as const) {
+  test(`BlockBiomes: 世代の指定と生成段階のキーが合わなければ MALFORMED_DATA（${name}）`, () => {
+    // バイオームが1種類だと、バイオームの数からは形式の違いに気づけない
+    assertErrorCode(ErrorCode.MalformedData, () => loadChunk(name, { formatDataVersion }));
+  });
+}
+
+for (const dataVersion of [5023, 5141]) {
+  test(`BlockBiomes: 生成段階のキーがどちらも無いチャンクは読める（${dataVersion}）`, () => {
+    const root = readFile(vectorPath("palette_1")).tag;
+    root.remove("Status");
+    root.setInt("DataVersion", dataVersion);
+    const chunk = Chunk.fromNbt(root);
+
+    assert.equal(chunk.isFullyGenerated, false);
+    assert.equal(String(chunk.getBlock(0, -64, 0)), "minecraft:air");
+  });
+}
+
+test("BlockBiomes: DataVersion 5023 のバイオームは 4 ブロック単位のまま", () => {
+  const chunk = loadChunk("palette_1");
+  chunk.setBiome(0, -64, 0, "minecraft:desert");
+
+  // 26.3までの形式は、64個の添字のまま書き戻す
+  assert.equal(firstBiomesData(chunk.toNbt())!.length, 1);
+  assert.equal(chunk.getBiome(3, -61, 3), "minecraft:desert");
 });
 
 // ---------------------------------------------------------------------------
@@ -1423,7 +1659,7 @@ test("LevelChunk: DataVersion 2586 のチャンクではバイオーム名の AP
   assertErrorCode(ErrorCode.UnsupportedFeature, () => chunk.setBiome(0, 0, 0, "minecraft:plains"));
 });
 
-for (const name of ["palette_1", "v4903_edit"]) {
+for (const name of ["palette_1", "v4903_edit", "v5141_edit"]) {
   test(`LevelChunk: バイオーム ID の API は 1.18 以降のチャンクでは UNSUPPORTED_FEATURE（${name}）`, () => {
     const chunk = loadChunk(name);
     assertErrorCode(ErrorCode.UnsupportedFeature, () => chunk.getBiomeId(0, 0, 0));
@@ -2229,6 +2465,7 @@ test("WorldLayout: world_l1_mixed_formats_write", () => {
       ["minecraft:overworld", "region", "v2586_level", 37, 3, -10, 2586, true],
       ["minecraft:overworld", "region", "v1976_biomes_2d", 69, 3, -26, 1976, true],
       ["minecraft:overworld", "region", "v4903_edit", 5, -61, 6, 4903, false],
+      ["minecraft:the_end", "DIM1/region", "v5141_edit", 5, -61, 6, 5141, false],
       ["minecraft:the_nether", "DIM-1/region", "v2230_spanning", -43, 3, 86, 2230, true],
     ];
     writeLevel(work, { DataVersion: new NbtInt(2586) });

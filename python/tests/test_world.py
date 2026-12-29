@@ -620,7 +620,7 @@ class TestChunk:
     def test_パレット1要素のチャンクを読める(self):
         chunk = load_chunk("palette_1")
 
-        assert chunk.data_version == TARGET_DATA_VERSION
+        assert chunk.data_version == 5023
         assert chunk.x == 0
         assert chunk.z == 0
         assert chunk.min_section_y == -4
@@ -936,14 +936,14 @@ class TestDataVersion:
         assert written.get_int("DataVersion") == PRE_FLATTENING_DATA_VERSION
 
     def test_対象バージョンのチャンクはそのまま書き戻せる(self):
-        chunk = load_chunk("palette_1")
+        chunk = load_chunk("v5141_edit")
         assert chunk.to_nbt().get_int("DataVersion") == TARGET_DATA_VERSION
 
     @staticmethod
     def newer_chunk() -> NbtCompound:
         """対象より新しいDataVersionを持つチャンクを作る"""
-        root = read_file(vector_path("palette_1")).tag
-        root.set("DataVersion", NbtInt(5100))
+        root = read_file(vector_path("v5141_edit")).tag
+        root.set("DataVersion", NbtInt(TARGET_DATA_VERSION + 100))
         return root
 
     def test_新しいバージョンのチャンクは警告を出さない(self):
@@ -954,18 +954,19 @@ class TestDataVersion:
 
         # 形式が同じであれば、新しいバージョンでも警告を出さずに読める
         chunk = Chunk.from_nbt(self.newer_chunk(), options)
-        assert chunk.data_version == 5100
+        assert chunk.data_version == TARGET_DATA_VERSION + 100
         assert warnings == []
 
     def test_新しいバージョンのチャンクはERRORでも通る(self):
         options = ChunkReadOptions(on_version_mismatch=VersionMismatchAction.ERROR)
-        assert Chunk.from_nbt(self.newer_chunk(), options).data_version == 5100
+        assert Chunk.from_nbt(
+            self.newer_chunk(), options).data_version == TARGET_DATA_VERSION + 100
 
     def test_新しいバージョンのチャンクはそのまま書き戻せる(self):
         chunk = Chunk.from_nbt(self.newer_chunk())
 
         # 許可を出さなくても書き戻せて、DataVersionも変わらない
-        assert chunk.to_nbt().get_int("DataVersion") == 5100
+        assert chunk.to_nbt().get_int("DataVersion") == TARGET_DATA_VERSION + 100
 
 
 class TestChunkFormat:
@@ -1029,7 +1030,7 @@ class TestChunkFormat:
         assert new_palette[len(new_palette) - 2] == id_properties(
             "minecraft:oak_stairs", [("facing", "north")])
         assert new_palette[len(new_palette) - 1] == wrapped(NbtString("minecraft:edited_plain"))
-        assert new_written.get_int("DataVersion") == TARGET_DATA_VERSION
+        assert new_written.get_int("DataVersion") == 5023
 
     def test_指定した世代とLevelの有無が食い違えばMALFORMED_DATA(self):
         options = ChunkReadOptions(
@@ -1129,6 +1130,210 @@ class TestChunkFormat:
 
         assert chunk.status == "full"
         assert chunk.is_fully_generated
+
+
+#: 26.4.1の形式のテストベクタにあるバイオームの種類
+BLOCK_BIOMES = ["minecraft:plains", "minecraft:desert", "minecraft:forest",
+                "minecraft:river", "minecraft:beach"]
+
+
+def block_biome(x: int, y: int, z: int) -> str:
+    """26.4.1の形式のテストベクタで、Y=-64を下端とするセクションのバイオーム"""
+    return BLOCK_BIOMES[(x + z * 2 + (y & 15) * 3) % 5]
+
+
+def biomes_data(root: NbtCompound, index: int):
+    """セクションのbiomesのdataを返す
+    無ければNone
+    """
+    section = root.get_list("sections")[index]
+    return section.get_compound("biomes").opt_long_array("data")
+
+
+class TestBlockBiomes:
+    """26.4からの形式（1ブロックごとのバイオームとstatus）のチャンク
+    """
+
+    def test_DataVersion5141のチャンクを読み無変更で書き戻すと元と同じになる(self):
+        root = read_file(vector_path("v5141_edit")).tag
+        before = chunk_bytes(root)
+        chunk = Chunk.from_nbt(root)
+
+        assert chunk.data_version == 5141
+        assert chunk.format_data_version == 5141
+        assert chunk.min_section_y == -4
+        assert chunk.status == "minecraft:full"
+        assert chunk.is_fully_generated
+        assert str(chunk.get_block(3, -64, 0)) == "minecraft:stone"
+        assert chunk_bytes(chunk.to_nbt()) == before
+
+    def test_DataVersion5141のバイオームは1ブロックごとに読める(self):
+        chunk = load_chunk("v5141_edit")
+
+        # セクションの全ブロックで、軸を取り違えずに読めることを確かめる
+        for y in range(-64, -48):
+            for z in range(16):
+                for x in range(16):
+                    assert chunk.get_biome(x, y, z) == block_biome(x, y, z)
+
+        # dataの無いセクションは全体が1種類
+        assert chunk.get_biome(15, -33, 15) == "minecraft:plains"
+        # セクションの無い高さは値を持たない
+        assert chunk.get_biome(0, 0, 0) is None
+
+    def test_DataVersion5141のバイオームは1ブロックだけ変わる(self):
+        chunk = load_chunk("v5141_edit")
+        chunk.set_biome(5, -59, 6, "minecraft:jungle")
+        assert chunk.is_modified
+        reread = Chunk.from_nbt(chunk.to_nbt())
+
+        # 書き換えた1ブロックのほかは、同じ4×4×4の枠内でも元のまま
+        for y in range(-64, -48):
+            for z in range(16):
+                for x in range(16):
+                    expected = block_biome(x, y, z)
+
+                    # 書き換えた位置だけが新しいバイオームになる
+                    if (x, y, z) == (5, -59, 6):
+                        expected = "minecraft:jungle"
+
+                    assert reread.get_biome(x, y, z) == expected
+
+    def test_DataVersion5141でバイオームが2種類に増えると4096個ぶんのdataを書く(self):
+        chunk = load_chunk("v5141_single_biome")
+        assert biomes_data(chunk.raw, 0) is None
+
+        chunk.set_biome(15, -49, 15, "minecraft:desert")
+        written = chunk.to_nbt()
+
+        # 1bitの添字を4096個なので64 long
+        assert len(biomes_data(written, 0)) == 64
+
+        reread = Chunk.from_nbt(written)
+        assert reread.get_biome(15, -49, 15) == "minecraft:desert"
+        assert reread.get_biome(14, -49, 15) == "minecraft:plains"
+
+    def test_変換されたチャンクのnoise_biomesとretrogenは編集しても残る(self):
+        root = read_file(vector_path("v5141_noise_biomes")).tag
+        noise_biomes = root.get_list("sections")[0].get_compound("noise_biomes").copy()
+        retrogen = root.get_compound("retrogen").copy()
+        chunk = Chunk.from_nbt(root)
+
+        assert chunk.status == "minecraft:noise_biomes"
+
+        chunk.set_biome(0, -64, 0, "minecraft:desert")
+        chunk.set_block(0, -64, 0, "minecraft:stone")
+        written = chunk.to_nbt()
+
+        assert written.get_list("sections")[0].get_compound("noise_biomes") == noise_biomes
+        assert written.get_compound("retrogen") == retrogen
+        assert written.get_string("status") == "minecraft:noise_biomes"
+        assert "Status" not in written
+
+    def test_変換されてバイオームの計算だけを待つチャンクは生成済みとみなす(self):
+        root = read_file(vector_path("v5141_noise_biomes")).tag
+        # 「ワールドを最適化」で変換しただけのチャンクは、biomesを持たない
+        root.get_list("sections")[0].remove("biomes")
+        chunk = Chunk.from_nbt(root)
+
+        assert chunk.is_fully_generated
+        assert str(chunk.get_block(0, -64, 0)) == "minecraft:air"
+
+        # バイオームはMinecraftが読み込んだときに計算するので、まだ無い
+        assert chunk.get_biome(0, -64, 0) is None
+
+        with pytest.raises(SpringNbtError) as error:
+            chunk.set_biome(0, -64, 0, "minecraft:desert")
+
+        assert error.value.code == ErrorCode.INVALID_ARGUMENT
+
+    @pytest.mark.parametrize("target_status, statuses_to_rerun", [
+        ("minecraft:terrain", ["minecraft:biomes"]),
+        ("minecraft:full", ["minecraft:biomes", "minecraft:terrain"]),
+        (None, ["minecraft:biomes"]),
+        ("minecraft:full", None),
+    ])
+    def test_バイオームのほかにも生成が残るチャンクは生成済みとみなさない(
+            self, target_status, statuses_to_rerun):
+        root = read_file(vector_path("v5141_noise_biomes")).tag
+        retrogen = NbtCompound()
+
+        # Noneなら、そのキーを持たないretrogenにする
+        if target_status is not None:
+            retrogen.set_string("target_status", target_status)
+
+        if statuses_to_rerun is not None:
+            statuses = NbtList(TagType.STRING)
+
+            # 渡された順に入れる
+            for status in statuses_to_rerun:
+                statuses.append(NbtString(status))
+
+            retrogen.set("statuses_to_rerun", statuses)
+
+        root.set("retrogen", retrogen)
+        assert not Chunk.from_nbt(root).is_fully_generated
+
+    @pytest.mark.parametrize("retrogen", [None, NbtInt(1)])
+    def test_retrogenを読めない生成途中のチャンクは生成済みとみなさない(self, retrogen):
+        root = read_file(vector_path("v5141_noise_biomes")).tag
+        root.remove("retrogen")
+
+        # Noneなら、retrogenを持たないチャンクにする
+        if retrogen is not None:
+            root.set("retrogen", retrogen)
+
+        assert not Chunk.from_nbt(root).is_fully_generated
+
+    @pytest.mark.parametrize("data_version, status_key, long_count", [
+        (5115, "Status", 1), (5116, "status", 64)])
+    def test_形式の境目は5116(self, data_version, status_key, long_count):
+        root = read_file(vector_path("palette_1")).tag
+        root.remove("Status")
+        root.set_string(status_key, "minecraft:full")
+        root.set_int("DataVersion", data_version)
+        chunk = Chunk.from_nbt(root)
+
+        assert chunk.is_fully_generated
+        chunk.set_biome(0, -64, 0, "minecraft:desert")
+        assert len(biomes_data(chunk.to_nbt(), 0)) == long_count
+
+    @pytest.mark.parametrize("name", ["v5141_upper_status", "v5023_lower_status"])
+    def test_生成段階のキーが世代と合わないチャンクはMALFORMED_DATA(self, name):
+        with pytest.raises(SpringNbtError) as error:
+            load_chunk(name)
+
+        assert error.value.code == ErrorCode.MALFORMED_DATA
+
+    @pytest.mark.parametrize("name, format_data_version", [
+        ("v5141_single_biome", 5023), ("palette_1", 5141)])
+    def test_世代の指定と生成段階のキーが合わなければMALFORMED_DATA(
+            self, name, format_data_version):
+        options = ChunkReadOptions(format_data_version=format_data_version)
+
+        # バイオームが1種類だと、バイオームの数からは形式の違いに気づけない
+        with pytest.raises(SpringNbtError) as error:
+            load_chunk(name, options)
+
+        assert error.value.code == ErrorCode.MALFORMED_DATA
+
+    @pytest.mark.parametrize("data_version", [5023, 5141])
+    def test_生成段階のキーがどちらも無いチャンクは読める(self, data_version):
+        root = read_file(vector_path("palette_1")).tag
+        root.remove("Status")
+        root.set_int("DataVersion", data_version)
+        chunk = Chunk.from_nbt(root)
+
+        assert not chunk.is_fully_generated
+        assert str(chunk.get_block(0, -64, 0)) == "minecraft:air"
+
+    def test_DataVersion5023のバイオームは4ブロック単位のまま(self):
+        chunk = load_chunk("palette_1")
+        chunk.set_biome(0, -64, 0, "minecraft:desert")
+
+        # 26.3までの形式は、64個の添字のまま書き戻す
+        assert len(biomes_data(chunk.to_nbt(), 0)) == 1
+        assert chunk.get_biome(3, -61, 3) == "minecraft:desert"
 
 
 #: 1.16.5の形式のテストベクタのLevel.Biomes
@@ -1312,7 +1517,7 @@ class TestLevelChunk:
 
             assert error.value.code == ErrorCode.UNSUPPORTED_FEATURE
 
-    @pytest.mark.parametrize("name", ["palette_1", "v4903_edit"])
+    @pytest.mark.parametrize("name", ["palette_1", "v4903_edit", "v5141_edit"])
     def test_バイオームIDのAPIは1_18以降のチャンクではUNSUPPORTED_FEATURE(self, name):
         chunk = load_chunk(name)
 
@@ -1988,6 +2193,7 @@ class TestWorldLayout:
             ("minecraft:overworld", "region", "v2586_level", 37, 3, -10, 2586, True),
             ("minecraft:overworld", "region", "v1976_biomes_2d", 69, 3, -26, 1976, True),
             ("minecraft:overworld", "region", "v4903_edit", 5, -61, 6, 4903, False),
+            ("minecraft:the_end", "DIM1/region", "v5141_edit", 5, -61, 6, 5141, False),
             ("minecraft:the_nether", "DIM-1/region", "v2230_spanning", -43, 3, 86, 2230, True),
         ]
         write_level(tmp_path, {"DataVersion": NbtInt(2586)})

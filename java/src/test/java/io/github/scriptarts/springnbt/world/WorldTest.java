@@ -748,7 +748,7 @@ class WorldTest {
         void パレット1要素のチャンクを読める() {
             Chunk chunk = loadChunk("palette_1");
 
-            assertEquals(SpringNbt.TARGET_DATA_VERSION, chunk.dataVersion());
+            assertEquals(5023, chunk.dataVersion());
             assertEquals(0, chunk.x());
             assertEquals(0, chunk.z());
             assertEquals(-4, chunk.minSectionY());
@@ -1117,9 +1117,9 @@ class WorldTest {
 
         /** 対象より新しいDataVersionを持つチャンクを作る */
         private NbtCompound newerChunk() {
-            NamedTag named = NbtIo.readFile(vectorPath("palette_1"), null);
+            NamedTag named = NbtIo.readFile(vectorPath("v5141_edit"), null);
             NbtCompound root = (NbtCompound) named.tag();
-            root.setInt("DataVersion", 5100);
+            root.setInt("DataVersion", SpringNbt.TARGET_DATA_VERSION + 100);
             return root;
         }
 
@@ -1132,7 +1132,7 @@ class WorldTest {
 
             // 形式が同じであれば、新しいバージョンでも警告を出さずに読める
             Chunk chunk = Chunk.fromNbt(newerChunk(), options);
-            assertEquals(5100, chunk.dataVersion());
+            assertEquals(SpringNbt.TARGET_DATA_VERSION + 100, chunk.dataVersion());
             assertTrue(warnings.isEmpty());
         }
 
@@ -1140,7 +1140,7 @@ class WorldTest {
         void 新しいバージョンのチャンクはエラー設定でも通る() {
             ChunkReadOptions options = new ChunkReadOptions()
                     .setOnVersionMismatch(VersionMismatchAction.ERROR);
-            assertEquals(5100, Chunk.fromNbt(newerChunk(), options).dataVersion());
+            assertEquals(SpringNbt.TARGET_DATA_VERSION + 100, Chunk.fromNbt(newerChunk(), options).dataVersion());
         }
 
         @Test
@@ -1148,12 +1148,12 @@ class WorldTest {
             Chunk chunk = Chunk.fromNbt(newerChunk(), null);
 
             // 許可を出さなくても書き戻せて、DataVersionも変わらない
-            assertEquals(5100, chunk.toNbt(null).getInt("DataVersion"));
+            assertEquals(SpringNbt.TARGET_DATA_VERSION + 100, chunk.toNbt(null).getInt("DataVersion"));
         }
 
         @Test
         void 対象バージョンのチャンクはそのまま書き戻せる() {
-            Chunk chunk = loadChunk("palette_1");
+            Chunk chunk = loadChunk("v5141_edit");
             assertEquals(SpringNbt.TARGET_DATA_VERSION,
                     chunk.toNbt(ChunkWriteOptions.defaults()).getInt("DataVersion"));
         }
@@ -1224,7 +1224,7 @@ class WorldTest {
                     newerPalette.get(newerPalette.size() - 2));
             assertEquals(wrapped(new NbtString("minecraft:edited_plain")),
                     newerPalette.get(newerPalette.size() - 1));
-            assertEquals(SpringNbt.TARGET_DATA_VERSION, newerWritten.getInt("DataVersion"));
+            assertEquals(5023, newerWritten.getInt("DataVersion"));
         }
 
         @Test
@@ -1333,6 +1333,238 @@ class WorldTest {
 
             assertEquals("full", chunk.status());
             assertTrue(chunk.isFullyGenerated());
+        }
+    }
+
+    /** 26.4.1の形式のテストベクタにあるバイオームの種類 */
+    private static final List<String> BLOCK_BIOMES = List.of(
+            "minecraft:plains", "minecraft:desert", "minecraft:forest", "minecraft:river", "minecraft:beach");
+
+    /** 26.4.1の形式のテストベクタで、Y=-64を下端とするセクションのバイオーム */
+    private static String blockBiome(int x, int y, int z) {
+        return BLOCK_BIOMES.get((x + (z * 2) + ((y & 15) * 3)) % 5);
+    }
+
+    /**
+     * 最初のセクションのbiomesのdataを返す
+     * 無ければnull
+     */
+    private static long[] firstBiomesData(NbtCompound root) {
+        NbtCompound section = (NbtCompound) root.getList("sections").get(0);
+        return section.getCompound("biomes").optLongArray("data");
+    }
+
+    /** 26.4からの形式（1ブロックごとのバイオームとstatus）のチャンク */
+    @Nested
+    class BlockBiomesTest {
+
+        @Test
+        void DataVersion5141のチャンクを読み無変更で書き戻すと元と同じになる() {
+            NbtCompound root = (NbtCompound) NbtIo.readFile(vectorPath("v5141_edit"), null).tag();
+            byte[] before = chunkBytes(root);
+            Chunk chunk = Chunk.fromNbt(root, ChunkReadOptions.defaults());
+
+            assertEquals(5141, chunk.dataVersion());
+            assertEquals(5141, chunk.formatDataVersion());
+            assertEquals(-4, chunk.minSectionY());
+            assertEquals("minecraft:full", chunk.status());
+            assertTrue(chunk.isFullyGenerated());
+            assertEquals("minecraft:stone", chunk.getBlock(3, -64, 0).toString());
+            assertArrayEquals(before, chunkBytes(chunk.toNbt(null)));
+        }
+
+        @Test
+        void DataVersion5141のバイオームは1ブロックごとに読める() {
+            Chunk chunk = loadChunk("v5141_edit");
+
+            // セクションの全ブロックで、軸を取り違えずに読めることを確かめる
+            for (int y = -64; y < -48; y++) {
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        assertEquals(blockBiome(x, y, z), chunk.getBiome(x, y, z));
+                    }
+                }
+            }
+
+            // dataの無いセクションは全体が1種類
+            assertEquals("minecraft:plains", chunk.getBiome(15, -33, 15));
+            // セクションの無い高さは値を持たない
+            assertNull(chunk.getBiome(0, 0, 0));
+        }
+
+        @Test
+        void DataVersion5141のバイオームは1ブロックだけ変わる() {
+            Chunk chunk = loadChunk("v5141_edit");
+            chunk.setBiome(5, -59, 6, "minecraft:jungle");
+            assertTrue(chunk.isModified());
+            Chunk reread = Chunk.fromNbt(chunk.toNbt(null), null);
+
+            // 書き換えた1ブロックのほかは、同じ4×4×4の枠内でも元のまま
+            for (int y = -64; y < -48; y++) {
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
+                        String expected = blockBiome(x, y, z);
+
+                        // 書き換えた位置だけが新しいバイオームになる
+                        if (x == 5 && y == -59 && z == 6) {
+                            expected = "minecraft:jungle";
+                        }
+
+                        assertEquals(expected, reread.getBiome(x, y, z));
+                    }
+                }
+            }
+        }
+
+        @Test
+        void DataVersion5141でバイオームが2種類に増えると4096個ぶんのdataを書く() {
+            Chunk chunk = loadChunk("v5141_single_biome");
+            assertNull(firstBiomesData(chunk.raw()));
+
+            chunk.setBiome(15, -49, 15, "minecraft:desert");
+            NbtCompound written = chunk.toNbt(null);
+
+            // 1bitの添字を4096個なので64 long
+            assertEquals(64, firstBiomesData(written).length);
+
+            Chunk reread = Chunk.fromNbt(written, null);
+            assertEquals("minecraft:desert", reread.getBiome(15, -49, 15));
+            assertEquals("minecraft:plains", reread.getBiome(14, -49, 15));
+        }
+
+        @Test
+        void 変換されたチャンクのnoise_biomesとretrogenは編集しても残る() {
+            NbtCompound root = (NbtCompound) NbtIo.readFile(vectorPath("v5141_noise_biomes"), null).tag();
+            NbtTag noiseBiomes = ((NbtCompound) root.getList("sections").get(0))
+                    .getCompound("noise_biomes").copy();
+            NbtTag retrogen = root.getCompound("retrogen").copy();
+            Chunk chunk = Chunk.fromNbt(root, null);
+
+            assertEquals("minecraft:noise_biomes", chunk.status());
+
+            chunk.setBiome(0, -64, 0, "minecraft:desert");
+            chunk.setBlock(0, -64, 0, "minecraft:stone");
+            NbtCompound written = chunk.toNbt(null);
+
+            assertEquals(noiseBiomes,
+                    ((NbtCompound) written.getList("sections").get(0)).getCompound("noise_biomes"));
+            assertEquals(retrogen, written.getCompound("retrogen"));
+            assertEquals("minecraft:noise_biomes", written.getString("status"));
+            assertFalse(written.containsKey("Status"));
+        }
+
+        @Test
+        void 変換されてバイオームの計算だけを待つチャンクは生成済みとみなす() {
+            NbtCompound root = (NbtCompound) NbtIo.readFile(vectorPath("v5141_noise_biomes"), null).tag();
+            // 「ワールドを最適化」で変換しただけのチャンクは、biomesを持たない
+            ((NbtCompound) root.getList("sections").get(0)).remove("biomes");
+            Chunk chunk = Chunk.fromNbt(root, null);
+
+            assertTrue(chunk.isFullyGenerated());
+            assertEquals("minecraft:air", chunk.getBlock(0, -64, 0).toString());
+
+            // バイオームはMinecraftが読み込んだときに計算するので、まだ無い
+            assertNull(chunk.getBiome(0, -64, 0));
+            SpringNbtException error = assertThrows(SpringNbtException.class,
+                    () -> chunk.setBiome(0, -64, 0, "minecraft:desert"));
+            assertEquals(ErrorCode.INVALID_ARGUMENT, error.code());
+        }
+
+        @ParameterizedTest
+        @CsvSource({
+            "minecraft:terrain, 'minecraft:biomes'",
+            "minecraft:full, 'minecraft:biomes,minecraft:terrain'",
+            ", 'minecraft:biomes'",
+            "minecraft:full, "})
+        void バイオームのほかにも生成が残るチャンクは生成済みとみなさない(String targetStatus, String statusesToRerun) {
+            NbtCompound root = (NbtCompound) NbtIo.readFile(vectorPath("v5141_noise_biomes"), null).tag();
+            NbtCompound retrogen = new NbtCompound();
+
+            // nullなら、そのキーを持たないretrogenにする
+            if (targetStatus != null) {
+                retrogen.setString("target_status", targetStatus);
+            }
+
+            if (statusesToRerun != null) {
+                NbtList statuses = new NbtList(TagType.STRING);
+
+                // 渡された順に入れる
+                for (String status : statusesToRerun.split(",")) {
+                    statuses.add(new NbtString(status));
+                }
+
+                retrogen.set("statuses_to_rerun", statuses);
+            }
+
+            root.set("retrogen", retrogen);
+            assertFalse(Chunk.fromNbt(root, null).isFullyGenerated());
+        }
+
+        @ParameterizedTest
+        @ValueSource(booleans = {false, true})
+        void retrogenを読めない生成途中のチャンクは生成済みとみなさない(boolean hasWrongType) {
+            NbtCompound root = (NbtCompound) NbtIo.readFile(vectorPath("v5141_noise_biomes"), null).tag();
+            root.remove("retrogen");
+
+            // retrogenを持たないチャンクと、型の違うretrogenを持つチャンクを確かめる
+            if (hasWrongType) {
+                root.setInt("retrogen", 1);
+            }
+
+            assertFalse(Chunk.fromNbt(root, null).isFullyGenerated());
+        }
+
+        @ParameterizedTest
+        @CsvSource({"5115, Status, 1", "5116, status, 64"})
+        void 形式の境目は5116(int dataVersion, String statusKey, int longCount) {
+            NbtCompound root = (NbtCompound) NbtIo.readFile(vectorPath("palette_1"), null).tag();
+            root.remove("Status");
+            root.setString(statusKey, "minecraft:full");
+            root.setInt("DataVersion", dataVersion);
+            Chunk chunk = Chunk.fromNbt(root, null);
+
+            assertTrue(chunk.isFullyGenerated());
+            chunk.setBiome(0, -64, 0, "minecraft:desert");
+            assertEquals(longCount, firstBiomesData(chunk.toNbt(null)).length);
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"v5141_upper_status", "v5023_lower_status"})
+        void 生成段階のキーが世代と合わないチャンクはMALFORMED_DATA(String name) {
+            SpringNbtException error = assertThrows(SpringNbtException.class, () -> loadChunk(name));
+            assertEquals(ErrorCode.MALFORMED_DATA, error.code());
+        }
+
+        @ParameterizedTest
+        @CsvSource({"v5141_single_biome, 5023", "palette_1, 5141"})
+        void 世代の指定と生成段階のキーが合わなければMALFORMED_DATA(String name, int formatDataVersion) {
+            ChunkReadOptions options = new ChunkReadOptions().setFormatDataVersion(formatDataVersion);
+
+            // バイオームが1種類だと、バイオームの数からは形式の違いに気づけない
+            SpringNbtException error = assertThrows(SpringNbtException.class, () -> loadChunk(name, options));
+            assertEquals(ErrorCode.MALFORMED_DATA, error.code());
+        }
+
+        @ParameterizedTest
+        @ValueSource(ints = {5023, 5141})
+        void 生成段階のキーがどちらも無いチャンクは読める(int dataVersion) {
+            NbtCompound root = (NbtCompound) NbtIo.readFile(vectorPath("palette_1"), null).tag();
+            root.remove("Status");
+            root.setInt("DataVersion", dataVersion);
+            Chunk chunk = Chunk.fromNbt(root, null);
+
+            assertFalse(chunk.isFullyGenerated());
+            assertEquals("minecraft:air", chunk.getBlock(0, -64, 0).toString());
+        }
+
+        @Test
+        void DataVersion5023のバイオームは4ブロック単位のまま() {
+            Chunk chunk = loadChunk("palette_1");
+            chunk.setBiome(0, -64, 0, "minecraft:desert");
+
+            // 26.3までの形式は、64個の添字のまま書き戻す
+            assertEquals(1, firstBiomesData(chunk.toNbt(null)).length);
+            assertEquals("minecraft:desert", chunk.getBiome(3, -61, 3));
         }
     }
 
@@ -1535,7 +1767,7 @@ class WorldTest {
         }
 
         @ParameterizedTest
-        @ValueSource(strings = {"palette_1", "v4903_edit"})
+        @ValueSource(strings = {"palette_1", "v4903_edit", "v5141_edit"})
         void バイオームIDのAPIは1_18以降のチャンクではUNSUPPORTED_FEATURE(String name) {
             Chunk chunk = loadChunk(name);
 
@@ -2317,6 +2549,7 @@ class WorldTest {
                     new MixedChunk("minecraft:overworld", "region", "v2586_level", 37, 3, -10, 2586, true),
                     new MixedChunk("minecraft:overworld", "region", "v1976_biomes_2d", 69, 3, -26, 1976, true),
                     new MixedChunk("minecraft:overworld", "region", "v4903_edit", 5, -61, 6, 4903, false),
+                    new MixedChunk("minecraft:the_end", "DIM1/region", "v5141_edit", 5, -61, 6, 5141, false),
                     new MixedChunk("minecraft:the_nether", "DIM-1/region", "v2230_spanning", -43, 3, 86, 2230, true));
             writeLevel(work, Map.of("DataVersion", new NbtInt(2586)));
 

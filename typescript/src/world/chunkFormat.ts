@@ -13,6 +13,9 @@
  */
 export const PALETTE_ID_FORMAT_DATA_VERSION = 5006;
 
+/** バイオームが1ブロックごとになり、生成段階のキーが`status`になるDataVersion（26.4） */
+const BLOCK_BIOMES_DATA_VERSION = 5116;
+
 /** DataVersionを指定して読み書きできる最も古いDataVersion（1.13の正式版） */
 export const OLDEST_FORMAT_DATA_VERSION = 1519;
 
@@ -32,8 +35,10 @@ export enum BlockStorage {
 
 /** バイオームの持ち方 */
 export enum BiomeStorage {
-  /** セクションごとのパレット付きコンテナ */
+  /** 4×4×4ブロックごとに名前を持つ、セクションごとのパレット付きコンテナ */
   Paletted = "paletted",
+  /** 1ブロックごとに名前を持つ、セクションごとのパレット付きコンテナ */
+  PalettedPerBlock = "paletted_per_block",
   /** チャンクの列ごとの数値のバイオームID（`int[256]`） */
   Ids2D = "ids_2d",
   /** 4×4×4ブロックごとの数値のバイオームID（`int[1024]`） */
@@ -47,7 +52,22 @@ const ROOT_BLOCK_DATA_KEYS: readonly string[] = ["block_entities", "block_ticks"
 const LEVEL_BLOCK_DATA_KEYS: readonly string[] = ["TileEntities", "TileTicks", "LiquidTicks"];
 
 /**
- * 生成済みとみなす`Status`の値（名前空間を外した形）
+ * 26.3までの生成段階のキー
+ * 世代を引けないチャンクもこれで読む
+ */
+export const DEFAULT_STATUS_KEY = "Status";
+
+/** 26.4以降の生成段階のキー */
+const LOWER_STATUS_KEY = "status";
+
+/** 26.4以降で、古い形式から変換したチャンクが残りの生成段階を持つキー */
+const RETROGEN_KEY = "retrogen";
+
+/** いずれかの世代で使う生成段階のキー */
+export const STATUS_KEYS: readonly string[] = [DEFAULT_STATUS_KEY, LOWER_STATUS_KEY];
+
+/**
+ * 生成済みとみなす生成段階の値（名前空間を外した形）
  * 世代を引けないチャンクもこれで判定する
  */
 export const DEFAULT_FULL_STATUSES: readonly string[] = ["full"];
@@ -67,6 +87,13 @@ export class ChunkFormat {
     readonly wrappedInLevel: boolean,
     /** セクションの一覧のキー */
     readonly sectionsKey: string,
+    /** 生成段階のキー */
+    readonly statusKey: string,
+    /**
+     * 変換したあとに残る生成段階のキー
+     * 持たない世代ではundefined
+     */
+    readonly retrogenKey: string | undefined,
     /** パレットの要素と`BlockState`の変換に渡すDataVersion */
     readonly paletteDataVersion: number,
     /** ビット詰めで値が64bitの境目をまたぐか */
@@ -88,7 +115,7 @@ export class ChunkFormat {
      * 書き足すと元に無いキーが増えるので足さない
      */
     readonly addsLightFlag: boolean,
-    /** 生成済みとみなす`Status`の値（名前空間を外した形） */
+    /** 生成済みとみなす生成段階の値（名前空間を外した形） */
     readonly fullStatuses: readonly string[],
   ) {}
 
@@ -123,6 +150,8 @@ const FORMATS: readonly ChunkFormat[] = [
     OLDEST_FORMAT_DATA_VERSION,
     true,
     "Sections",
+    DEFAULT_STATUS_KEY,
+    undefined,
     OLDEST_FORMAT_DATA_VERSION,
     true,
     BlockStorage.SectionPalette,
@@ -138,6 +167,8 @@ const FORMATS: readonly ChunkFormat[] = [
     2203,
     true,
     "Sections",
+    DEFAULT_STATUS_KEY,
+    undefined,
     2203,
     true,
     BlockStorage.SectionPalette,
@@ -154,6 +185,8 @@ const FORMATS: readonly ChunkFormat[] = [
     2529,
     true,
     "Sections",
+    DEFAULT_STATUS_KEY,
+    undefined,
     2529,
     false,
     BlockStorage.SectionPalette,
@@ -169,6 +202,8 @@ const FORMATS: readonly ChunkFormat[] = [
     2844,
     false,
     "sections",
+    DEFAULT_STATUS_KEY,
+    undefined,
     2844,
     false,
     BlockStorage.Container,
@@ -178,16 +213,35 @@ const FORMATS: readonly ChunkFormat[] = [
     true,
     DEFAULT_FULL_STATUSES,
   ),
-  // C5: 26.3以降
+  // C5: 26.3
   // パレットの要素は文字列かid / properties
   new ChunkFormat(
     PALETTE_ID_FORMAT_DATA_VERSION,
     false,
     "sections",
+    DEFAULT_STATUS_KEY,
+    undefined,
     PALETTE_ID_FORMAT_DATA_VERSION,
     false,
     BlockStorage.Container,
     BiomeStorage.Paletted,
+    ROOT_BLOCK_DATA_KEYS,
+    true,
+    true,
+    DEFAULT_FULL_STATUSES,
+  ),
+  // C6: 26.4以降
+  // バイオームが1ブロックごとになり、生成段階のキーがstatusになる
+  new ChunkFormat(
+    BLOCK_BIOMES_DATA_VERSION,
+    false,
+    "sections",
+    LOWER_STATUS_KEY,
+    RETROGEN_KEY,
+    PALETTE_ID_FORMAT_DATA_VERSION,
+    false,
+    BlockStorage.Container,
+    BiomeStorage.PalettedPerBlock,
     ROOT_BLOCK_DATA_KEYS,
     true,
     true,

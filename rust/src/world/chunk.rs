@@ -12,14 +12,17 @@ use crate::MIN_SUPPORTED_DATA_VERSION;
 
 use super::block_state::{BlockState, IntoBlockState};
 use super::chunk_format::{
-    BiomeStorage, BlockStorage, ChunkFormat, FULL_STATUSES, OLDEST_FORMAT_DATA_VERSION,
+    BiomeStorage, BlockStorage, ChunkFormat, DEFAULT_STATUS_KEY, FULL_STATUSES,
+    OLDEST_FORMAT_DATA_VERSION, STATUS_KEYS,
 };
 use super::paletted_container::PalettedContainer;
 
 /// セクション1つに入るブロック数
 pub const BLOCKS_PER_SECTION: usize = 4096;
 
-/// セクション1つに入るバイオームのエントリ数（4×4×4単位）
+/// セクション1つに入るバイオームのエントリ数（26.3までの4×4×4単位）
+///
+/// 26.4以降は1ブロックごとに持つので[`BLOCKS_PER_SECTION`]と同じ数になる
 pub const BIOMES_PER_SECTION: usize = 64;
 
 /// 1.15から1.17までの形式で、チャンクの`Biomes`が持つ数値のバイオームIDの数（4×4×4単位で高さ256まで）
@@ -36,6 +39,9 @@ const BIOME_IDS_MAX_Y: i32 = 255;
 
 /// 生成段階の名前空間
 const MINECRAFT_NAMESPACE: &str = "minecraft:";
+
+/// バイオームを決める生成段階（名前空間を外した形）
+const BIOMES_STATUS: &str = "biomes";
 
 /// 付随データの要素が、指定の絶対座標を指しているか
 fn matches_position(entry: &NbtCompound, x: i32, y: i32, z: i32) -> bool {
@@ -212,8 +218,18 @@ impl ChunkSection {
     }
 
     /// NBTからセクションを読む
-    /// 1.18以降の形式（`block_states` / `biomes`）として読む
+    /// 1.18から26.3までの形式（`block_states`と、4×4×4単位の`biomes`）として読む
+    /// 26.4以降のセクションは[`Chunk::from_nbt`]で読む
     pub fn from_nbt(nbt: &NbtCompound, options: &ChunkReadOptions) -> Result<ChunkSection> {
+        ChunkSection::from_containers(nbt, options, BIOMES_PER_SECTION)
+    }
+
+    /// `block_states`と`biomes`を持つセクションを読む
+    fn from_containers(
+        nbt: &NbtCompound,
+        options: &ChunkReadOptions,
+        biome_count: usize,
+    ) -> Result<ChunkSection> {
         let mut section = ChunkSection {
             raw: nbt.clone(),
             y: nbt.get_byte("Y")? as i32,
@@ -239,7 +255,7 @@ impl ChunkSection {
         if let Some(biomes) = nbt.opt_compound("biomes")? {
             section.biomes = Some(PalettedContainer::from_nbt(
                 biomes,
-                BIOMES_PER_SECTION,
+                biome_count,
                 1,
                 options.lenient_bit_storage,
             )?);
@@ -255,9 +271,9 @@ impl ChunkSection {
         options: &ChunkReadOptions,
         format: &ChunkFormat,
     ) -> Result<ChunkSection> {
-        // 1.18以降の形式は公開の読み込みと同じ
+        // 1.18以降の形式は、バイオームのエントリ数だけが世代で違う
         if format.block_storage == BlockStorage::Container {
-            return ChunkSection::from_nbt(nbt, options);
+            return ChunkSection::from_containers(nbt, options, biome_entry_count(format));
         }
 
         let mut section = ChunkSection {
@@ -526,25 +542,26 @@ impl Chunk {
     /// 生成段階（`minecraft:full`など）
     /// 1.19までは名前空間の無い`full`などで入る
     pub fn status(&self) -> Result<&str> {
-        self.body()?.get_string("Status")
+        // 26.4以降はキーの名前が違う
+        let key = match self.format {
+            Some(format) => format.status_key,
+            None => DEFAULT_STATUS_KEY,
+        };
+
+        self.body()?.get_string(key)
     }
 
     /// 生成が完了しているか
     /// ブロック改変の対象にしてよいのはこれだけ
     ///
     /// 1.14までの形式では、1.13の`postprocessed`と`fullchunk`も生成済みとみなす
-    /// `Status`が無いか文字列でないチャンク（1.13より前のものなど）は生成済みとみなさない
+    /// 26.4以降の形式では、古い形式から変換され、バイオームの計算だけが残るチャンクも生成済みとみなす
+    /// 生成段階のキーが無いか文字列でないチャンク（1.13より前のものなど）は生成済みとみなさない
     pub fn is_fully_generated(&self) -> bool {
-        // 1.13より前のチャンクなど、Statusを文字列として読めないものは生成済みとみなさない
+        // 1.13より前のチャンクなど、生成段階を文字列として読めないものは生成済みとみなさない
         let status = match self.status() {
             Ok(status) => status,
             Err(_) => return false,
-        };
-
-        // 名前空間の有無はバージョンで違うので、外してから比べる
-        let name = match status.strip_prefix(MINECRAFT_NAMESPACE) {
-            Some(rest) => rest,
-            None => status,
         };
 
         // 生成済みとみなす値は世代で違う
@@ -553,7 +570,54 @@ impl Chunk {
             None => FULL_STATUSES,
         };
 
-        full_statuses.contains(&name)
+        // 名前空間の有無はバージョンで違うので、外してから比べる
+        if full_statuses.contains(&strip_namespace(status)) {
+            return true;
+        }
+
+        // 形の違うretrogenは、生成が終わっている根拠にしない
+        self.awaits_only_biomes().unwrap_or(false)
+    }
+
+    /// 古い形式から変換され、バイオームの計算だけが残るチャンクか
+    ///
+    /// 「ワールドを最適化」などで26.4の形式へ変換すると、生成済みのチャンクも途中の段階に戻る
+    /// ブロックは完成していて、Minecraftは読み込んだときにバイオームだけを計算する
+    fn awaits_only_biomes(&self) -> Result<bool> {
+        // 残りの生成段階を持たない世代では、途中の段階のチャンクはそのまま生成途中
+        let (format, retrogen_key) = match self.format {
+            Some(format) => match format.retrogen_key {
+                Some(key) => (format, key),
+                None => return Ok(false),
+            },
+            None => return Ok(false),
+        };
+
+        // retrogenを持たないチャンクはふつうの生成途中
+        let retrogen = match self.body()?.opt_compound(retrogen_key)? {
+            Some(retrogen) => retrogen,
+            None => return Ok(false),
+        };
+
+        // 変換する前に生成済みだったチャンクだけを対象にする
+        if !format.full_statuses.contains(&strip_namespace(retrogen.get_string("target_status")?)) {
+            return Ok(false);
+        }
+
+        // バイオームのほかにもやり直す段階があれば、ブロックが変わりうる
+        for entry in retrogen.get_list("statuses_to_rerun")?.iter() {
+            let is_biomes = match entry {
+                NbtTag::String(text) => text.as_str().map(strip_namespace) == Some(BIOMES_STATUS),
+                _ => false,
+            };
+
+            // バイオームでない段階が1つでもあれば生成途中とみなす
+            if !is_biomes {
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
     }
 
     /// このチャンクに変更が加わったか
@@ -653,6 +717,8 @@ impl Chunk {
             ));
         }
 
+        chunk.check_status_key(format)?;
+
         let section_list = match chunk.body()?.opt_list(format.sections_key)? {
             Some(list) => list.clone(),
             None => return Ok(chunk),
@@ -685,6 +751,37 @@ impl Chunk {
         }
 
         Ok(chunk)
+    }
+
+    /// 生成段階のキーが、選んだ世代のものか確かめる
+    ///
+    /// バイオームが1種類のセクションは`data`を持たず、26.3までと26.4以降の見分けがつかない
+    /// 違う世代で読み進めると、バイオームを書き換えたときにMinecraftが読めない長さの`data`を書いてしまう
+    ///
+    /// ほかの世代の生成段階のキーだけを持つなら[`ErrorCode::MalformedData`]を返す
+    fn check_status_key(&self, format: &ChunkFormat) -> Result<()> {
+        let body = self.body()?;
+
+        // 選んだ世代のキーがあれば、ほかのキーは解釈しない
+        if body.contains_key(format.status_key) {
+            return Ok(());
+        }
+
+        // どちらのキーも無いチャンクは、食い違いとはみなさない
+        for key in STATUS_KEYS {
+            // ほかの世代のキーがあれば、形式を取り違えている
+            if body.contains_key(key) {
+                return Err(Error::new(
+                    ErrorCode::MalformedData,
+                    format!(
+                        "DataVersion {}で選んだ形式の生成段階のキーは{}だが、{key}を持つ",
+                        self.format_data_version, format.status_key
+                    ),
+                ));
+            }
+        }
+
+        Ok(())
     }
 
     /// DataVersionを検査し、オプションに従って警告またはエラーにする
@@ -799,7 +896,7 @@ impl Chunk {
         let format = self.require_format()?;
 
         // 1.17まではバイオームを数値のIDで持ち、名前では読み書きできない
-        if format.biome_storage != BiomeStorage::Paletted {
+        if !has_named_biomes(format) {
             return Err(Error::new(
                 ErrorCode::UnsupportedFeature,
                 format!(
@@ -820,7 +917,7 @@ impl Chunk {
         let format = self.require_format()?;
 
         // 1.18以降はバイオームを名前で持ち、数値のIDでは読み書きできない
-        if format.biome_storage == BiomeStorage::Paletted {
+        if has_named_biomes(format) {
             return Err(Error::new(
                 ErrorCode::UnsupportedFeature,
                 format!(
@@ -971,12 +1068,13 @@ impl Chunk {
     }
 
     /// バイオームを取得する
-    /// 4×4×4の単位なので、座標は自動的に丸められる
+    /// 26.4以降の形式は1ブロックごとの値を返す
+    /// 26.3までの形式は4×4×4の単位なので、座標は自動的に丸められる
     ///
     /// 元のNBTだけを持つチャンクなら[`ErrorCode::UnsupportedDataVersion`]、
     /// バイオームを数値のIDで持つ1.17までの形式なら[`ErrorCode::UnsupportedFeature`]を返す
     pub fn get_biome(&self, x: i32, y: i32, z: i32) -> Result<Option<String>> {
-        self.require_named_biomes()?;
+        let format = self.require_named_biomes()?;
         check_local_coordinates(x, z)?;
 
         let section = match self.section(y >> 4) {
@@ -984,7 +1082,7 @@ impl Chunk {
             _ => return Ok(None),
         };
 
-        let entry = section.biomes().unwrap().get(biome_index(x, y, z))?;
+        let entry = section.biomes().unwrap().get(named_biome_index(format, x, y, z))?;
 
         match entry {
             NbtTag::String(text) => match text.as_str() {
@@ -1005,15 +1103,15 @@ impl Chunk {
     }
 
     /// バイオームを設定する
-    /// 4×4×4の単位
+    /// 26.4以降の形式は指定した1ブロックだけ、26.3までの形式はその座標を含む4×4×4の枠を変える
     ///
     /// 元のNBTだけを持つチャンクなら[`ErrorCode::UnsupportedDataVersion`]、
     /// バイオームを数値のIDで持つ1.17までの形式なら[`ErrorCode::UnsupportedFeature`]を返す
     pub fn set_biome(&mut self, x: i32, y: i32, z: i32, biome: &str) -> Result<()> {
-        self.require_named_biomes()?;
+        let format = self.require_named_biomes()?;
         check_local_coordinates(x, z)?;
         let section_y = y >> 4;
-        let index = biome_index(x, y, z);
+        let index = named_biome_index(format, x, y, z);
 
         let section = match self.sections.get_mut(&section_y) {
             Some(section) if section.has_biomes() => section,
@@ -1164,10 +1262,46 @@ pub fn block_index(x: i32, y: i32, z: i32) -> usize {
     (((y & 15) * 256) + ((z & 15) * 16) + (x & 15)) as usize
 }
 
-/// セクション内のバイオーム添字
+/// 26.3までの形式の、セクション内のバイオーム添字
 /// 1エントリが4×4×4ブロック
+///
+/// 26.4以降の形式は1ブロックごとなので[`block_index`]を使う
 pub fn biome_index(x: i32, y: i32, z: i32) -> usize {
     ((((y & 15) / 4) * 16) + (((z & 15) / 4) * 4) + ((x & 15) / 4)) as usize
+}
+
+/// 生成段階の値から名前空間を外す
+/// 付いていなければそのまま返す
+fn strip_namespace(status: &str) -> &str {
+    match status.strip_prefix(MINECRAFT_NAMESPACE) {
+        Some(rest) => rest,
+        None => status,
+    }
+}
+
+/// バイオームを名前で持つ世代か
+fn has_named_biomes(format: &ChunkFormat) -> bool {
+    matches!(format.biome_storage, BiomeStorage::Paletted | BiomeStorage::PalettedPerBlock)
+}
+
+/// 名前でバイオームを持つ世代の、セクション1つに入るエントリ数
+fn biome_entry_count(format: &ChunkFormat) -> usize {
+    // 26.4以降は1ブロックごとに持つ
+    if format.biome_storage == BiomeStorage::PalettedPerBlock {
+        return BLOCKS_PER_SECTION;
+    }
+
+    BIOMES_PER_SECTION
+}
+
+/// 名前でバイオームを持つ世代の、セクション内のバイオーム添字
+fn named_biome_index(format: &ChunkFormat, x: i32, y: i32, z: i32) -> usize {
+    // 26.4以降はブロックと同じ並びで1ブロックごとに持つ
+    if format.biome_storage == BiomeStorage::PalettedPerBlock {
+        return block_index(x, y, z);
+    }
+
+    biome_index(x, y, z)
 }
 
 /// 1.15から1.17までの形式の`Biomes`の添字

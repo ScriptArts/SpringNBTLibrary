@@ -247,7 +247,7 @@ NBTのタグ型・読み書き・SNBT。バージョンに依存しない純粋�
 | `read_file` | `ReadFile()` | `readFile()` | `readFile()` | `read_file()` | `read_file()` | ファイルからNBTを読む |
 | `read_stream` | `ReadStream()` | `readStream()` | — | `read_stream()` | `read_reader()` |  |
 | `sector_size` | `SectorSize` | `SECTOR_SIZE` | `SECTOR_SIZE` | `SECTOR_SIZE` | `SECTOR_SIZE` |  |
-| `target_data_version` | `TargetDataVersion` | `TARGET_DATA_VERSION` | `TARGET_DATA_VERSION` | `TARGET_DATA_VERSION` | `TARGET_DATA_VERSION` | 動作を確かめたMinecraft Java版のDataVersion (26.3) |
+| `target_data_version` | `TargetDataVersion` | `TARGET_DATA_VERSION` | `TARGET_DATA_VERSION` | `TARGET_DATA_VERSION` | `TARGET_DATA_VERSION` | 動作を確かめたMinecraft Java版のDataVersion (26.4.1) |
 | `utf16_to_string` | — | — | — | — | `utf16_to_string()` |  |
 | `write` | `Write()` | `write()` | `write()` | `write()` | `write()` | タグを1行のSNBTへ変換する |
 | `write_bytes` | `WriteBytes()` | `writeBytes()` | `writeBytes()` | `write_bytes()` | `write_bytes()` | NBTをバイト列へ書き出す |

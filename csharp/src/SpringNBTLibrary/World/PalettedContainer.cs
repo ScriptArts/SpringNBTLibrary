@@ -34,7 +34,7 @@ public sealed class PalettedContainer
     }
 
     /// <summary>エントリ数
-    /// ブロックなら4096、バイオームなら64</summary>
+    /// ブロックと26.4以降のバイオームなら4096、26.3までのバイオームなら64</summary>
     public int EntryCount { get; }
 
     /// <summary>ビット幅の下限

@@ -25,14 +25,20 @@ import {
   BlockStorage,
   ChunkFormat,
   DEFAULT_FULL_STATUSES,
+  DEFAULT_STATUS_KEY,
   OLDEST_FORMAT_DATA_VERSION,
+  STATUS_KEYS,
 } from "./chunkFormat.js";
 import { PalettedContainer } from "./palettedContainer.js";
 
 /** セクション1つに入るブロック数 */
 export const BLOCKS_PER_SECTION = 4096;
 
-/** セクション1つに入るバイオームのエントリ数（4×4×4単位） */
+/**
+ * セクション1つに入るバイオームのエントリ数（26.3までの4×4×4単位）
+ *
+ * 26.4以降は1ブロックごとに持つので`BLOCKS_PER_SECTION`と同じ数になる
+ */
 export const BIOMES_PER_SECTION = 64;
 
 /** 1.15から1.17までの形式で、チャンクの`Biomes`が持つ数値のバイオームIDの数（4×4×4単位で高さ256まで） */
@@ -49,6 +55,9 @@ const BIOME_IDS_MAX_Y = 255;
 
 /** 生成段階の名前空間 */
 const MINECRAFT_NAMESPACE = "minecraft:";
+
+/** バイオームを決める生成段階（名前空間を外した形） */
+const BIOMES_STATUS = "biomes";
 
 /**
  * パレット付きコンテナを、読んだときのキーの並びを保ってセクションへ書き戻す
@@ -249,9 +258,15 @@ export class ChunkSection {
 
   /**
    * NBTからセクションを読む
-   * 1.18以降の形式（`block_states` / `biomes`）として読む
+   * 1.18から26.3までの形式（`block_states`と、4×4×4単位の`biomes`）として読む
+   * 26.4以降のセクションは`Chunk.fromNbt`で読む
    */
   static fromNbt(nbt: NbtCompound, lenientBitStorage: boolean): ChunkSection {
+    return ChunkSection.#fromContainers(nbt, lenientBitStorage, BIOMES_PER_SECTION);
+  }
+
+  /** `block_states`と`biomes`を持つセクションを読む */
+  static #fromContainers(nbt: NbtCompound, lenientBitStorage: boolean, biomeCount: number): ChunkSection {
     const section = new ChunkSection(nbt, nbt.getByte("Y"));
     const blockStates = nbt.optCompound("block_states");
 
@@ -272,7 +287,7 @@ export class ChunkSection {
     if (biomes !== undefined) {
       section.#biomes = PalettedContainer.fromNbt(
         biomes,
-        BIOMES_PER_SECTION,
+        biomeCount,
         1,
         lenientBitStorage,
       );
@@ -288,9 +303,9 @@ export class ChunkSection {
    * @internal
    */
   static fromNbtForFormat(nbt: NbtCompound, lenientBitStorage: boolean, format: ChunkFormat): ChunkSection {
-    // 1.18以降の形式は公開の読み込みと同じ
+    // 1.18以降の形式は、バイオームのエントリ数だけが世代で違う
     if (format.blockStorage === BlockStorage.Container) {
-      return ChunkSection.fromNbt(nbt, lenientBitStorage);
+      return ChunkSection.#fromContainers(nbt, lenientBitStorage, biomeEntryCount(format));
     }
 
     const section = new ChunkSection(nbt, nbt.getByte("Y"));
@@ -463,7 +478,13 @@ export class Chunk {
    * 1.19までは名前空間の無い`full`などで入る
    */
   get status(): string {
-    return this.#body().getString("Status");
+    let key = DEFAULT_STATUS_KEY;
+    // 26.4以降はキーの名前が違う
+    if (this.#format !== undefined) {
+      key = this.#format.statusKey;
+    }
+
+    return this.#body().getString(key);
   }
 
   /**
@@ -471,12 +492,13 @@ export class Chunk {
    * ブロック改変の対象にしてよいのはこれだけ
    *
    * 1.14までの形式では、1.13の`postprocessed`と`fullchunk`も生成済みとみなす
-   * `Status`が無いか文字列でないチャンク（1.13より前のものなど）は生成済みとみなさない
+   * 26.4以降の形式では、古い形式から変換され、バイオームの計算だけが残るチャンクも生成済みとみなす
+   * 生成段階のキーが無いか文字列でないチャンク（1.13より前のものなど）は生成済みとみなさない
    */
   get isFullyGenerated(): boolean {
     let status: string;
 
-    // 1.13より前のチャンクなど、Statusを文字列として読めないものは生成済みとみなさない
+    // 1.13より前のチャンクなど、生成段階を文字列として読めないものは生成済みとみなさない
     try {
       status = this.status;
     } catch (error) {
@@ -488,18 +510,71 @@ export class Chunk {
       return false;
     }
 
-    // 名前空間の有無はバージョンで違うので、外してから比べる
-    if (status.startsWith(MINECRAFT_NAMESPACE)) {
-      status = status.substring(MINECRAFT_NAMESPACE.length);
-    }
-
     let fullStatuses = DEFAULT_FULL_STATUSES;
     // 生成済みとみなす値は世代で違う
     if (this.#format !== undefined) {
       fullStatuses = this.#format.fullStatuses;
     }
 
-    return fullStatuses.includes(status);
+    // 名前空間の有無はバージョンで違うので、外してから比べる
+    if (fullStatuses.includes(stripNamespace(status))) {
+      return true;
+    }
+
+    return this.#awaitsOnlyBiomes();
+  }
+
+  /**
+   * 古い形式から変換され、バイオームの計算だけが残るチャンクか
+   *
+   * 「ワールドを最適化」などで26.4の形式へ変換すると、生成済みのチャンクも途中の段階に戻る
+   * ブロックは完成していて、Minecraftは読み込んだときにバイオームだけを計算する
+   */
+  #awaitsOnlyBiomes(): boolean {
+    const format = this.#format;
+
+    // 残りの生成段階を持たない世代では、途中の段階のチャンクはそのまま生成途中
+    if (format === undefined || format.retrogenKey === undefined) {
+      return false;
+    }
+
+    let target: string;
+    let statusesToRerun: NbtList;
+
+    // 形の違うretrogenは、生成が終わっている根拠にしない
+    try {
+      const retrogen = this.#body().optCompound(format.retrogenKey);
+
+      // retrogenを持たないチャンクはふつうの生成途中
+      if (retrogen === undefined) {
+        return false;
+      }
+
+      target = retrogen.getString("target_status");
+      statusesToRerun = retrogen.getList("statuses_to_rerun");
+    } catch (error) {
+      // ライブラリのエラー以外は、そのまま呼び出し元へ伝える
+      if (!(error instanceof SpringNbtError)) {
+        throw error;
+      }
+
+      return false;
+    }
+
+    // 変換する前に生成済みだったチャンクだけを対象にする
+    if (!format.fullStatuses.includes(stripNamespace(target))) {
+      return false;
+    }
+
+    // バイオームのほかにもやり直す段階があれば、ブロックが変わりうる
+    for (const entry of statusesToRerun) {
+      // バイオームでない段階が1つでもあれば生成途中とみなす
+      if (!(entry instanceof NbtString) || stripNamespace(entry.value) !== BIOMES_STATUS) {
+        return false;
+      }
+    }
+
+    return true;
   }
 
   /**
@@ -588,6 +663,7 @@ export class Chunk {
       );
     }
 
+    chunk.#checkStatusKey(format);
     let lenient = false;
 
     if (options !== undefined && options.lenientBitStorage === true) {
@@ -612,6 +688,33 @@ export class Chunk {
     }
 
     return chunk;
+  }
+
+  /**
+   * 生成段階のキーが、選んだ世代のものか確かめる
+   *
+   * バイオームが1種類のセクションは`data`を持たず、26.3までと26.4以降の見分けがつかない
+   * 違う世代で読み進めると、バイオームを書き換えたときにMinecraftが読めない長さの`data`を書いてしまう
+   *
+   * @throws SpringNbtError ほかの世代の生成段階のキーだけを持つ場合（MALFORMED_DATA）
+   */
+  #checkStatusKey(format: ChunkFormat): void {
+    const body = this.#body();
+
+    // 選んだ世代のキーがあれば、ほかのキーは解釈しない
+    if (body.containsKey(format.statusKey)) {
+      return;
+    }
+
+    // どちらのキーも無いチャンクは、食い違いとはみなさない
+    for (const key of STATUS_KEYS) {
+      // ほかの世代のキーがあれば、形式を取り違えている
+      if (body.containsKey(key)) {
+        throw SpringNbtError.malformed(
+          `DataVersion ${this.#formatDataVersion}で選んだ形式の生成段階のキーは${format.statusKey}だが、${key}を持つ`,
+        );
+      }
+    }
   }
 
   /**
@@ -736,7 +839,7 @@ export class Chunk {
     const format = this.#requireFormat();
 
     // 1.17まではバイオームを数値のIDで持ち、名前では読み書きできない
-    if (format.biomeStorage !== BiomeStorage.Paletted) {
+    if (!hasNamedBiomes(format)) {
       throw SpringNbtError.unsupportedFeature(
         `DataVersion ${this.#formatDataVersion}のチャンクはバイオームを数値のIDで持つ。` +
           "getBiomeId / setBiomeIdを使うこと",
@@ -756,7 +859,7 @@ export class Chunk {
     const format = this.#requireFormat();
 
     // 1.18以降はバイオームを名前で持ち、数値のIDでは読み書きできない
-    if (format.biomeStorage === BiomeStorage.Paletted) {
+    if (hasNamedBiomes(format)) {
       throw SpringNbtError.unsupportedFeature(
         `DataVersion ${this.#formatDataVersion}のチャンクはバイオームを名前で持つ。` +
           "getBiome / setBiomeを使うこと",
@@ -896,13 +999,14 @@ export class Chunk {
 
   /**
    * バイオームを取得する
-   * 4×4×4の単位なので、座標は自動的に丸められる
+   * 26.4以降の形式は1ブロックごとの値を返す
+   * 26.3までの形式は4×4×4の単位なので、座標は自動的に丸められる
    *
    * @throws SpringNbtError 元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）、
    * バイオームを数値のIDで持つ1.17までの形式の場合（UNSUPPORTED_FEATURE）
    */
   getBiome(x: number, y: number, z: number): string | undefined {
-    this.#requireNamedBiomes();
+    const format = this.#requireNamedBiomes();
     checkLocalCoordinates(x, z);
     const section = this.section(y >> 4);
 
@@ -910,7 +1014,7 @@ export class Chunk {
       return undefined;
     }
 
-    const entry = section.biomes!.get(biomeIndex(x, y, z));
+    const entry = section.biomes!.get(namedBiomeIndex(format, x, y, z));
 
     if (entry.type !== TagType.String) {
       throw SpringNbtError.unexpectedTagType("バイオームのパレット要素が string でない");
@@ -921,14 +1025,14 @@ export class Chunk {
 
   /**
    * バイオームを設定する
-   * 4×4×4の単位
+   * 26.4以降の形式は指定した1ブロックだけ、26.3までの形式はその座標を含む4×4×4の枠を変える
    *
    * @throws SpringNbtError 対象のセクションが無い、またはバイオームを持たない場合、
    * 元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）、
    * バイオームを数値のIDで持つ1.17までの形式の場合（UNSUPPORTED_FEATURE）
    */
   setBiome(x: number, y: number, z: number, biome: string): void {
-    this.#requireNamedBiomes();
+    const format = this.#requireNamedBiomes();
     checkLocalCoordinates(x, z);
 
     const sectionY = y >> 4;
@@ -940,7 +1044,7 @@ export class Chunk {
       );
     }
 
-    section.biomes!.set(biomeIndex(x, y, z), new NbtString(biome));
+    section.biomes!.set(namedBiomeIndex(format, x, y, z), new NbtString(biome));
     this.#modified = true;
   }
 
@@ -1077,11 +1181,54 @@ export function blockIndex(x: number, y: number, z: number): number {
 }
 
 /**
- * セクション内のバイオーム添字
+ * 26.3までの形式の、セクション内のバイオーム添字
  * 1エントリが4×4×4ブロック
+ *
+ * 26.4以降の形式は1ブロックごとなので`blockIndex`を使う
  */
 export function biomeIndex(x: number, y: number, z: number): number {
   return Math.floor((y & 15) / 4) * 16 + Math.floor((z & 15) / 4) * 4 + Math.floor((x & 15) / 4);
+}
+
+/**
+ * 生成段階の値から名前空間を外す
+ * 付いていなければそのまま返す
+ */
+function stripNamespace(status: string): string {
+  // 名前空間の付いた値だけ先頭を外す
+  if (status.startsWith(MINECRAFT_NAMESPACE)) {
+    return status.substring(MINECRAFT_NAMESPACE.length);
+  }
+
+  return status;
+}
+
+/** バイオームを名前で持つ世代か */
+function hasNamedBiomes(format: ChunkFormat): boolean {
+  return (
+    format.biomeStorage === BiomeStorage.Paletted ||
+    format.biomeStorage === BiomeStorage.PalettedPerBlock
+  );
+}
+
+/** 名前でバイオームを持つ世代の、セクション1つに入るエントリ数 */
+function biomeEntryCount(format: ChunkFormat): number {
+  // 26.4以降は1ブロックごとに持つ
+  if (format.biomeStorage === BiomeStorage.PalettedPerBlock) {
+    return BLOCKS_PER_SECTION;
+  }
+
+  return BIOMES_PER_SECTION;
+}
+
+/** 名前でバイオームを持つ世代の、セクション内のバイオーム添字 */
+function namedBiomeIndex(format: ChunkFormat, x: number, y: number, z: number): number {
+  // 26.4以降はブロックと同じ並びで1ブロックごとに持つ
+  if (format.biomeStorage === BiomeStorage.PalettedPerBlock) {
+    return blockIndex(x, y, z);
+  }
+
+  return biomeIndex(x, y, z);
 }
 
 /**

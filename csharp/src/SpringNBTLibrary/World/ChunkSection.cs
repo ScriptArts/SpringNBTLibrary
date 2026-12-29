@@ -57,11 +57,18 @@ public sealed class ChunkSection
 
     /// <summary>
     /// NBTからセクションを読む
-    /// 1.18以降の形式（<c>block_states</c> / <c>biomes</c>）として読む
+    /// 1.18から26.3までの形式（<c>block_states</c>と、4×4×4単位の<c>biomes</c>）として読む
+    /// 26.4以降のセクションは<see cref="Chunk.FromNbt"/>で読む
     /// </summary>
     public static ChunkSection FromNbt(NbtCompound nbt, ChunkReadOptions options)
     {
         ArgumentNullException.ThrowIfNull(nbt);
+        return FromContainers(nbt, options, Chunk.BiomesPerSection);
+    }
+
+    /// <summary><c>block_states</c>と<c>biomes</c>を持つセクションを読む</summary>
+    private static ChunkSection FromContainers(NbtCompound nbt, ChunkReadOptions options, int biomeCount)
+    {
         ChunkSection section = new ChunkSection(nbt, nbt.GetByte("Y"));
 
         NbtCompound? blockStates = nbt.OptCompound("block_states");
@@ -80,7 +87,7 @@ public sealed class ChunkSection
         if (biomes is not null)
         {
             section.Biomes = PalettedContainer.FromNbt(
-                biomes, Chunk.BiomesPerSection, 1, options.LenientBitStorage);
+                biomes, biomeCount, 1, options.LenientBitStorage);
             section.containerKeys["biomes"] = biomes.Keys.ToList();
         }
 
@@ -91,10 +98,10 @@ public sealed class ChunkSection
     internal static ChunkSection FromNbtForFormat(
         NbtCompound nbt, ChunkReadOptions options, ChunkFormat format)
     {
-        // 1.18以降の形式は公開の読み込みと同じ
+        // 1.18以降の形式は、バイオームのエントリ数だけが世代で違う
         if (format.BlockStorage == BlockStorage.Container)
         {
-            return FromNbt(nbt, options);
+            return FromContainers(nbt, options, Chunk.BiomeEntryCount(format));
         }
 
         ChunkSection section = new ChunkSection(nbt, nbt.GetByte("Y"));

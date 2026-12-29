@@ -99,10 +99,10 @@ final class ChunkReport {
                 }
             }
 
-            // バイオームは4×4×4単位なので、4ブロックおきに見る
-            for (int y = 0; y < 16; y += 4) {
-                for (int z = 0; z < 16; z += 4) {
-                    for (int x = 0; x < 16; x += 4) {
+            // バイオームは世代で単位が違うので、1ブロックずつ読んで数える
+            for (int y = 0; y < 16; y++) {
+                for (int z = 0; z < 16; z++) {
+                    for (int x = 0; x < 16; x++) {
                         // 数値のIDで持つチャンクは、IDごとに数える
                         if (numericBiomes) {
                             Integer biomeId = chunk.getBiomeId(x, (sectionY * 16) + y, z);

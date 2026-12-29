@@ -46,7 +46,7 @@ export class PalettedContainer {
 
   /**
    * エントリ数
-   * ブロックなら4096、バイオームなら64
+   * ブロックと26.4以降のバイオームなら4096、26.3までのバイオームなら64
    */
   get entryCount(): number {
     return this.#entryCount;

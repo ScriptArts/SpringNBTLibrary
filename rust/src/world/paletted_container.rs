@@ -100,7 +100,7 @@ pub struct PalettedContainer {
 
 impl PalettedContainer {
     /// エントリ数
-    /// ブロックなら4096、バイオームなら64
+    /// ブロックと26.4以降のバイオームなら4096、26.3までのバイオームなら64
     pub fn entry_count(&self) -> usize {
         self.entry_count
     }

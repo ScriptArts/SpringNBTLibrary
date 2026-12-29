@@ -142,7 +142,7 @@ public class RegionFileTests : IDisposable
 
         NbtCompound? chunk = region.ReadChunk(0, 0);
         Assert.NotNull(chunk);
-        Assert.Equal(SpringNbt.TargetDataVersion, chunk.GetInt("DataVersion"));
+        Assert.Equal(5023, chunk.GetInt("DataVersion"));
         Assert.Equal("minecraft:full", chunk.GetString("Status"));
         Assert.Equal(1700000000, region.Timestamp(0, 0));
     }
