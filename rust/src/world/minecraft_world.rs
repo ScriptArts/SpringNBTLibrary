@@ -234,9 +234,11 @@ impl Dimension {
     /// 次元ごとの`world_border` / `raids` / `chunk_tickets`などが入る
     /// 26.1より前は`data/<name>.dat`を読む
     pub fn data_file(&self, name: &str) -> Result<Option<NbtCompound>> {
+        self.ensure_open()?;
         let path = self.layout.data_file_path(&self.directory, name);
 
-        if !path.exists() {
+        // 通常のファイルでなければ、無いものとする
+        if !path.is_file() {
             return Ok(None);
         }
 
@@ -275,7 +277,9 @@ impl Dimension {
                 lenient_bit_storage: self.chunk_read.lenient_bit_storage,
                 format_data_version: self.chunk_read.format_data_version,
             };
-            self.chunk_cache.insert(key, Chunk::from_nbt(nbt, &options)?);
+            let mut chunk = Chunk::from_nbt(nbt, &options)?;
+            chunk.read_position = Some(key);
+            self.chunk_cache.insert(key, chunk);
         }
 
         Ok(self.chunk_cache.get(&key))
@@ -287,9 +291,12 @@ impl Dimension {
         Ok(self.chunk_cache.get_mut(&(chunk_x, chunk_z)))
     }
 
-    /// チャンクをその場で書き戻す
+    /// チャンクを書き戻し、キャッシュをそのチャンクの複製に置き換える
     ///
     /// `flush`を待たずに反映したいときに使う
+    /// [`Dimension::chunk`]で読んだチャンクの複製は読んだ位置へ、ほかのチャンクはxPosとzPosの位置へ書く
+    ///
+    /// 同じ位置のキャッシュに未保存の変更があれば[`ErrorCode::InvalidArgument`]を返す
     pub fn save_chunk(&mut self, chunk: &Chunk) -> Result<()> {
         self.ensure_open()?;
 
@@ -301,26 +308,43 @@ impl Dimension {
             ));
         }
 
-        let chunk_x = chunk.x()?;
-        let chunk_z = chunk.z()?;
+        // 地形のフォルダが無ければ書き込めない
+        if self.region_folder()?.is_none() {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                "region/ が無い次元には書き込めない",
+            ));
+        }
+
+        // 次元が読んだチャンクは読んだ位置へ、ほかはチャンクが持つ座標へ書く
+        let target = match chunk.read_position {
+            Some(position) => position,
+            None => (chunk.x()?, chunk.z()?),
+        };
+
+        // 別のチャンクに未保存の変更があれば、上書きで失わないようエラーにする
+        if self.chunk_cache.get(&target).is_some_and(Chunk::is_modified) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "チャンク ({}, {}) には未保存の変更がある。先にflushすること",
+                    target.0, target.1
+                ),
+            ));
+        }
+
         let nbt = chunk.to_nbt(&self.chunk_write)?;
 
-        // 地形のフォルダが無ければ書き込めない
-        match self.region_folder()? {
-            Some(folder) => folder.write_chunk_nbt(chunk_x, chunk_z, &nbt)?,
-            None => {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
-                    "region/ が無い次元には書き込めない",
-                ))
-            }
+        // 有無は上で確かめたので、フォルダがあれば書く
+        if let Some(folder) = self.region_folder()? {
+            folder.write_chunk_nbt(target.0, target.1, &nbt)?;
         }
 
-        // 書き戻したので、キャッシュ側の印も下ろす
-        if let Some(cached) = self.chunk_cache.get_mut(&(chunk_x, chunk_z)) {
-            cached.set_is_modified(false);
-        }
-
+        // キャッシュには、書き戻した内容の複製を置く
+        let mut saved = chunk.clone();
+        saved.set_is_modified(false);
+        saved.read_position = Some(target);
+        self.chunk_cache.insert(target, saved);
         Ok(())
     }
 
@@ -404,21 +428,24 @@ impl Dimension {
         }
 
         let write_options = self.chunk_write;
-        let mut pending: Vec<((i32, i32), NbtCompound)> = Vec::new();
 
-        // 印の立っているチャンクだけを組み立てる
-        for (key, chunk) in self.chunk_cache.iter_mut() {
-            if chunk.is_modified() {
-                pending.push((*key, chunk.to_nbt(&write_options)?));
-                chunk.set_is_modified(false);
-            }
+        // 書き戻すチャンクがあるときだけ、地形のフォルダを開く
+        if self.chunk_cache.values().any(Chunk::is_modified) {
+            self.region_folder()?;
         }
 
-        // 組み立てたものを書き戻す
-        for (key, nbt) in pending {
-            // 地形のフォルダが無ければ書き込めない
-            if let Some(folder) = self.region_folder()? {
-                folder.write_chunk_nbt(key.0, key.1, &nbt)?;
+        // 印の立っているチャンクだけを、読んだ位置へ書き戻す
+        for (key, chunk) in self.chunk_cache.iter_mut() {
+            // 触っていないチャンクは書き戻さない
+            if !chunk.is_modified() {
+                continue;
+            }
+
+            // 印は、書けたあとに下ろす
+            // 失敗したら次のflushでもう一度書く
+            if let Some(folder) = self.regions.as_mut() {
+                folder.write_chunk_nbt(key.0, key.1, &chunk.to_nbt(&write_options)?)?;
+                chunk.set_is_modified(false);
             }
         }
 
@@ -585,9 +612,11 @@ impl MinecraftWorld {
     /// 26.1以降は`game_rules` / `weather` / `world_gen_settings`などがこの形で`level.dat`から分離されている
     /// 26.1より前は`data/<name>.dat`を読む
     pub fn data_file(&self, name: &str) -> Result<Option<NbtCompound>> {
+        self.ensure_open()?;
         let path = self.layout.data_file_path(&self.directory, name);
 
-        if !path.exists() {
+        // 通常のファイルでなければ、無いものとする
+        if !path.is_file() {
             return Ok(None);
         }
 
@@ -597,6 +626,7 @@ impl MinecraftWorld {
     /// 存在する次元のIDを返す
     /// 26.1より前は標準の3次元を固定の順で先に並べ、データパックの次元を`dimensions/`から探す
     pub fn dimension_ids(&self) -> Result<Vec<String>> {
+        self.ensure_open()?;
         self.layout.dimension_ids(&self.directory)
     }
 
@@ -605,8 +635,10 @@ impl MinecraftWorld {
     pub fn dimension(&mut self, dimension_id: &str) -> Result<Option<&mut Dimension>> {
         self.ensure_open()?;
         let normalized = normalize_dimension_id(dimension_id);
+        // 閉じられた次元は使えないので、開き直す
+        let reusable = self.dimensions.get(&normalized).is_some_and(|dimension| !dimension.closed);
 
-        if !self.dimensions.contains_key(&normalized) {
+        if !reusable {
             // 存在しない次元は`None`のまま
             if !self.layout.has_dimension(&self.directory, &normalized) {
                 return Ok(None);
@@ -628,6 +660,7 @@ impl MinecraftWorld {
 
     /// プレイヤーのUUID一覧
     pub fn player_ids(&self) -> Result<Vec<String>> {
+        self.ensure_open()?;
         let path = self.layout.player_directory(&self.directory);
         let mut found = Vec::new();
 
@@ -636,12 +669,16 @@ impl MinecraftWorld {
         }
 
         // <uuid>.datの名前部分がUUIDにあたる
-        for entry in std::fs::read_dir(&path)?.flatten() {
+        for entry in std::fs::read_dir(&path)? {
+            let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
 
-            // .datで終わるファイルだけを対象にする
+            // 拡張子は小文字の.datだけを対象にし、同じ名前のフォルダなどは除く
             if let Some(stripped) = name.strip_suffix(".dat") {
-                found.push(stripped.to_string());
+                // 通常のファイルだけを数える
+                if entry.path().is_file() {
+                    found.push(stripped.to_string());
+                }
             }
         }
 
@@ -652,9 +689,11 @@ impl MinecraftWorld {
     /// プレイヤーデータを読む
     /// 存在しなければ`None`
     pub fn player(&self, uuid: &str) -> Result<Option<NbtCompound>> {
+        self.ensure_open()?;
         let path = self.layout.player_directory(&self.directory).join(format!("{uuid}.dat"));
 
-        if !path.exists() {
+        // 通常のファイルでなければ、無いものとする
+        if !path.is_file() {
             return Ok(None);
         }
 

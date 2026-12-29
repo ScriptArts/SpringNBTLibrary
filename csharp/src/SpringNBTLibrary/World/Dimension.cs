@@ -25,6 +25,8 @@ public sealed class Dimension : IDisposable
 
     private readonly WorldOpenOptions options;
     private readonly WorldLayout layout;
+    // キーは読んだ位置
+    // xPosやzPosが食い違うチャンクも、読んだ位置へ書き戻す
     private readonly Dictionary<long, Chunk> chunkCache = new Dictionary<long, Chunk>();
 
     private RegionFolder? regions;
@@ -42,6 +44,9 @@ public sealed class Dimension : IDisposable
 
     /// <summary>次元ID（<c>minecraft:overworld</c>など）</summary>
     public string Id { get; }
+
+    /// <summary>閉じたか</summary>
+    internal bool IsClosed => closed;
 
     /// <summary>この次元のディレクトリ</summary>
     public string Directory { get; }
@@ -71,7 +76,8 @@ public sealed class Dimension : IDisposable
         EnsureOpen();
         string path = layout.DataFilePath(Directory, name);
 
-        if (!File.Exists(path))
+        // 通常のファイルでなければ、無いものとする
+        if (!WorldLayout.IsRegularFile(path))
         {
             return null;
         }
@@ -123,11 +129,19 @@ public sealed class Dimension : IDisposable
         }
 
         Chunk chunk = World.Chunk.FromNbt(nbt, options.ChunkRead);
+        chunk.MarkRead(chunkX, chunkZ);
         chunkCache[key] = chunk;
         return chunk;
     }
 
-    /// <summary>チャンクを書き戻す</summary>
+    /// <summary>チャンクを書き戻し、キャッシュをそのチャンクに置き換える</summary>
+    /// <remarks>
+    /// <see cref="Chunk(int, int)"/>が返したチャンクは読んだ位置へ書く
+    /// 読んだあとにxPosかzPosを書き換えたチャンクと、ほかのチャンクは、xPosとzPosの位置へ書く
+    /// </remarks>
+    /// <exception cref="SpringNbtException">
+    /// 同じ位置のキャッシュに別のチャンクがあり、未保存の変更を持つ場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// </exception>
     public void SaveChunk(Chunk chunk)
     {
         ArgumentNullException.ThrowIfNull(chunk);
@@ -141,8 +155,37 @@ public sealed class Dimension : IDisposable
             throw SpringNbtException.InvalidArgument($"region/ が無い次元には書き込めない: {Id}");
         }
 
-        folder.WriteChunk(chunk.X, chunk.Z, chunk.ToNbt(options.ChunkWrite));
+        (int X, int Z) target = chunk.SaveTarget();
+        long key = ChunkKey(target.X, target.Z);
+
+        // 別のチャンクに未保存の変更があれば、上書きで失わないようエラーにする
+        if (chunkCache.TryGetValue(key, out Chunk? cached) && !ReferenceEquals(cached, chunk) && cached.IsModified)
+        {
+            throw SpringNbtException.InvalidArgument(
+                $"チャンク ({target.X}, {target.Z}) には未保存の変更がある。先にFlushすること");
+        }
+
+        folder.WriteChunk(target.X, target.Z, chunk.BuildNbt(options.ChunkWrite));
         chunk.IsModified = false;
+
+        // 別の位置へ移したチャンクを元の位置のキャッシュに残すと、次のFlushが元の位置へ書き戻す
+        if (chunk.ReadPosition is not null && chunk.ReadPosition.Value != target)
+        {
+            Forget(ChunkKey(chunk.ReadPosition.Value.X, chunk.ReadPosition.Value.Z), chunk);
+        }
+
+        chunk.MarkRead(target.X, target.Z);
+        chunkCache[key] = chunk;
+    }
+
+    /// <summary>キャッシュの<paramref name="key"/>にあるのが<paramref name="chunk"/>なら外す</summary>
+    private void Forget(long key, Chunk chunk)
+    {
+        // ほかのインスタンスはそのまま残す
+        if (chunkCache.TryGetValue(key, out Chunk? cached) && ReferenceEquals(cached, chunk))
+        {
+            chunkCache.Remove(key);
+        }
     }
 
     /// <summary>
@@ -243,13 +286,14 @@ public sealed class Dimension : IDisposable
             return;
         }
 
-        // 印の立っているチャンクだけを書き戻す
-        foreach (Chunk chunk in chunkCache.Values)
+        // 印の立っているチャンクだけを、読んだ位置へ書き戻す
+        foreach ((long key, Chunk chunk) in chunkCache)
         {
             // 触っていないチャンクは書き戻さない
             if (chunk.IsModified)
             {
-                RegionFolder!.WriteChunk(chunk.X, chunk.Z, chunk.ToNbt(options.ChunkWrite));
+                // キーの上位32bitがX、下位32bitがZ
+                RegionFolder!.WriteChunk((int)(key >> 32), unchecked((int)key), chunk.BuildNbt(options.ChunkWrite));
                 chunk.IsModified = false;
             }
         }

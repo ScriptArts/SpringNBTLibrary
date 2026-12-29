@@ -7,6 +7,7 @@
  */
 
 import { MIN_SUPPORTED_DATA_VERSION } from "../index.js";
+import { ChunkPos } from "../anvil/index.js";
 import { ErrorCode, SpringNbtError } from "../errors.js";
 import {
   NbtByte,
@@ -19,6 +20,7 @@ import {
   TagType,
   tagTypeAsString,
 } from "../nbt/index.js";
+import { checkCoordinates } from "./blockPos.js";
 import { BlockState } from "./blockState.js";
 import {
   BiomeStorage,
@@ -119,16 +121,16 @@ function writeContainer(
 
 /** 付随データの要素が、指定の絶対座標を指しているか */
 function matchesPosition(entry: NbtCompound, x: number, y: number, z: number): boolean {
-  const entryX = entry.optInt("x");
-  const entryY = entry.optInt("y");
-  const entryZ = entry.optInt("z");
+  const entryX = entry.opt("x");
+  const entryY = entry.opt("y");
+  const entryZ = entry.opt("z");
 
-  // 座標を持たない要素は、対象かどうか判断できないので触らない
-  if (entryX === undefined || entryY === undefined || entryZ === undefined) {
+  // 座標がそろっていないか、Intでない要素は、対象かどうか判断できないので触らない
+  if (!(entryX instanceof NbtInt) || !(entryY instanceof NbtInt) || !(entryZ instanceof NbtInt)) {
     return false;
   }
 
-  return entryX === x && entryY === y && entryZ === z;
+  return entryX.value === x && entryY.value === y && entryZ.value === z;
 }
 
 /** エラーや警告の文で、チャンクをDataVersionで言い表す */
@@ -272,7 +274,7 @@ export class ChunkSection {
 
     // 光源専用のセクションはblock_statesを持たない
     if (blockStates !== undefined) {
-      section.#blockStates = PalettedContainer.fromNbt(
+      section.#blockStates = PalettedContainer.fromChunkNbt(
         blockStates,
         BLOCKS_PER_SECTION,
         4,
@@ -285,7 +287,7 @@ export class ChunkSection {
 
     // 光源だけを持つセクションにはバイオームが無い
     if (biomes !== undefined) {
-      section.#biomes = PalettedContainer.fromNbt(
+      section.#biomes = PalettedContainer.fromChunkNbt(
         biomes,
         biomeCount,
         1,
@@ -349,8 +351,18 @@ export class ChunkSection {
   /**
    * NBTへ書き戻す
    * 解釈していないキーはそのまま残る
+   * 戻り値は元のNBTと何も共有しない複製
    */
   toNbt(): NbtCompound {
+    return this.buildNbt().copy();
+  }
+
+  /**
+   * 解釈した部分を元のNBTへ書き戻し、そのNBTを返す
+   *
+   * @internal
+   */
+  buildNbt(): NbtCompound {
     // 1.17までの形式は、セクションの直下のPaletteとBlockStatesへ書き戻す
     if (this.#blockStates !== undefined && this.#blockStorage === BlockStorage.SectionPalette) {
       const parts = this.#blockStates.toParts();
@@ -373,7 +385,7 @@ export class ChunkSection {
       writeContainer(
         this.raw,
         "block_states",
-        this.#blockStates.toNbt(),
+        this.#blockStates.toNbtShared(),
         this.#containerKeys.get("block_states"),
       );
     }
@@ -381,7 +393,7 @@ export class ChunkSection {
     // 解釈したコンテナだけを書き戻す
     // 持たないキーは元のまま残す
     if (this.#biomes !== undefined) {
-      writeContainer(this.raw, "biomes", this.#biomes.toNbt(), this.#containerKeys.get("biomes"));
+      writeContainer(this.raw, "biomes", this.#biomes.toNbtShared(), this.#containerKeys.get("biomes"));
     }
 
     return this.raw;
@@ -395,6 +407,37 @@ export class ChunkSection {
 
     if (this.#biomes !== undefined) {
       this.#biomes.compact();
+    }
+  }
+
+  /**
+   * 持っているコンテナのどれかが書き換えられたか
+   *
+   * @internal
+   */
+  get isModified(): boolean {
+    // ブロックのコンテナの印を見る
+    if (this.#blockStates !== undefined && this.#blockStates.isModified) {
+      return true;
+    }
+
+    return this.#biomes !== undefined && this.#biomes.isModified;
+  }
+
+  /**
+   * コンテナの変更の印を下ろす
+   *
+   * @internal
+   */
+  clearModified(): void {
+    // 持っているコンテナだけが印を持つ
+    if (this.#blockStates !== undefined) {
+      this.#blockStates.clearModified();
+    }
+
+    // 持っているコンテナだけが印を持つ
+    if (this.#biomes !== undefined) {
+      this.#biomes.clearModified();
     }
   }
 }
@@ -422,6 +465,20 @@ export class Chunk {
    * 読み込みのオプションで指定していればその値、指定が無ければチャンク自身のDataVersion
    */
   #formatDataVersion = 0;
+
+  /**
+   * 次元がこのチャンクを読んだ位置
+   * 次元を通さずに作ったチャンクはundefined
+   *
+   * @internal
+   */
+  readPosition: ChunkPos | undefined = undefined;
+
+  /**
+   * 次元が読んだときのxPosとzPos
+   * 読んだあとに書き換えられたかを調べるのに使う
+   */
+  #readCoordinates: ChunkPos | undefined = undefined;
 
   private constructor(readonly raw: NbtCompound) {}
 
@@ -581,17 +638,27 @@ export class Chunk {
    * このチャンクに変更が加わったか
    *
    * ブロックやバイオームを書き換えると立つ
+   * セクションのコンテナを直接書き換えた場合も立つ
    * `Dimension.flush()`はこれが立っているチャンクだけを書き戻す
    *
    * `raw`を直接いじった場合は立たないので、自分でtrueにすること
    */
   get isModified(): boolean {
-    return this.#modified;
+    // コンテナを直接書き換えた場合は、コンテナの側に印がある
+    return this.#modified || [...this.#sections.values()].some((section) => section.isModified);
   }
 
   /** 変更の印を付け外しする */
   set isModified(value: boolean) {
     this.#modified = value;
+
+    // 下ろすときは、コンテナの印もあわせて下ろす
+    if (!value) {
+      // すべてのセクションの印を下ろす
+      for (const section of this.#sections.values()) {
+        section.clearModified();
+      }
+    }
   }
 
   /**
@@ -758,8 +825,19 @@ export class Chunk {
   /**
    * NBTへ書き戻す
    * 全セクションを読んだときの世代の形式で、読んだときの並びのまま書き戻し、他のキーはそのまま残す
+   * 戻り値は元のNBTと何も共有しない複製
    */
   toNbt(options?: ChunkWriteOptions): NbtCompound {
+    return this.buildNbt(options).copy();
+  }
+
+  /**
+   * セクションを元のNBTへ書き戻し、そのNBTを返す
+   * 次元の書き戻しは、複製を作らずにこれを使う
+   *
+   * @internal
+   */
+  buildNbt(options?: ChunkWriteOptions): NbtCompound {
     const version = this.#ownDataVersion();
     const supported = version !== undefined && version >= MIN_SUPPORTED_DATA_VERSION;
     let allowForeign = false;
@@ -790,7 +868,7 @@ export class Chunk {
 
     // 読んだときの並びで書き出す
     for (const section of this.#sections.values()) {
-      sectionList.add(section.toNbt());
+      sectionList.add(section.buildNbt());
     }
 
     this.#body().set(this.#format.sectionsKey, sectionList);
@@ -801,6 +879,64 @@ export class Chunk {
    * チャンクの本体
    * 1.17までの形式では`Level`の中、1.18以降はルート
    */
+  /**
+   * 次元が読んだ位置を覚える
+   *
+   * @internal
+   */
+  markRead(position: ChunkPos): void {
+    this.readPosition = position;
+    this.#readCoordinates = this.#storedCoordinates();
+  }
+
+  /**
+   * 次元がこのチャンクを書き戻す位置
+   * 読んだあとにxPosとzPosを書き換えていないチャンクは読んだ位置、ほかはxPosとzPosの位置
+   *
+   * @internal
+   */
+  saveTarget(): ChunkPos {
+    // xPosやzPosが位置と食い違うチャンクで、ほかのチャンクを上書きしないようにする
+    if (this.readPosition !== undefined && this.#keepsCoordinates()) {
+      return this.readPosition;
+    }
+
+    return new ChunkPos(this.x, this.z);
+  }
+
+  /** xPosとzPosが、次元が読んだときのままか */
+  #keepsCoordinates(): boolean {
+    const current = this.#storedCoordinates();
+
+    // 読んだときか今の座標が無ければ、両方とも無いときだけ同じとみなす
+    if (current === undefined || this.#readCoordinates === undefined) {
+      return current === this.#readCoordinates;
+    }
+
+    return current.equals(this.#readCoordinates);
+  }
+
+  /** xPosとzPos、どちらかが無いかIntでなければundefined */
+  #storedCoordinates(): ChunkPos | undefined {
+    let body = this.raw;
+    const level = this.raw.opt("Level");
+
+    // 1.17までの形式は、本体がLevelの中にある
+    if (level instanceof NbtCompound) {
+      body = level;
+    }
+
+    const x = body.opt("xPos");
+    const z = body.opt("zPos");
+
+    // 型の違う値は読み込みを失敗させないように無いものとする
+    if (x instanceof NbtInt && z instanceof NbtInt) {
+      return new ChunkPos(x.value, z.value);
+    }
+
+    return undefined;
+  }
+
   #body(): NbtCompound {
     const level = this.raw.optCompound("Level");
 
@@ -889,6 +1025,7 @@ export class Chunk {
    * 無ければundefined
    */
   section(sectionY: number): ChunkSection | undefined {
+    checkCoordinates(0, sectionY, 0);
     return this.#sections.get(sectionY);
   }
 
@@ -901,6 +1038,7 @@ export class Chunk {
    * @throws SpringNbtError 元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）
    */
   getBlock(x: number, y: number, z: number): BlockState | undefined {
+    checkCoordinates(x, y, z);
     const format = this.#requireFormat();
     checkLocalCoordinates(x, z);
     const section = this.section(y >> 4);
@@ -921,8 +1059,9 @@ export class Chunk {
    *
    * `minecraft:oak_stairs[facing=north]`の形の文字列でも指定できる
    *
-   * 置き換えによって不整合になる付随データ（`block_entities` /
+   * 別の種類のブロックへ置き換えると不整合になる付随データ（`block_entities` /
    * `block_ticks` / `fluid_ticks`のうち、その座標を指すもの）は同時に取り除く
+   * 同じ種類でプロパティだけを変えた場合は残す
    * 1.17までの形式では、`Level`の中の`TileEntities` / `TileTicks` / `LiquidTicks`から取り除く
    * 残すとブロックと中身が食い違い、Minecraft側で予期しない挙動になるため
    *
@@ -938,6 +1077,7 @@ export class Chunk {
       return;
     }
 
+    checkCoordinates(x, y, z);
     const format = this.#requireFormat();
     checkLocalCoordinates(x, z);
 
@@ -958,21 +1098,35 @@ export class Chunk {
       return;
     }
 
+    // 同じ種類のブロックなら、中身やティックの予約はそのまま有効
+    let removals: [NbtList, number][] = [];
+
+    // 途中で失敗してチャンクが半端に変わらないよう、取り除く要素はブロックを置く前に調べる
+    if (current === undefined || current.name !== state.name) {
+      removals = this.#findBlockData(format, x, y, z);
+    }
+
     // 書き戻すときに読んだときと同じ形式になるよう、世代ごとに決めたDataVersionで読み書きする
     const entry = paletteEntryFor(section.blockStates!, state, format.paletteDataVersion);
     section.blockStates!.set(blockIndex(x, y, z), entry);
-    this.#removeBlockData(format, x, y, z);
+
+    // 後ろの位置から並んでいるので、削除しても残りの位置はずれない
+    for (const [list, position] of removals) {
+      list.removeAt(position);
+    }
+
     this.#modified = true;
   }
 
   /**
-   * その座標を指す付随データを取り除く
+   * その座標を指す付随データの、リストと位置の組を返す
    *
    * `block_entities` / `block_ticks` / `fluid_ticks`の要素は
    * いずれも`x` `y` `z`を**絶対座標**で持つ
    * 1.17までの形式の`TileEntities` / `TileTicks` / `LiquidTicks`も同じ
    */
-  #removeBlockData(format: ChunkFormat, x: number, y: number, z: number): void {
+  #findBlockData(format: ChunkFormat, x: number, y: number, z: number): [NbtList, number][] {
+    const found: [NbtList, number][] = [];
     const absoluteX = this.x * 16 + x;
     const absoluteZ = this.z * 16 + z;
     const body = this.#body();
@@ -985,16 +1139,18 @@ export class Chunk {
         continue;
       }
 
-      // 後ろから削ると、削除しても残りの添字がずれない
+      // 後ろから順に集める
       for (let position = list.size - 1; position >= 0; position--) {
         const element = list.get(position);
 
-        // 座標を持つ要素のうち、指定の位置を指すものだけを取り除く
+        // 座標を持つ要素のうち、指定の位置を指すものだけが対象
         if (element instanceof NbtCompound && matchesPosition(element, absoluteX, y, absoluteZ)) {
-          list.removeAt(position);
+          found.push([list, position]);
         }
       }
     }
+
+    return found;
   }
 
   /**
@@ -1006,6 +1162,7 @@ export class Chunk {
    * バイオームを数値のIDで持つ1.17までの形式の場合（UNSUPPORTED_FEATURE）
    */
   getBiome(x: number, y: number, z: number): string | undefined {
+    checkCoordinates(x, y, z);
     const format = this.#requireNamedBiomes();
     checkLocalCoordinates(x, z);
     const section = this.section(y >> 4);
@@ -1032,6 +1189,7 @@ export class Chunk {
    * バイオームを数値のIDで持つ1.17までの形式の場合（UNSUPPORTED_FEATURE）
    */
   setBiome(x: number, y: number, z: number, biome: string): void {
+    checkCoordinates(x, y, z);
     const format = this.#requireNamedBiomes();
     checkLocalCoordinates(x, z);
 
@@ -1065,6 +1223,7 @@ export class Chunk {
    * バイオームを名前で持つ1.18以降の形式の場合（UNSUPPORTED_FEATURE）
    */
   getBiomeId(x: number, y: number, z: number): number | undefined {
+    checkCoordinates(x, y, z);
     const format = this.#requireBiomeIds();
     checkLocalCoordinates(x, z);
     const biomes = this.#biomeIds(format);
@@ -1098,6 +1257,7 @@ export class Chunk {
    * バイオームを名前で持つ1.18以降の形式の場合（UNSUPPORTED_FEATURE）
    */
   setBiomeId(x: number, y: number, z: number, biomeId: number): void {
+    checkCoordinates(x, y, z);
     const format = this.#requireBiomeIds();
     checkLocalCoordinates(x, z);
     let index = biomeId2DIndex(x, z);
@@ -1177,6 +1337,7 @@ export class Chunk {
  * `& 15`により負のY座標でも正しく求まる
  */
 export function blockIndex(x: number, y: number, z: number): number {
+  checkCoordinates(x, y, z);
   return (y & 15) * 256 + (z & 15) * 16 + (x & 15);
 }
 
@@ -1187,6 +1348,7 @@ export function blockIndex(x: number, y: number, z: number): number {
  * 26.4以降の形式は1ブロックごとなので`blockIndex`を使う
  */
 export function biomeIndex(x: number, y: number, z: number): number {
+  checkCoordinates(x, y, z);
   return Math.floor((y & 15) / 4) * 16 + Math.floor((z & 15) / 4) * 4 + Math.floor((x & 15) / 4);
 }
 

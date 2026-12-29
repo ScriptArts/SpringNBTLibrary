@@ -14,6 +14,7 @@ from typing import Dict, Mapping, Optional
 from .. import TARGET_DATA_VERSION
 from ..errors import SpringNbtError
 from ..nbt import NbtCompound, NbtString, NbtTag
+from ..nbt._whitespace import WHITESPACE
 from ._chunk_format import OLDEST_FORMAT_DATA_VERSION, PALETTE_ID_FORMAT_DATA_VERSION
 from .paletted_container import _unwrap_list_element
 
@@ -31,7 +32,7 @@ class BlockState:
 
         if properties is not None:
             # 名前の昇順で取り込む
-            for key in sorted(properties):
+            for key in _sorted_keys(properties):
                 self._properties[key] = properties[key]
 
     @property
@@ -63,14 +64,14 @@ class BlockState:
 
         # 角括弧が無ければプロパティ無しのブロック名
         if bracket < 0:
-            if len(text) == 0:
-                raise SpringNbtError.invalid_argument("ブロック名が空")
-
+            _check_name(text)
             return BlockState(text)
 
         if not text.endswith("]"):
             raise SpringNbtError.invalid_argument("角括弧が閉じられていない: %s" % text)
 
+        name = text[:bracket]
+        _check_name(name)
         body = text[bracket + 1:-1]
         properties = {}
 
@@ -82,7 +83,7 @@ class BlockState:
                 if equals < 0:
                     raise SpringNbtError.invalid_argument("プロパティに '=' が無い: %s" % pair)
 
-                key = pair[:equals].strip()
+                key = pair[:equals].strip(WHITESPACE)
 
                 if len(key) == 0:
                     raise SpringNbtError.invalid_argument("プロパティ名が空: %s" % pair)
@@ -91,9 +92,9 @@ class BlockState:
                 if key in properties:
                     raise SpringNbtError.invalid_argument("プロパティ名が重複している: %s" % key)
 
-                properties[key] = pair[equals + 1:].strip()
+                properties[key] = pair[equals + 1:].strip(WHITESPACE)
 
-        return BlockState(text[:bracket], properties)
+        return BlockState(name, properties)
 
     @staticmethod
     def from_nbt(nbt: NbtTag) -> "BlockState":
@@ -207,6 +208,30 @@ class BlockState:
 
     def __repr__(self) -> str:
         return "BlockState(%r)" % str(self)
+
+
+def _sorted_keys(properties: Mapping[str, str]) -> list:
+    """プロパティ名を、他の言語と同じUTF-16のコード単位の順に並べる"""
+    keys = sorted(properties)
+
+    # ASCIIだけなら、コードポイントの順と一致する
+    # ブロックを読むたびに通るので、まとめて調べて速くする
+    if "".join(keys).isascii():
+        return keys
+
+    return sorted(keys, key=_utf16_order)
+
+
+def _utf16_order(key: str) -> bytes:
+    return key.encode("utf-16-be", "surrogatepass")
+
+
+def _check_name(name: str) -> None:
+    """解析する文字列のブロック名で、名前空間とパスのどちらも空でないことを確かめる"""
+    colon = name.find(":")
+
+    if len(name) == 0 or colon == 0 or (colon >= 0 and colon == len(name) - 1):
+        raise SpringNbtError.invalid_argument("ブロック名が不正: '%s'" % name)
 
 
 def _normalize(name: str) -> str:

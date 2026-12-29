@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import shutil
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 try:
     import fcntl
@@ -165,7 +165,9 @@ class Dimension:
         self.directory = directory
         self._options = options
         self._layout = layout
-        self._chunk_cache: Dict[str, Chunk] = {}
+        # キーは読んだ位置
+        # xPosやzPosが食い違うチャンクも、読んだ位置へ書き戻す
+        self._chunk_cache: Dict[Tuple[int, int], Chunk] = {}
         self._regions: Optional[RegionFolder] = None
         self._entities: Optional[RegionFolder] = None
         self._poi: Optional[RegionFolder] = None
@@ -208,7 +210,8 @@ class Dimension:
         self._ensure_open()
         path = self._layout.data_file_path(self.directory, name)
 
-        if not os.path.exists(path):
+        # 通常のファイルでなければ、無いものとする
+        if not os.path.isfile(path):
             return None
 
         return read_file(path).tag
@@ -228,7 +231,7 @@ class Dimension:
         読み込んだチャンクはキャッシュされ、次回は同じインスタンスが返る
         """
         self._ensure_open()
-        key = "%d,%d" % (chunk_x, chunk_z)
+        key = (chunk_x, chunk_z)
         cached = self._chunk_cache.get(key)
 
         if cached is not None:
@@ -245,11 +248,19 @@ class Dimension:
             return None
 
         chunk = Chunk.from_nbt(nbt, self._options.chunk_read)
+        chunk._mark_read(key)
         self._chunk_cache[key] = chunk
         return chunk
 
     def save_chunk(self, chunk: Chunk) -> None:
-        """チャンクを書き戻す"""
+        """チャンクを書き戻し、キャッシュをそのチャンクに置き換える
+
+        :meth:`chunk`が返したチャンクは読んだ位置へ書く
+        読んだあとにxPosかzPosを書き換えたチャンクと、ほかのチャンクは、xPosとzPosの位置へ書く
+
+        :raises SpringNbtError: 同じ位置のキャッシュに別のチャンクがあり、
+            未保存の変更を持つ場合（INVALID_ARGUMENT）
+        """
         self._ensure_open()
         self._ensure_writable()
         folder = self.region_folder()
@@ -258,8 +269,25 @@ class Dimension:
             raise SpringNbtError.invalid_argument(
                 "region/ が無い次元には書き込めない: %s" % self.id)
 
-        folder.write_chunk(chunk.x, chunk.z, chunk.to_nbt(self._options.chunk_write))
+        key = chunk._save_target()
+        cached = self._chunk_cache.get(key)
+
+        # 別のチャンクに未保存の変更があれば、上書きで失わないようエラーにする
+        if cached is not None and cached is not chunk and cached.is_modified:
+            raise SpringNbtError.invalid_argument(
+                "チャンク (%d, %d) には未保存の変更がある。先にflushすること" % key)
+
+        folder.write_chunk(key[0], key[1], chunk._build_nbt(self._options.chunk_write))
         chunk.is_modified = False
+        previous = chunk._read_position
+
+        # 別の位置へ移したチャンクを元の位置のキャッシュに残すと、次のflushが元の位置へ書き戻す
+        # ほかのインスタンスはそのまま残す
+        if previous is not None and previous != key and self._chunk_cache.get(previous) is chunk:
+            del self._chunk_cache[previous]
+
+        chunk._mark_read(key)
+        self._chunk_cache[key] = chunk
 
     def get_block(self, x: int, y: int, z: int) -> Optional[BlockState]:
         """絶対座標でブロックを取得する
@@ -326,12 +354,12 @@ class Dimension:
         if not self._options.writable:
             return
 
-        # 印の立っているチャンクだけを書き戻す
-        for chunk in self._chunk_cache.values():
+        # 印の立っているチャンクだけを、読んだ位置へ書き戻す
+        for (chunk_x, chunk_z), chunk in self._chunk_cache.items():
             # 触っていないチャンクは書き戻さない
             if chunk.is_modified:
                 self.region_folder().write_chunk(
-                    chunk.x, chunk.z, chunk.to_nbt(self._options.chunk_write))
+                    chunk_x, chunk_z, chunk._build_nbt(self._options.chunk_write))
                 chunk.is_modified = False
 
         # 開いているフォルダだけを書き出す
@@ -445,7 +473,8 @@ class MinecraftWorld:
         self._ensure_open()
         path = self._layout.data_file_path(self.directory, name)
 
-        if not os.path.exists(path):
+        # 通常のファイルでなければ、無いものとする
+        if not os.path.isfile(path):
             return None
 
         return read_file(path).tag
@@ -465,7 +494,8 @@ class MinecraftWorld:
         normalized = _normalize_dimension_id(dimension_id)
         cached = self._dimensions.get(normalized)
 
-        if cached is not None:
+        # 閉じられた次元は使えないので、開き直す
+        if cached is not None and not cached._closed:
             return cached
 
         # 存在しない次元はNoneのまま
@@ -485,7 +515,21 @@ class MinecraftWorld:
         if not os.path.isdir(path):
             return []
 
-        found = [name[:-4] for name in os.listdir(path) if name.endswith(".dat")]
+        try:
+            names = os.listdir(path)
+        except OSError as error:
+            raise SpringNbtError(ErrorCode.IO, "プレイヤーのフォルダを走査できない: %s" % path) from error
+
+        # <uuid>.datの名前部分がUUIDにあたる
+        # 同じ名前のフォルダなどは対象外
+        found = []
+
+        # ファイル名から拡張子を外して集める
+        for name in names:
+            # 拡張子は小文字の.datだけを対象にし、同じ名前のフォルダなどは除く
+            if name.endswith(".dat") and os.path.isfile(os.path.join(path, name)):
+                found.append(name[:-4])
+
         found.sort()
         return found
 
@@ -496,7 +540,8 @@ class MinecraftWorld:
         self._ensure_open()
         path = os.path.join(self._layout.player_directory(self.directory), uuid + ".dat")
 
-        if not os.path.exists(path):
+        # 通常のファイルでなければ、無いものとする
+        if not os.path.isfile(path):
             return None
 
         return read_file(path).tag
@@ -566,18 +611,24 @@ def _check_session_lock(directory: str) -> None:
     if fcntl is None:
         return
 
-    handle = open(lock_path, "r+b")
+    try:
+        handle = open(lock_path, "r+b")
+    except OSError as error:
+        raise SpringNbtError(ErrorCode.IO, "session.lockを確認できない: %s" % lock_path) from error
 
     try:
         try:
+            # MinecraftはPOSIXのレコードロックで持つ
+            # Linuxではflockと別物なので、両方を順に確かめる
+            fcntl.lockf(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.lockf(handle.fileno(), fcntl.LOCK_UN)
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         except OSError as error:
             raise SpringNbtError(
                 ErrorCode.IO,
                 "session.lock を排他で開けない。Minecraft が起動中の可能性がある。"
                 "無視するなら WorldOpenOptions(ignore_session_lock=True)") from error
-
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
     finally:
         handle.close()
 

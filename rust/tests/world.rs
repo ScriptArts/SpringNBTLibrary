@@ -220,6 +220,48 @@ fn 名前空間を省略するとminecraftが補われる() {
 }
 
 #[test]
+fn 空の指定や空の名前はinvalid_argument() {
+    let sources = [
+        "", "x[a=b,]", "x[,]", "x[a=b,,]", "x[,a=b]", "[]", "[a=b]", "minecraft:", ":x", "x:[a=b]",
+    ];
+
+    // どれも呼び出し側の文字列の誤りになる
+    for source in sources {
+        let error = BlockState::parse(source).expect_err(source);
+        assert_eq!(ErrorCode::InvalidArgument, error.code(), "{source}");
+    }
+}
+
+#[test]
+fn 空白は決まった文字だけを取り除く() {
+    let parse = |text: &str| BlockState::parse(text).expect("解釈できない").to_string();
+    assert_eq!("minecraft:x", parse("x[]"));
+    assert_eq!("minecraft:x[a=b]", parse("x[ a = b\u{3000}]"));
+    assert_eq!("minecraft:x[a=b]", parse("x[\u{1C}a=\u{2028}b]"));
+    assert_eq!("minecraft:x[a=b\u{A0}]", parse("x[a=b\u{A0}]"));
+    assert_eq!("minecraft:x[a=\u{85}b\u{FEFF}]", parse("x[a=\u{85}b\u{FEFF}]"));
+}
+
+#[test]
+fn プロパティの出力はutf16の順に並ぶ() {
+    // U+1F600はサロゲートペアなので、UTF-16の順ではU+FFFFより前になる
+    let state = BlockState::parse("a[\u{FFFF}=2,\u{1F600}=1]").expect("解釈できない");
+    assert_eq!("minecraft:a[\u{1F600}=1,\u{FFFF}=2]", state.to_string());
+
+    let expected = vec!["\u{1F600}", "\u{FFFF}"];
+
+    // 26.3以降の形式と、26.2までの形式の両方で同じ順になる
+    for (data_version, key) in [(5023, "properties"), (4903, "Properties")] {
+        let nbt = state.to_nbt_for_data_version(data_version).unwrap();
+        let properties = match &nbt {
+            NbtTag::Compound(compound) => compound.get_compound(key).unwrap(),
+            other => panic!("compoundでない: {other:?}"),
+        };
+        assert_eq!(expected, properties.keys().collect::<Vec<&str>>());
+    }
+}
+
+#[test]
 fn プロパティは名前の昇順に並ぶ() {
     let state = BlockState::parse("minecraft:oak_stairs[waterlogged=false,facing=north,half=top]")
         .expect("解釈できない");
@@ -2793,7 +2835,7 @@ fn world_l2_unchanged() {
         data.set("difficulty_settings", NbtTag::Compound(settings));
     });
 
-    std::fs::create_dir_all(work.join("dimensions/minecraft/overworld")).unwrap();
+    std::fs::create_dir_all(work.join("dimensions/minecraft/overworld/region")).unwrap();
     std::fs::create_dir_all(work.join("dimensions/minecraft/the_end")).unwrap();
     write_dat(&work.join("players/data/u.dat"), |root| root.set_int("Health", 3));
     write_dat(&work.join("data/minecraft/weather.dat"), |root| root.set_int("Value", 4));

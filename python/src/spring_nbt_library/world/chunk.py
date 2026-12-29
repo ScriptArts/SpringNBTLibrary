@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import enum
-from typing import Callable, Dict, List, Optional, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 from .. import MIN_SUPPORTED_DATA_VERSION, TARGET_DATA_VERSION
 from ..errors import ErrorCode, SpringNbtError
@@ -111,15 +111,14 @@ def _write_container(section: NbtCompound, key: str, written: NbtCompound,
 
 def _matches_position(entry: NbtCompound, x: int, y: int, z: int) -> bool:
     """付随データの要素が、指定の絶対座標を指しているか"""
-    entry_x = entry.opt_int("x")
-    entry_y = entry.opt_int("y")
-    entry_z = entry.opt_int("z")
+    # 座標がそろっていないか、Intでない要素は、対象かどうか判断できないので触らない
+    for key, expected in (("x", x), ("y", y), ("z", z)):
+        value = entry.opt(key)
 
-    # 座標を持たない要素は、対象かどうか判断できないので触らない
-    if entry_x is None or entry_y is None or entry_z is None:
-        return False
+        if not isinstance(value, NbtInt) or value.value != expected:
+            return False
 
-    return entry_x == x and entry_y == y and entry_z == z
+    return True
 
 
 def _strip_namespace(status: str) -> str:
@@ -310,7 +309,12 @@ class ChunkSection:
     def to_nbt(self) -> NbtCompound:
         """NBTへ書き戻す
         解釈していないキーはそのまま残る
+        戻り値は元のNBTと何も共有しない複製
         """
+        return self._build_nbt().copy()
+
+    def _build_nbt(self) -> NbtCompound:
+        """解釈した部分を元のNBTへ書き戻し、そのNBTを返す（内部用）"""
         # 1.17までの形式は、セクションの直下のPaletteとBlockStatesへ書き戻す
         if self.block_states is not None \
                 and self._block_storage == BlockStorage.SECTION_PALETTE:
@@ -349,11 +353,30 @@ class ChunkSection:
         if self.biomes is not None:
             self.biomes.compact()
 
+    def _is_modified(self) -> bool:
+        """持っているコンテナのどれかが書き換えられたか（内部用）"""
+        # ブロックとバイオームの両方を見る
+        for container in (self.block_states, self.biomes):
+            # 持っているコンテナだけが印を持つ
+            if container is not None and container._modified:
+                return True
+
+        return False
+
+    def _clear_modified(self) -> None:
+        """コンテナの変更の印を下ろす（内部用）"""
+        # ブロックとバイオームの両方を下ろす
+        for container in (self.block_states, self.biomes):
+            # 持っているコンテナだけが印を持つ
+            if container is not None:
+                container._modified = False
+
 
 class Chunk:
     """チャンク1つ分"""
 
-    __slots__ = ("raw", "_sections", "_modified", "_format", "_format_data_version")
+    __slots__ = ("raw", "_sections", "_modified", "_format", "_format_data_version",
+                 "_read_position", "_read_coordinates")
 
     def __init__(self, raw: NbtCompound) -> None:
         self.raw = raw
@@ -363,6 +386,12 @@ class Chunk:
         # 世代を引けなかったチャンクはNoneのままで、元のNBTだけを持つ
         self._format: Optional[ChunkFormat] = None
         self._format_data_version = 0
+        # 次元がこのチャンクを読んだ位置
+        # 次元を通さずに作ったチャンクはNone
+        self._read_position: Optional[Tuple[int, int]] = None
+        # 次元が読んだときのxPosとzPos
+        # 読んだあとに書き換えられたかを調べるのに使う
+        self._read_coordinates: Optional[Tuple[int, int]] = None
 
     @property
     def data_version(self) -> int:
@@ -486,16 +515,31 @@ class Chunk:
         """このチャンクに変更が加わったか
 
         ブロックやバイオームを書き換えると立つ
+        セクションのコンテナを直接書き換えた場合も立つ
         :meth:`Dimension.flush`はこれが立っているチャンクだけを書き戻す
 
         ``raw``を直接いじった場合は立たないので、自分でTrueにすること
         """
-        return self._modified
+        if self._modified:
+            return True
+
+        # コンテナを直接書き換えた場合は、コンテナの側に印がある
+        for section in self._sections.values():
+            if section._is_modified():
+                return True
+
+        return False
 
     @is_modified.setter
     def is_modified(self, value: bool) -> None:
         """変更の印を付け外しする"""
         self._modified = value
+
+        # 下ろすときは、コンテナの印もあわせて下ろす
+        if not value:
+            # すべてのセクションの印を下ろす
+            for section in self._sections.values():
+                section._clear_modified()
 
     @property
     def section_ys(self) -> List[int]:
@@ -627,8 +671,15 @@ class Chunk:
     def to_nbt(self, options: Optional[ChunkWriteOptions] = None) -> NbtCompound:
         """NBTへ書き戻す
         全セクションを読んだときの世代の形式で、読んだときの並びのまま書き戻し、他のキーはそのまま残す
+        戻り値は元のNBTと何も共有しない複製
 
         :raises SpringNbtError: DataVersionが扱える形式より古く、かつ書き戻しが許可されていない場合
+        """
+        return self._build_nbt(options).copy()
+
+    def _build_nbt(self, options: Optional[ChunkWriteOptions]) -> NbtCompound:
+        """セクションを元のNBTへ書き戻し、そのNBTを返す（内部用）
+        次元の書き戻しは、複製を作らずにこれを使う
         """
         if options is None:
             effective = _DEFAULT_WRITE
@@ -657,10 +708,44 @@ class Chunk:
 
         # 読んだときの並びで書き出す
         for section in self._sections.values():
-            section_list.append(section.to_nbt())
+            section_list.append(section._build_nbt())
 
         self._body().set(self._format.sections_key, section_list)
         return self.raw
+
+    def _mark_read(self, position: Tuple[int, int]) -> None:
+        """次元が読んだ位置を覚える（内部用）"""
+        self._read_position = position
+        self._read_coordinates = self._stored_coordinates()
+
+    def _save_target(self) -> Tuple[int, int]:
+        """次元がこのチャンクを書き戻す位置（内部用）
+        読んだあとにxPosとzPosを書き換えていないチャンクは読んだ位置、ほかはxPosとzPosの位置
+        """
+        # xPosやzPosが位置と食い違うチャンクで、ほかのチャンクを上書きしないようにする
+        if self._read_position is not None \
+                and self._stored_coordinates() == self._read_coordinates:
+            return self._read_position
+
+        return (self.x, self.z)
+
+    def _stored_coordinates(self) -> Optional[Tuple[int, int]]:
+        """xPosとzPos、どちらかが無いかIntでなければNone（内部用）"""
+        body = self.raw
+        level = self.raw.opt("Level")
+
+        # 1.17までの形式は、本体がLevelの中にある
+        if isinstance(level, NbtCompound):
+            body = level
+
+        x = body.opt("xPos")
+        z = body.opt("zPos")
+
+        # 型の違う値は読み込みを失敗させないように無いものとする
+        if isinstance(x, NbtInt) and isinstance(z, NbtInt):
+            return (x.value, z.value)
+
+        return None
 
     def _body(self) -> NbtCompound:
         """チャンクの本体
@@ -765,8 +850,9 @@ class Chunk:
 
         ``minecraft:oak_stairs[facing=north]``の形の文字列でも指定できる
 
-        置き換えによって不整合になる付随データ（``block_entities`` /
+        別の種類のブロックへ置き換えると不整合になる付随データ（``block_entities`` /
         ``block_ticks`` / ``fluid_ticks``のうち、その座標を指すもの）は同時に取り除く
+        同じ種類でプロパティだけを変えた場合は残す
         1.17までの形式では、``Level``の中の``TileEntities`` / ``TileTicks`` / ``LiquidTicks``から取り除く
         残すとブロックと中身が食い違い、Minecraft側で予期しない挙動になるため
 
@@ -796,19 +882,32 @@ class Chunk:
         if current is not None and current == state:
             return
 
+        # 同じ種類のブロックなら、中身やティックの予約はそのまま有効
+        removals: List[Tuple[NbtList, int]] = []
+
+        # 途中で失敗してチャンクが半端に変わらないよう、取り除く要素はブロックを置く前に調べる
+        if current is None or current.name != state.name:
+            removals = self._find_block_data(chunk_format, x, y, z)
+
         # 書き戻すときに読んだときと同じ形式になるよう、世代ごとに決めたDataVersionで読み書きする
         entry = _palette_entry_for(section.block_states, state, chunk_format.palette_data_version)
         section.block_states.set(block_index(x, y, z), entry)
-        self._remove_block_data(chunk_format, x, y, z)
+
+        # 後ろの位置から並んでいるので、削除しても残りの位置はずれない
+        for values, position in removals:
+            del values[position]
+
         self._modified = True
 
-    def _remove_block_data(self, chunk_format: ChunkFormat, x: int, y: int, z: int) -> None:
-        """その座標を指す付随データを取り除く
+    def _find_block_data(self, chunk_format: ChunkFormat,
+                         x: int, y: int, z: int) -> List[Tuple[NbtList, int]]:
+        """その座標を指す付随データの、リストと位置の組を返す
 
         ``block_entities`` / ``block_ticks`` / ``fluid_ticks``の要素は
         いずれも``x`` ``y`` ``z``を**絶対座標**で持つ
         1.17までの形式の``TileEntities`` / ``TileTicks`` / ``LiquidTicks``も同じ
         """
+        found: List[Tuple[NbtList, int]] = []
         absolute_x = (self.x * 16) + x
         absolute_z = (self.z * 16) + z
         body = self._body()
@@ -820,14 +919,16 @@ class Chunk:
             if values is None or len(values) == 0:
                 continue
 
-            # 後ろから削ると、削除しても残りの添字がずれない
+            # 後ろから順に集める
             for position in range(len(values) - 1, -1, -1):
                 entry = values[position]
 
-                # 座標を持つ要素のうち、指定の位置を指すものだけを取り除く
+                # 座標を持つ要素のうち、指定の位置を指すものだけが対象
                 if isinstance(entry, NbtCompound) and _matches_position(
                         entry, absolute_x, y, absolute_z):
-                    del values[position]
+                    found.append((values, position))
+
+        return found
 
     def get_biome(self, x: int, y: int, z: int) -> Optional[str]:
         """バイオームを取得する

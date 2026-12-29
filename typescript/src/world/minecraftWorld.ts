@@ -16,11 +16,12 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 
 import { ChunkPos, RegionFileMode, RegionFolder } from "../anvil/index.js";
 import { ErrorCode, SpringNbtError } from "../errors.js";
 import { NamedTag, NbtCompound, readFile, writeBytes } from "../nbt/index.js";
+import { checkCoordinates } from "./blockPos.js";
 import { Chunk, ChunkReadOptions, ChunkWriteOptions } from "./chunk.js";
 import { BlockState } from "./blockState.js";
 import { WorldLayout } from "./worldLayout.js";
@@ -31,6 +32,18 @@ const LEVEL_LAYOUTS = new WeakMap<LevelData, WorldLayout>();
 /** `LevelData`が決めた構成の世代を引く */
 function layoutOf(level: LevelData): WorldLayout {
   return LEVEL_LAYOUTS.get(level)!;
+}
+
+/**
+ * 通常のファイルか
+ * 調べられないものはファイルでないとみなす
+ */
+function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
 }
 
 /** ワールドを開くときの動作 */
@@ -164,6 +177,8 @@ export class Dimension {
   /** エンドの次元ID */
   static readonly THE_END = "minecraft:the_end";
 
+  // キーは読んだ位置
+  // xPosやzPosが食い違うチャンクも、読んだ位置へ書き戻す
   readonly #chunkCache = new Map<string, Chunk>();
   readonly #writable: boolean;
   readonly #chunkRead: ChunkReadOptions | undefined;
@@ -191,6 +206,23 @@ export class Dimension {
     this.#chunkRead = options.chunkRead;
     this.#chunkWrite = options.chunkWrite;
     this.#layout = layout;
+  }
+
+  /** キャッシュの`key`にあるのが`chunk`なら外す */
+  #forget(key: string, chunk: Chunk): void {
+    // ほかのインスタンスはそのまま残す
+    if (this.#chunkCache.get(key) === chunk) {
+      this.#chunkCache.delete(key);
+    }
+  }
+
+  /**
+   * 閉じたか
+   *
+   * @internal
+   */
+  get isClosed(): boolean {
+    return this.#closed;
   }
 
   /**
@@ -231,7 +263,8 @@ export class Dimension {
     this.#ensureOpen();
     const path = this.#layout.dataFilePath(this.directory, name);
 
-    if (!existsSync(path)) {
+    // 通常のファイルでなければ、無いものとする
+    if (!isFile(path)) {
       return undefined;
     }
 
@@ -255,6 +288,7 @@ export class Dimension {
    * 読み込んだチャンクはキャッシュされ、次回は同じインスタンスが返る
    */
   chunk(chunkX: number, chunkZ: number): Chunk | undefined {
+    checkCoordinates(chunkX, 0, chunkZ);
     this.#ensureOpen();
     const key = `${chunkX},${chunkZ}`;
     const cached = this.#chunkCache.get(key);
@@ -276,11 +310,19 @@ export class Dimension {
     }
 
     const chunk = Chunk.fromNbt(nbt, this.#chunkRead);
+    chunk.markRead(new ChunkPos(chunkX, chunkZ));
     this.#chunkCache.set(key, chunk);
     return chunk;
   }
 
-  /** チャンクを書き戻す */
+  /**
+   * チャンクを書き戻し、キャッシュをそのチャンクに置き換える
+   *
+   * `chunk()`が返したチャンクは読んだ位置へ書く
+   * 読んだあとにxPosかzPosを書き換えたチャンクと、ほかのチャンクは、xPosとzPosの位置へ書く
+   *
+   * @throws SpringNbtError 同じ位置のキャッシュに別のチャンクがあり、未保存の変更を持つ場合（INVALID_ARGUMENT）
+   */
   saveChunk(chunk: Chunk): void {
     this.#ensureOpen();
     this.#ensureWritable();
@@ -290,8 +332,27 @@ export class Dimension {
       throw SpringNbtError.invalidArgument(`region/ が無い次元には書き込めない: ${this.id}`);
     }
 
-    folder.writeChunk(chunk.x, chunk.z, chunk.toNbt(this.#chunkWrite));
+    const position = chunk.saveTarget();
+    const key = `${position.x},${position.z}`;
+    const cached = this.#chunkCache.get(key);
+
+    // 別のチャンクに未保存の変更があれば、上書きで失わないようエラーにする
+    if (cached !== undefined && cached !== chunk && cached.isModified) {
+      throw SpringNbtError.invalidArgument(
+        `チャンク (${position.x}, ${position.z}) には未保存の変更がある。先にflushすること`,
+      );
+    }
+
+    folder.writeChunk(position.x, position.z, chunk.buildNbt(this.#chunkWrite));
     chunk.isModified = false;
+
+    // 別の位置へ移したチャンクを元の位置のキャッシュに残すと、次のflushが元の位置へ書き戻す
+    if (chunk.readPosition !== undefined && !chunk.readPosition.equals(position)) {
+      this.#forget(`${chunk.readPosition.x},${chunk.readPosition.z}`, chunk);
+    }
+
+    chunk.markRead(position);
+    this.#chunkCache.set(key, chunk);
   }
 
   /**
@@ -299,6 +360,7 @@ export class Dimension {
    * チャンクが無ければundefined
    */
   getBlock(x: number, y: number, z: number): BlockState | undefined {
+    checkCoordinates(x, y, z);
     const chunk = this.chunk(x >> 4, z >> 4);
 
     if (chunk === undefined) {
@@ -317,6 +379,7 @@ export class Dimension {
    * 本ライブラリはチャンクを新規生成しないので、チャンクが存在しない座標はエラーになる
    */
   setBlock(x: number, y: number, z: number, state: BlockState | string): void {
+    checkCoordinates(x, y, z);
     this.#ensureWritable();
     const chunkX = x >> 4;
     const chunkZ = z >> 4;
@@ -336,6 +399,7 @@ export class Dimension {
    * 26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位
    */
   getBiome(x: number, y: number, z: number): string | undefined {
+    checkCoordinates(x, y, z);
     const chunk = this.chunk(x >> 4, z >> 4);
 
     if (chunk === undefined) {
@@ -350,6 +414,7 @@ export class Dimension {
    * 26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位
    */
   setBiome(x: number, y: number, z: number, biome: string): void {
+    checkCoordinates(x, y, z);
     this.#ensureWritable();
     const chunkX = x >> 4;
     const chunkZ = z >> 4;
@@ -372,10 +437,11 @@ export class Dimension {
       return;
     }
 
-    // 印の立っているチャンクだけを書き戻す
-    for (const chunk of this.#chunkCache.values()) {
+    // 印の立っているチャンクだけを、読んだ位置へ書き戻す
+    for (const [key, chunk] of this.#chunkCache) {
       if (chunk.isModified) {
-        this.regionFolder!.writeChunk(chunk.x, chunk.z, chunk.toNbt(this.#chunkWrite));
+        const [chunkX, chunkZ] = key.split(",").map(Number);
+        this.regionFolder!.writeChunk(chunkX!, chunkZ!, chunk.buildNbt(this.#chunkWrite));
         chunk.isModified = false;
       }
     }
@@ -514,7 +580,8 @@ export class MinecraftWorld {
     this.#ensureOpen();
     const path = this.#layout.dataFilePath(this.directory, name);
 
-    if (!existsSync(path)) {
+    // 通常のファイルでなければ、無いものとする
+    if (!isFile(path)) {
       return undefined;
     }
 
@@ -539,7 +606,8 @@ export class MinecraftWorld {
     const normalized = normalizeDimensionId(dimensionId);
     const cached = this.#dimensions.get(normalized);
 
-    if (cached !== undefined) {
+    // 閉じられた次元は使えないので、開き直す
+    if (cached !== undefined && !cached.isClosed) {
       return cached;
     }
 
@@ -564,12 +632,19 @@ export class MinecraftWorld {
     }
 
     const found: string[] = [];
+    let names: string[];
+
+    try {
+      names = readdirSync(path);
+    } catch (error) {
+      throw new SpringNbtError(ErrorCode.Io, `プレイヤーのフォルダを走査できない: ${path}`, { cause: error });
+    }
 
     // <uuid>.datの名前部分がUUIDにあたる
-    for (const name of readdirSync(path)) {
-      // .dat以外のファイルは対象外
-      if (name.endsWith(".dat")) {
-        found.push(basename(name, ".dat"));
+    for (const name of names) {
+      // 拡張子は小文字の.datだけを対象にし、同じ名前のフォルダなどは除く
+      if (name.endsWith(".dat") && isFile(join(path, name))) {
+        found.push(name.slice(0, -4));
       }
     }
 
@@ -585,7 +660,8 @@ export class MinecraftWorld {
     this.#ensureOpen();
     const path = join(this.#layout.playerDirectory(this.directory), `${uuid}.dat`);
 
-    if (!existsSync(path)) {
+    // 通常のファイルでなければ、無いものとする
+    if (!isFile(path)) {
       return undefined;
     }
 

@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.stream.IntStream;
 
 /**
  * パレットとビットストレージの組
@@ -33,7 +34,17 @@ public final class PalettedContainer {
 
     private BitStorage storage;
 
+    /**
+     * 記憶域の配列をNBTなどと共有しているか
+     * 共有している間は、書き換える前に複製する
+     */
+    private boolean sharesData;
+
+    /** set / fill / compactで中身が変わったか */
+    private boolean modified;
+
     private PalettedContainer(int entryCount, int minBits, boolean spanning, boolean alwaysHasData) {
+        BitStorage.checkBits(minBits);
         this.entryCount = entryCount;
         this.minBits = minBits;
         this.spanning = spanning;
@@ -116,11 +127,26 @@ public final class PalettedContainer {
      * @param minBits             ビット幅の下限
      * @param lenientBitStorage   dataの長さが合わないとき、長さから逆算するか
      * @return コンテナ
-     * @throws SpringNbtException パレットが空、dataの長さが合わない、添字がパレット範囲外のいずれか
+     * @throws SpringNbtException minBitsが1〜31の外の場合（INVALID_ARGUMENT）、
+     * パレットが空、dataの長さが合わない、添字がパレット範囲外のいずれか（MALFORMED_DATA）
      */
     public static PalettedContainer fromNbt(
             NbtCompound nbt, int entryCount, int minBits, boolean lenientBitStorage) {
+        PalettedContainer result = fromChunkNbt(nbt, entryCount, minBits, lenientBitStorage);
+
+        // 渡されたNBTの配列を後から書き換えられても変わらないよう、複製して持つ
+        result.ownData();
+        return result;
+    }
+
+    /**
+     * チャンクの読み込みで使う{@link #fromNbt}
+     * 読み込みを速くするため、dataの配列は書き換えるまでチャンクのNBTと共有する
+     */
+    static PalettedContainer fromChunkNbt(
+            NbtCompound nbt, int entryCount, int minBits, boolean lenientBitStorage) {
         Objects.requireNonNull(nbt, "nbt");
+        BitStorage.checkBits(minBits);
         NbtList paletteTag = nbt.optList("palette");
 
         if (paletteTag == null || paletteTag.size() == 0) {
@@ -184,7 +210,16 @@ public final class PalettedContainer {
         }
 
         int bits = Math.max(minBits, ceilLog2(result.palette.size()));
-        result.storage = BitStorage.fromLongs(data, bits, entryCount, lenientBitStorage, spanning);
+
+        // 寛容モードで長さが合わなければ、幅を逆算して本来の幅へ詰め直す
+        if (lenientBitStorage && data.length != BitStorage.longCount(bits, entryCount, spanning)) {
+            result.storage = recoverStorage(data, bits, entryCount, spanning, result.palette.size());
+            return result;
+        }
+
+        // 渡された配列は、書き換える前に複製する
+        result.storage = BitStorage.fromLongs(data, bits, entryCount, false, spanning);
+        result.sharesData = true;
 
         // 取り出した添字がパレットの範囲に収まっているか確かめる
         // エラーを出さずに0番目で代替すると、おかしくなったデータをそうと分からない形で書き戻してしまう
@@ -201,6 +236,41 @@ public final class PalettedContainer {
     }
 
     /**
+     * 長さの合わないdataを読み、本来の幅へ詰め直した記憶域を返す
+     *
+     * <p>長さに合う幅のうち、パレットの長さを表せて、すべての添字がパレットに収まるものを探す
+     *
+     * @throws SpringNbtException そのような幅が1つに決まらない場合（MALFORMED_DATA）
+     */
+    private static BitStorage recoverStorage(
+            long[] data, int bits, int entryCount, boolean spanning, int paletteLength) {
+        List<BitStorage> found = new ArrayList<>();
+
+        // 長さに合う幅を順に試す
+        for (int candidate : BitStorage.widthsForLength(data.length, entryCount, spanning)) {
+            // パレットの添字を表しきれない幅は対象外
+            if ((1L << candidate) < paletteLength) {
+                continue;
+            }
+
+            BitStorage storage = BitStorage.fromLongs(data, candidate, entryCount, false, spanning);
+
+            // すべての添字がパレットに収まる幅だけを残す
+            if (IntStream.range(0, entryCount).allMatch(index -> storage.get(index) < paletteLength)) {
+                found.add(storage);
+            }
+        }
+
+        // 候補が1つでなければ、値を取り違えうるので読まない
+        if (found.size() != 1) {
+            throw SpringNbtException.malformed("dataの長さ" + data.length
+                    + "に合うビット幅が1つに決まらない（候補" + found.size() + "個、パレット" + paletteLength + "要素）");
+        }
+
+        return found.get(0).resize(bits);
+    }
+
+    /**
      * パレットとdataに分けて返す
      * パレットの要素は異種リストの包みを掛けないまま返す
      * dataは、パレットが1要素なら（{@code alwaysHasData}でない限り）null
@@ -212,6 +282,8 @@ public final class PalettedContainer {
 
         // パレットが2要素以上なら、記憶域をそのまま返す
         if (storage != null && palette.size() > 1) {
+            // 配列を渡すので、次に書き換える前に複製する
+            sharesData = true;
             return new Parts(entries, storage.toLongs());
         }
 
@@ -226,10 +298,23 @@ public final class PalettedContainer {
 
     /**
      * NBTへ変換する
+     * dataの配列は複製して返す
      *
      * @return NBT
      */
     public NbtCompound toNbt() {
+        return buildNbt(true);
+    }
+
+    /**
+     * dataの配列を複製せずにNBTへ変換する
+     * 次元の書き戻しで使う
+     */
+    NbtCompound toNbtShared() {
+        return buildNbt(false);
+    }
+
+    private NbtCompound buildNbt(boolean copyData) {
         NbtCompound result = new NbtCompound();
 
         // パレットの要素は読んだときのまま書き出す
@@ -239,7 +324,17 @@ public final class PalettedContainer {
         // パレットが1要素ならdataは書かない
         // Minecraftと同じ振る舞い
         if (storage != null && palette.size() > 1) {
-            result.set("data", new NbtLongArray(storage.toLongs()));
+            long[] data = storage.toLongs();
+
+            // 呼び出し側へ返すときは、記憶域の配列を共有しない
+            // 複製せずに渡すときは、次に書き換える前に複製する
+            if (copyData) {
+                data = data.clone();
+            } else {
+                sharesData = true;
+            }
+
+            result.set("data", new NbtLongArray(data));
         }
 
         result.set("palette", paletteTag);
@@ -341,7 +436,15 @@ public final class PalettedContainer {
         }
 
         ensureStorage();
+
+        // 指す添字が変わらなければ、中身は変わらない
+        if (storage.get(index) == paletteIndex) {
+            return;
+        }
+
+        ownData();
         storage.set(index, paletteIndex);
+        modified = true;
     }
 
     /**
@@ -352,6 +455,12 @@ public final class PalettedContainer {
      */
     public void fill(NbtTag value) {
         Objects.requireNonNull(value, "value");
+
+        // パレットがその値1つだけなら、中身は変わらない
+        if (palette.size() != 1 || !palette.get(0).equals(value)) {
+            modified = true;
+        }
+
         palette.clear();
         palette.add(value);
         storage = null;
@@ -402,12 +511,14 @@ public final class PalettedContainer {
 
         palette.clear();
         palette.addAll(compacted);
+        modified = true;
 
         if (compacted.size() == 1) {
             // 1要素になったら記憶域を捨てる
             storage = null;
         } else {
             storage = rebuilt;
+            sharesData = false;
         }
     }
 
@@ -427,6 +538,15 @@ public final class PalettedContainer {
         return palette.size() - 1;
     }
 
+    /** 記憶域の配列をほかと共有していれば複製する */
+    private void ownData() {
+        // 共有している配列は書き換えない
+        if (sharesData && storage != null) {
+            storage = storage.copy();
+            sharesData = false;
+        }
+    }
+
     /** 現在のパレット長に合うビット幅の記憶域を用意する */
     private void ensureStorage() {
         int required = Math.max(minBits, ceilLog2(palette.size()));
@@ -434,6 +554,7 @@ public final class PalettedContainer {
         if (storage == null) {
             // これまで単一値だったので、全エントリが0番目のまま始まる
             storage = BitStorage.create(required, entryCount, spanning);
+            sharesData = false;
             return;
         }
 
@@ -443,6 +564,17 @@ public final class PalettedContainer {
 
         // パレットが増えてビット幅が足りなくなったら、全体を詰め直す
         storage = storage.resize(required);
+        sharesData = false;
+    }
+
+    /** set / fill / compactで中身が変わったか */
+    boolean isModified() {
+        return modified;
+    }
+
+    /** 変更の印を下ろす */
+    void clearModified() {
+        modified = false;
     }
 
     private void checkIndex(int index) {

@@ -10,6 +10,8 @@ import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
+import java.nio.channels.OverlappingFileLockException;
+import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -130,7 +132,7 @@ public final class MinecraftWorld implements AutoCloseable {
             }
 
             lock.release();
-        } catch (IOException error) {
+        } catch (IOException | OverlappingFileLockException error) {
             throw new SpringNbtException(ErrorCode.IO,
                     "session.lock を確認できない: " + lockPath, error);
         }
@@ -150,7 +152,8 @@ public final class MinecraftWorld implements AutoCloseable {
         ensureOpen();
         Path path = layout.dataFilePath(directory, name);
 
-        if (!Files.exists(path)) {
+        // 通常のファイルでなければ、無いものとする
+        if (!Files.isRegularFile(path)) {
             return null;
         }
 
@@ -183,7 +186,8 @@ public final class MinecraftWorld implements AutoCloseable {
         String normalized = normalizeDimensionId(dimensionId);
         Dimension cached = dimensions.get(normalized);
 
-        if (cached != null) {
+        // 閉じられた次元は使えないので、開き直す
+        if (cached != null && !cached.isClosed()) {
             return cached;
         }
 
@@ -212,13 +216,17 @@ public final class MinecraftWorld implements AutoCloseable {
             return found;
         }
 
-        try (DirectoryStream<Path> files = Files.newDirectoryStream(path, "*.dat")) {
+        try (DirectoryStream<Path> files = Files.newDirectoryStream(path)) {
             // <uuid>.datの名前部分がUUIDにあたる
             for (Path file : files) {
                 String name = file.getFileName().toString();
-                found.add(name.substring(0, name.length() - 4));
+
+                // 拡張子は小文字の.datだけを対象にする
+                if (name.endsWith(".dat") && Files.isRegularFile(file)) {
+                    found.add(name.substring(0, name.length() - 4));
+                }
             }
-        } catch (IOException error) {
+        } catch (IOException | DirectoryIteratorException error) {
             throw new SpringNbtException(ErrorCode.IO, "プレイヤーのフォルダを走査できない: " + path, error);
         }
 
@@ -238,7 +246,8 @@ public final class MinecraftWorld implements AutoCloseable {
         Objects.requireNonNull(uuid, "uuid");
         Path path = layout.playerDirectory(directory).resolve(uuid + ".dat");
 
-        if (!Files.exists(path)) {
+        // 通常のファイルでなければ、無いものとする
+        if (!Files.isRegularFile(path)) {
             return null;
         }
 

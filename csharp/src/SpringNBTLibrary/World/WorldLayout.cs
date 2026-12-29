@@ -27,6 +27,10 @@ internal sealed class WorldLayout
         ("minecraft:the_end", "DIM1"),
     };
 
+    /// <summary>次元のフォルダの中身にあたるフォルダ
+    /// どれかを直接持つフォルダを次元とする</summary>
+    private static readonly string[] DimensionContents = { "region", "entities", "poi", "data" };
+
     /// <summary>L1の<c>Difficulty</c>の数値に対応する名前</summary>
     private static readonly string[] L1Difficulties = { "peaceful", "easy", "normal", "hard" };
 
@@ -142,13 +146,187 @@ internal sealed class WorldLayout
     {
         string directory = DimensionDirectory(worldDirectory, dimensionId);
 
-        // L1のオーバーワールドはワールド直下なので、region/の有無で判断する
-        if (Legacy && dimensionId == L1StandardDimensions[0].Id)
+        // L1の標準の次元は、専用の場所で判断する
+        if (Legacy && IsL1Standard(dimensionId))
         {
-            return Directory.Exists(Path.Combine(directory, "region"));
+            // オーバーワールドはワールド直下なので、region/の有無で判断する
+            if (dimensionId == L1StandardDimensions[0].Id)
+            {
+                return Directory.Exists(Path.Combine(directory, "region"));
+            }
+
+            return Directory.Exists(directory);
         }
 
-        return Directory.Exists(directory);
+        int colon = dimensionId.IndexOf(':', StringComparison.Ordinal);
+        string namespaceName = dimensionId.Substring(0, colon);
+
+        // 列挙で返さないIDは、存在しないものとする
+        if (namespaceName is "" or "." or ".." || namespaceName.Contains('/', StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // 次元のパスの各部分は、そのままフォルダ名になる
+        foreach (string part in dimensionId.Substring(colon + 1).Split('/'))
+        {
+            // 次元の中身のフォルダは、次元のパスにならない
+            if (part is "" or "." or ".." || DimensionContents.Contains(part))
+            {
+                return false;
+            }
+        }
+
+        return HoldsDimension(directory);
+    }
+
+    /// <summary>通常のファイルか
+    /// リンクはたどり、リンク先が無ければ偽
+    /// FIFOやソケットは.NETの公開APIで見分けられないので真になる</summary>
+    internal static bool IsRegularFile(string path)
+    {
+        // フォルダと、何も無いパスを除く
+        if (!File.Exists(path))
+        {
+            return false;
+        }
+
+        // File.Existsはリンク先の無いリンクも真にするので、リンク先まで調べる
+        try
+        {
+            // Windowsには権限を取得するAPIが無いので、リンク先の有無を確かめる
+            if (OperatingSystem.IsWindows())
+            {
+                FileSystemInfo? target = new FileInfo(path).ResolveLinkTarget(true);
+                return target is null || File.Exists(target.FullName);
+            }
+
+            // 権限の取得はリンクをたどるので、リンク先が無ければ失敗する
+            File.GetUnixFileMode(path);
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary><paramref name="target"/>が<paramref name="chain"/>のどれかと同じか、その上の階層か</summary>
+    private static bool LeadsUp(string target, IReadOnlyList<string> chain)
+    {
+        string prefix = target;
+
+        // 区切りで終わらせて、名前の前半が同じだけのフォルダと区別する
+        if (!Path.EndsInDirectorySeparator(prefix))
+        {
+            prefix += Path.DirectorySeparatorChar;
+        }
+
+        return chain.Any(passed => passed == target || passed.StartsWith(prefix, StringComparison.Ordinal));
+    }
+
+    /// <summary>次元の中身にあたるフォルダを直接持つか</summary>
+    private static bool HoldsDimension(string directory) =>
+        DimensionContents.Any(name => Directory.Exists(Path.Combine(directory, name)));
+
+    /// <summary>直下のフォルダのパスを返す</summary>
+    private static string[] ChildDirectories(string directory)
+    {
+        try
+        {
+            return Directory.GetDirectories(directory);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            throw new SpringNbtException(ErrorCode.Io, $"dimensionsを走査できない: {directory}", error);
+        }
+    }
+
+    /// <summary>フォルダの実体のパス
+    /// <paramref name="parent"/>は親フォルダの実体のパス</summary>
+    private static string RealPath(string parent, string name)
+    {
+        string path = Path.Combine(parent, name);
+        FileSystemInfo? target;
+
+        try
+        {
+            target = new DirectoryInfo(path).ResolveLinkTarget(true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            throw new SpringNbtException(ErrorCode.Io, $"dimensionsを走査できない: {path}", error);
+        }
+
+        // リンクでなければ、親の実体の下がそのまま実体
+        if (target is null)
+        {
+            return path;
+        }
+
+        // リンク先の途中にもリンクがありうるので、先頭からたどり直す
+        return RealPath(target.FullName);
+    }
+
+    /// <summary>途中のリンクもすべてたどった、フォルダの実体のパス</summary>
+    private static string RealPath(string directory)
+    {
+        string full = Path.GetFullPath(directory);
+        string real = Path.GetPathRoot(full)!;
+        string[] parts = full.Substring(real.Length)
+            .Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
+
+        // 先頭から1段ずつ、リンクを解きながら組み立てる
+        foreach (string part in parts)
+        {
+            real = RealPath(real, part);
+        }
+
+        return real;
+    }
+
+    /// <summary>
+    /// <paramref name="directory"/>の下をたどり、次元のパスを<paramref name="found"/>へ足す
+    /// </summary>
+    /// <param name="directory">たどるフォルダ</param>
+    /// <param name="real">たどるフォルダの実体のパス</param>
+    /// <param name="prefix">ここまでの次元のパス</param>
+    /// <param name="chain">ワールドのフォルダと、ここまでに通ってきたフォルダの実体のパス</param>
+    /// <param name="found">見つけた次元のパス</param>
+    private static void CollectDimensions(
+        string directory, string real, string prefix, List<string> chain, List<string> found)
+    {
+        // 直下のフォルダを順に調べる
+        foreach (string child in ChildDirectories(directory))
+        {
+            string name = Path.GetFileName(child);
+
+            // 次元の中身のフォルダへは降りない
+            if (DimensionContents.Contains(name))
+            {
+                continue;
+            }
+
+            string childReal = RealPath(real, name);
+
+            // 上の階層を指すリンクをたどると、終わらなくなるか、ワールドの外まで調べることになる
+            if (LeadsUp(childReal, chain))
+            {
+                continue;
+            }
+
+            string relative = prefix + name;
+
+            // 次元の中にさらに次元があることもあるので、下もたどる
+            if (HoldsDimension(child))
+            {
+                found.Add(relative);
+            }
+
+            chain.Add(childReal);
+            CollectDimensions(child, childReal, relative + "/", chain, found);
+            chain.RemoveAt(chain.Count - 1);
+        }
     }
 
     /// <summary>
@@ -175,17 +353,33 @@ internal sealed class WorldLayout
         List<string> extra = new List<string>();
         string root = Path.Combine(worldDirectory, "dimensions");
 
+        // dimensions/が無ければ、データパックが足した次元は無い
         if (Directory.Exists(root))
         {
-            // dimensions/<名前空間>/<パス>/の2段を辿る
-            foreach (string namespaceDir in Directory.EnumerateDirectories(root))
+            string realRoot = RealPath(root);
+            // ワールドのフォルダやその上を指すリンクもたどらないよう、ワールドの実体から比べる
+            string[] above = { RealPath(worldDirectory), realRoot };
+
+            // dimensions/<名前空間>/の下を、次元のパスの深さまでたどる
+            foreach (string namespaceDir in ChildDirectories(root))
             {
                 string namespaceName = Path.GetFileName(namespaceDir);
+                string real = RealPath(realRoot, namespaceName);
 
-                // 2段目のディレクトリが次元のパス
-                foreach (string pathDir in Directory.EnumerateDirectories(namespaceDir))
+                // 名前空間のフォルダが上の階層を指すリンクなら、たどらない
+                if (LeadsUp(real, above))
                 {
-                    string dimensionId = namespaceName + ":" + Path.GetFileName(pathDir);
+                    continue;
+                }
+
+                List<string> chain = new List<string>(above) { real };
+                List<string> paths = new List<string>();
+                CollectDimensions(namespaceDir, real, string.Empty, chain, paths);
+
+                // 見つけたパスに名前空間を付ける
+                foreach (string path in paths)
+                {
+                    string dimensionId = namespaceName + ":" + path;
 
                     // L1では標準の次元をdimensions/の下からは探さない
                     if (!Legacy || !IsL1Standard(dimensionId))
@@ -232,8 +426,9 @@ internal sealed class WorldLayout
     /// <summary>スポーン地点の<c>[x, y, z]</c></summary>
     internal int[] SpawnPos(NbtCompound data)
     {
-        // L1は3つの整数に分かれて入っている
-        if (Legacy)
+        // 1.21.8までは3つの整数に分かれて入っている
+        // 1.21.9からはspawnにまとまっているので、あればそちらを読む
+        if (Legacy && !data.ContainsKey("spawn"))
         {
             return new[] { data.GetInt("SpawnX"), data.GetInt("SpawnY"), data.GetInt("SpawnZ") };
         }
@@ -247,8 +442,8 @@ internal sealed class WorldLayout
     /// <exception cref="SpringNbtException">この世代の<c>level.dat</c>に無い場合（<c>UnsupportedFeature</c>）</exception>
     internal string SpawnDimension(NbtCompound data)
     {
-        // L1にはスポーン地点の次元を持つキーが無い
-        if (Legacy)
+        // 1.21.8までのlevel.datには、スポーン地点の次元を持つキーが無い
+        if (Legacy && !data.ContainsKey("spawn"))
         {
             throw SpringNbtException.UnsupportedFeature("26.1より前のlevel.datにはスポーン地点の次元が無い");
         }

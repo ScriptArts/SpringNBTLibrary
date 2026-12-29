@@ -47,7 +47,7 @@ fn walks_every_position_inside() {
     let box_ = Cuboid::of(0, 0, 0, 1, 2, 3);
     let positions: Vec<BlockPos> = box_.positions().collect();
 
-    assert_eq!(positions.len() as i64, box_.volume());
+    assert_eq!(positions.len() as i64, box_.volume().unwrap());
     assert_eq!(positions.len(), 2 * 3 * 4);
 
     // 並びはY、Z、Xの順で、Xがいちばん内側で動く
@@ -61,6 +61,6 @@ fn walks_every_position_inside() {
 fn one_block_box_has_volume_one() {
     let box_ = Cuboid::of(5, 5, 5, 5, 5, 5);
 
-    assert_eq!(box_.volume(), 1);
+    assert_eq!(box_.volume().unwrap(), 1);
     assert_eq!(box_.positions().count(), 1);
 }

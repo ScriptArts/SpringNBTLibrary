@@ -1,0 +1,889 @@
+//! ワールドとチャンクの、データを失わないための振る舞い
+//!
+//! 他言語版と同じ検証項目を持つ
+
+use std::path::{Path, PathBuf};
+
+use spring_nbt_library::anvil::{RegionFile, RegionFileMode, ChunkCompression};
+use spring_nbt_library::error::{ErrorCode, Result};
+use spring_nbt_library::nbt::tag::{NbtCompound, NbtList, NbtString, NbtTag, TagType};
+use spring_nbt_library::nbt::{write_file, NamedTag, NbtWriteOptions};
+use spring_nbt_library::world::{
+    BitStorage, BlockState, Chunk, ChunkReadOptions, ChunkWriteOptions, Cuboid, MinecraftWorld,
+    PalettedContainer, VersionMismatchAction, WorldOpenOptions,
+};
+
+fn block(text: &str) -> BlockState {
+    BlockState::parse(text).unwrap()
+}
+
+fn text(value: &str) -> NbtTag {
+    NbtTag::String(NbtString::new(value))
+}
+
+fn string_list(values: &[&str]) -> NbtTag {
+    let mut result = NbtList::with_element_type(TagType::String);
+
+    // 渡された順に積む
+    for value in values {
+        result.push(text(value)).unwrap();
+    }
+
+    NbtTag::List(result)
+}
+
+fn position_entry(id: &str, x: i32, y: i32, z: i32) -> NbtCompound {
+    let mut entry = NbtCompound::new();
+    entry.set_string("id", id);
+    entry.set_int("x", x);
+    entry.set_int("y", y);
+    entry.set_int("z", z);
+    entry
+}
+
+fn compound_list(entries: Vec<NbtCompound>) -> NbtTag {
+    let mut result = NbtList::with_element_type(TagType::Compound);
+
+    // 渡された順に積む
+    for entry in entries {
+        result.push(NbtTag::Compound(entry)).unwrap();
+    }
+
+    NbtTag::List(result)
+}
+
+/// Y=0のセクション1つを持つ26.3のチャンクを作る
+/// ブロックはすべて石、バイオームは平原
+fn chunk_nbt_versioned(chunk_x: i32, chunk_z: i32, data_version: i32) -> NbtCompound {
+    let mut block_states = NbtCompound::new();
+    block_states.set("palette", string_list(&["minecraft:stone"]));
+    let mut biomes = NbtCompound::new();
+    biomes.set("palette", string_list(&["minecraft:plains"]));
+
+    let mut section = NbtCompound::new();
+    section.set_byte("Y", 0);
+    section.set("block_states", NbtTag::Compound(block_states));
+    section.set("biomes", NbtTag::Compound(biomes));
+
+    let mut root = NbtCompound::new();
+    root.set_int("DataVersion", data_version);
+    root.set_int("xPos", chunk_x);
+    root.set_int("zPos", chunk_z);
+    root.set_int("yPos", 0);
+    root.set_string("Status", "minecraft:full");
+    root.set("sections", compound_list(vec![section]));
+    root
+}
+
+fn chunk_nbt(chunk_x: i32, chunk_z: i32) -> NbtCompound {
+    chunk_nbt_versioned(chunk_x, chunk_z, 5023)
+}
+
+fn load(nbt: NbtCompound) -> Chunk {
+    Chunk::from_nbt(nbt, &ChunkReadOptions::default()).unwrap()
+}
+
+fn written(chunk: &Chunk) -> NbtCompound {
+    chunk.to_nbt(&ChunkWriteOptions::default()).unwrap()
+}
+
+fn temp_world(name: &str) -> PathBuf {
+    let path = std::env::temp_dir().join(format!("springnbt-behavior-{name}-{}", std::process::id()));
+
+    // 前回の残りがあれば消してから作る
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn write_level(directory: &Path, data_version: i32, fill: impl FnOnce(&mut NbtCompound)) {
+    let mut data = NbtCompound::new();
+    data.set_int("DataVersion", data_version);
+    fill(&mut data);
+
+    let mut root = NbtCompound::new();
+    root.set("Data", NbtTag::Compound(data));
+    write_file(
+        directory.join("level.dat"),
+        &NamedTag::new("", root),
+        &NbtWriteOptions::default(),
+    )
+    .unwrap();
+}
+
+fn overworld_region(directory: &Path) -> PathBuf {
+    directory.join("dimensions/minecraft/overworld/region")
+}
+
+fn region_path(directory: &Path, slot_x: i32, slot_z: i32) -> PathBuf {
+    overworld_region(directory).join(format!("r.{}.{}.mca", slot_x >> 5, slot_z >> 5))
+}
+
+fn write_chunk(directory: &Path, slot_x: i32, slot_z: i32, nbt: &NbtCompound) {
+    std::fs::create_dir_all(overworld_region(directory)).unwrap();
+    let mut file =
+        RegionFile::open(region_path(directory, slot_x, slot_z), RegionFileMode::ReadWrite).unwrap();
+    file.write_chunk(slot_x, slot_z, nbt, ChunkCompression::Zlib).unwrap();
+    file.close().unwrap();
+}
+
+fn read_slot(directory: &Path, slot_x: i32, slot_z: i32) -> NbtCompound {
+    let file =
+        RegionFile::open(region_path(directory, slot_x, slot_z), RegionFileMode::ReadOnly).unwrap();
+    file.read_chunk(slot_x, slot_z).unwrap().unwrap()
+}
+
+fn make_world(name: &str, chunks: &[(i32, i32)]) -> PathBuf {
+    let work = temp_world(name);
+    write_level(&work, 5023, |_| {});
+
+    // 指定の位置にチャンクを置く
+    for (x, z) in chunks {
+        write_chunk(&work, *x, *z, &chunk_nbt(*x, *z));
+    }
+
+    work
+}
+
+fn open_writable(directory: &Path) -> MinecraftWorld {
+    let options = WorldOpenOptions {
+        writable: true,
+        chunk_read: ChunkReadOptions {
+            on_version_mismatch: VersionMismatchAction::Ignore,
+            ..ChunkReadOptions::default()
+        },
+        ..WorldOpenOptions::default()
+    };
+    MinecraftWorld::open(directory, options).unwrap()
+}
+
+fn open_readonly(directory: &Path) -> MinecraftWorld {
+    MinecraftWorld::open(directory, WorldOpenOptions::default()).unwrap()
+}
+
+fn code_of<T>(result: Result<T>) -> ErrorCode {
+    match result {
+        Ok(_) => panic!("エラーにならなかった"),
+        Err(error) => error.code(),
+    }
+}
+
+fn block_at(world: &mut MinecraftWorld, x: i32, y: i32, z: i32) -> BlockState {
+    let dimension = world.dimension("overworld").unwrap().unwrap();
+    dimension.get_block(x, y, z).unwrap().unwrap()
+}
+
+fn list_len(chunk: &Chunk, key: &str) -> usize {
+    written(chunk).get_list(key).unwrap().len()
+}
+
+// ------------------------------------------------------------------
+// ブロックを置き換えたときの付随データ
+// ------------------------------------------------------------------
+
+#[test]
+fn 同じ種類のブロックの状態を変えても付随データは残る() {
+    let mut first = load(chunk_nbt(0, 0));
+    first.set_block(1, 2, 3, "minecraft:chest[facing=north]").unwrap();
+    let mut nbt = written(&first);
+    nbt.set("block_entities", compound_list(vec![position_entry("minecraft:chest", 1, 2, 3)]));
+    nbt.set("block_ticks", compound_list(vec![position_entry("minecraft:chest", 1, 2, 3)]));
+    nbt.set("fluid_ticks", compound_list(vec![position_entry("minecraft:water", 1, 2, 3)]));
+    let mut chunk = load(nbt);
+
+    chunk.set_block(1, 2, 3, "minecraft:chest[facing=east]").unwrap();
+
+    assert!(chunk.is_modified());
+    assert_eq!(Some(block("minecraft:chest[facing=east]")), chunk.get_block(1, 2, 3).unwrap());
+    assert_eq!(1, list_len(&chunk, "block_entities"));
+    assert_eq!(1, list_len(&chunk, "block_ticks"));
+    assert_eq!(1, list_len(&chunk, "fluid_ticks"));
+
+    // 別の種類へ置き換えれば取り除く
+    chunk.set_block(1, 2, 3, "minecraft:dirt").unwrap();
+    assert_eq!(0, list_len(&chunk, "block_entities"));
+    assert_eq!(0, list_len(&chunk, "block_ticks"));
+    assert_eq!(0, list_len(&chunk, "fluid_ticks"));
+}
+
+#[test]
+fn 座標がintでない付随データは触らずに残す() {
+    let mut nbt = chunk_nbt(0, 0);
+    let mut short_y = position_entry("minecraft:sign", 1, 2, 3);
+    short_y.set("y", NbtTag::Short(2));
+    let mut no_z = NbtCompound::new();
+    no_z.set_string("id", "minecraft:barrel");
+    no_z.set_int("x", 1);
+    no_z.set_int("y", 2);
+    nbt.set(
+        "block_entities",
+        compound_list(vec![short_y, position_entry("minecraft:chest", 1, 2, 3), no_z]),
+    );
+    let mut chunk = load(nbt);
+
+    chunk.set_block(1, 2, 3, "minecraft:dirt").unwrap();
+
+    assert!(chunk.is_modified());
+    let result = written(&chunk);
+    let remaining: Vec<&str> = result
+        .get_list("block_entities")
+        .unwrap()
+        .iter()
+        .map(|entry| match entry {
+            NbtTag::Compound(compound) => compound.get_string("id").unwrap(),
+            _ => panic!("compoundでない"),
+        })
+        .collect();
+    assert_eq!(vec!["minecraft:sign", "minecraft:barrel"], remaining);
+}
+
+#[test]
+fn 付随データがリストでなければチャンクを変えない() {
+    let mut nbt = chunk_nbt(0, 0);
+    nbt.set_int("block_entities", 1);
+    let mut chunk = load(nbt);
+
+    let code = code_of(chunk.set_block(1, 2, 3, "minecraft:dirt"));
+
+    assert_eq!(ErrorCode::UnexpectedTagType, code);
+    assert_eq!(Some(block("minecraft:stone")), chunk.get_block(1, 2, 3).unwrap());
+    assert!(!chunk.is_modified());
+}
+
+// ------------------------------------------------------------------
+// 変更の検出
+// ------------------------------------------------------------------
+
+fn blocks(chunk: &mut Chunk) -> &mut PalettedContainer {
+    chunk.section_mut(0).unwrap().block_states_mut().unwrap()
+}
+
+#[test]
+fn コンテナを直接書き換えると変更とみなす() {
+    let mut chunk = load(chunk_nbt(0, 0));
+    assert!(!chunk.is_modified());
+
+    // 同じ値を書くだけなら中身は変わらない
+    blocks(&mut chunk).fill(text("minecraft:stone"));
+    blocks(&mut chunk).set(5, text("minecraft:stone")).unwrap();
+    assert!(!chunk.is_modified());
+
+    blocks(&mut chunk).set(5, text("minecraft:dirt")).unwrap();
+    assert!(chunk.is_modified());
+
+    chunk.set_is_modified(false);
+    assert!(!chunk.is_modified());
+
+    blocks(&mut chunk).set(5, text("minecraft:dirt")).unwrap();
+    assert!(!chunk.is_modified());
+
+    blocks(&mut chunk).fill(text("minecraft:glass"));
+    assert!(chunk.is_modified());
+
+    chunk.set_is_modified(false);
+    chunk
+        .section_mut(0)
+        .unwrap()
+        .biomes_mut()
+        .unwrap()
+        .fill(text("minecraft:desert"));
+    assert!(chunk.is_modified());
+}
+
+#[test]
+fn compactで要素が減ると変更とみなす() {
+    let mut chunk = load(chunk_nbt(0, 0));
+    blocks(&mut chunk).set(0, text("minecraft:dirt")).unwrap();
+    blocks(&mut chunk).set(0, text("minecraft:stone")).unwrap();
+    chunk.set_is_modified(false);
+
+    chunk.compact().unwrap();
+    assert!(chunk.is_modified());
+    assert_eq!(1, blocks(&mut chunk).palette().len());
+
+    // 捨てる要素が無ければ変わらない
+    chunk.set_is_modified(false);
+    chunk.compact().unwrap();
+    assert!(!chunk.is_modified());
+}
+
+#[test]
+fn コンテナを直接書き換えた内容はflushで保存される() {
+    let work = make_world("direct", &[(0, 0)]);
+
+    {
+        let mut world = open_writable(&work);
+        let dimension = world.dimension("overworld").unwrap().unwrap();
+        let chunk = dimension.chunk_mut(0, 0).unwrap().unwrap();
+        blocks(chunk).fill(text("minecraft:glass"));
+        world.close().unwrap();
+    }
+
+    let mut world = open_readonly(&work);
+    assert_eq!(block("minecraft:glass"), block_at(&mut world, 0, 0, 0));
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+// ------------------------------------------------------------------
+// 書き戻しとチャンクのキャッシュ
+// ------------------------------------------------------------------
+
+#[test]
+fn save_chunkは書いたチャンクをキャッシュに置く() {
+    let work = make_world("cache", &[(0, 0)]);
+
+    {
+        let mut world = open_writable(&work);
+        let dimension = world.dimension("overworld").unwrap().unwrap();
+        assert_eq!(Some(block("minecraft:stone")), dimension.get_block(1, 0, 1).unwrap());
+        let nbt = dimension.region_folder().unwrap().unwrap().read_chunk(0, 0).unwrap().unwrap();
+        let mut other = load(nbt);
+        other.set_block(1, 0, 1, "minecraft:dirt").unwrap();
+
+        dimension.save_chunk(&other).unwrap();
+
+        assert!(!dimension.chunk(0, 0).unwrap().unwrap().is_modified());
+        assert_eq!(Some(block("minecraft:dirt")), dimension.get_block(1, 0, 1).unwrap());
+        dimension.set_block(2, 0, 2, "minecraft:glass").unwrap();
+        world.close().unwrap();
+    }
+
+    let mut world = open_readonly(&work);
+    assert_eq!(block("minecraft:dirt"), block_at(&mut world, 1, 0, 1));
+    assert_eq!(block("minecraft:glass"), block_at(&mut world, 2, 0, 2));
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn 未保存の変更がある位置へ別のチャンクをsave_chunkするとinvalid_argument() {
+    let work = make_world("pending", &[(0, 0)]);
+
+    {
+        let mut world = open_writable(&work);
+        let dimension = world.dimension("overworld").unwrap().unwrap();
+        dimension.set_block(1, 0, 1, "minecraft:dirt").unwrap();
+        let nbt = dimension.region_folder().unwrap().unwrap().read_chunk(0, 0).unwrap().unwrap();
+        let mut other = load(nbt);
+        other.set_block(2, 0, 2, "minecraft:glass").unwrap();
+
+        assert_eq!(ErrorCode::InvalidArgument, code_of(dimension.save_chunk(&other)));
+        assert_eq!(Some(block("minecraft:stone")), dimension.get_block(2, 0, 2).unwrap());
+
+        // 書き戻したあとは置き換えられる
+        dimension.flush().unwrap();
+        dimension.save_chunk(&other).unwrap();
+        world.close().unwrap();
+    }
+
+    let mut world = open_readonly(&work);
+    assert_eq!(block("minecraft:glass"), block_at(&mut world, 2, 0, 2));
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn flushはxposとzposでなく読んだ位置へ書き戻す() {
+    let work = make_world("slot", &[(1, 0)]);
+    write_chunk(&work, 0, 0, &chunk_nbt(1, 0));
+    let untouched = read_slot(&work, 1, 0);
+
+    {
+        let mut world = open_writable(&work);
+        let dimension = world.dimension("overworld").unwrap().unwrap();
+        dimension.set_block(1, 0, 1, "minecraft:dirt").unwrap();
+        world.close().unwrap();
+    }
+
+    assert_eq!(untouched, read_slot(&work, 1, 0));
+    let saved = load(read_slot(&work, 0, 0));
+    assert_eq!(Some(block("minecraft:dirt")), saved.get_block(1, 0, 1).unwrap());
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn 読んだチャンクのsave_chunkも読んだ位置へ書く() {
+    let work = make_world("save-slot", &[(1, 0)]);
+    write_chunk(&work, 0, 0, &chunk_nbt(1, 0));
+    let untouched = read_slot(&work, 1, 0);
+
+    {
+        let mut world = open_writable(&work);
+        let dimension = world.dimension("overworld").unwrap().unwrap();
+        // 借用の都合でキャッシュのチャンクは渡せないので、複製を渡す
+        let mut chunk = dimension.chunk(0, 0).unwrap().unwrap().clone();
+        chunk.set_block(1, 0, 1, "minecraft:dirt").unwrap();
+        dimension.save_chunk(&chunk).unwrap();
+        world.close().unwrap();
+    }
+
+    assert_eq!(untouched, read_slot(&work, 1, 0));
+    let saved = load(read_slot(&work, 0, 0));
+    assert_eq!(Some(block("minecraft:dirt")), saved.get_block(1, 0, 1).unwrap());
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn 読んだあとにxposを書き換えたチャンクのsave_chunkは書き換えた位置へ書く() {
+    let work = make_world("save-moved", &[(0, 0)]);
+    let untouched = read_slot(&work, 0, 0);
+
+    {
+        let mut world = open_writable(&work);
+        let dimension = world.dimension("overworld").unwrap().unwrap();
+        // RustのChunkは元のNBTを書き換えられないので、書き出したNBTから作り直す
+        let chunk = dimension.chunk(0, 0).unwrap().unwrap();
+        let mut nbt = chunk.to_nbt(&ChunkWriteOptions::default()).unwrap();
+        nbt.set_int("xPos", 5);
+        let mut moved = load(nbt);
+        moved.set_block(1, 0, 1, "minecraft:dirt").unwrap();
+        dimension.save_chunk(&moved).unwrap();
+        world.close().unwrap();
+    }
+
+    assert_eq!(untouched, read_slot(&work, 0, 0));
+    let saved = load(read_slot(&work, 5, 0));
+    assert_eq!(5, saved.x().unwrap());
+    assert_eq!(Some(block("minecraft:dirt")), saved.get_block(1, 0, 1).unwrap());
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn flushに失敗しても変更は残りやり直せば書ける() {
+    let slots: Vec<(i32, i32)> = (0..32).map(|x| (x, 0)).collect();
+    let work = make_world("retry", &slots);
+    // 1.13より前のチャンクは、書き戻そうとすると必ず失敗する
+    write_chunk(&work, 40, 0, &chunk_nbt_versioned(40, 0, 1400));
+
+    {
+        let mut world = open_writable(&work);
+        let dimension = world.dimension("overworld").unwrap().unwrap();
+
+        for (x, _) in &slots {
+            dimension.set_block(x * 16, 0, 0, "minecraft:dirt").unwrap();
+        }
+
+        dimension.chunk_mut(40, 0).unwrap().unwrap().set_is_modified(true);
+        assert_eq!(ErrorCode::UnsupportedDataVersion, code_of(dimension.flush()));
+
+        dimension.chunk_mut(40, 0).unwrap().unwrap().set_is_modified(false);
+        dimension.flush().unwrap();
+        world.close().unwrap();
+    }
+
+    let mut world = open_readonly(&work);
+
+    for (x, _) in &slots {
+        assert_eq!(block("minecraft:dirt"), block_at(&mut world, x * 16, 0, 0), "{x}");
+    }
+
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn 閉じた次元は取り直すと使える() {
+    let work = make_world("reopen", &[(0, 0)]);
+    let mut world = open_readonly(&work);
+
+    {
+        let dimension = world.dimension("overworld").unwrap().unwrap();
+        assert_eq!(Some(block("minecraft:stone")), dimension.get_block(0, 0, 0).unwrap());
+        dimension.close().unwrap();
+    }
+
+    assert_eq!(block("minecraft:stone"), block_at(&mut world, 0, 0, 0));
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+// ------------------------------------------------------------------
+// 書き出したNBTは元と独立している
+// ------------------------------------------------------------------
+
+#[test]
+fn to_nbtから作ったコンテナは元と独立している() {
+    let mut original = PalettedContainer::filled(text("minecraft:air"), 4096, 4);
+    original.set(0, text("minecraft:stone")).unwrap();
+    let mut copy = PalettedContainer::from_nbt(&original.to_nbt().unwrap(), 4096, 4, false).unwrap();
+
+    copy.set(7, text("minecraft:stone")).unwrap();
+    copy.set(5, text("minecraft:dirt")).unwrap();
+
+    assert_eq!(&text("minecraft:air"), original.get(7).unwrap());
+    assert_eq!(&text("minecraft:air"), original.get(5).unwrap());
+}
+
+#[test]
+fn from_nbtに渡した配列を書き換えてもコンテナは変わらない() {
+    let mut source = PalettedContainer::filled(text("minecraft:air"), 4096, 4);
+    source.set(0, text("minecraft:stone")).unwrap();
+    let mut nbt = source.to_nbt().unwrap();
+    let container = PalettedContainer::from_nbt(&nbt, 4096, 4, false).unwrap();
+
+    nbt.set("data", NbtTag::LongArray(vec![0; 256]));
+
+    assert_eq!(&text("minecraft:stone"), container.get(0).unwrap());
+}
+
+#[test]
+fn チャンクを書き換えても読み込みに使った配列は変わらない() {
+    let mut block_states = NbtCompound::new();
+    block_states.set("data", NbtTag::LongArray(vec![0; 256]));
+    block_states.set("palette", string_list(&["minecraft:stone", "minecraft:dirt"]));
+    let mut section = NbtCompound::new();
+    section.set_byte("Y", 0);
+    section.set("block_states", NbtTag::Compound(block_states));
+    let mut nbt = chunk_nbt(0, 0);
+    nbt.set("sections", compound_list(vec![section]));
+    let source = nbt.clone();
+    let mut chunk = load(nbt);
+
+    chunk.set_block(0, 0, 0, "minecraft:dirt").unwrap();
+
+    assert_eq!(Some(block("minecraft:dirt")), chunk.get_block(0, 0, 0).unwrap());
+    assert_eq!(&source, chunk.raw());
+}
+
+#[test]
+fn チャンクとセクションのto_nbtは元と何も共有しない() {
+    let mut nbt = chunk_nbt(0, 0);
+    nbt.set("block_entities", compound_list(vec![position_entry("minecraft:chest", 1, 2, 3)]));
+    let mut chunk = load(nbt);
+    chunk.set_block(0, 0, 0, "minecraft:glass").unwrap();
+
+    let mut result = written(&chunk);
+    result.set_int("xPos", 99);
+    let mut section = chunk.section(0).unwrap().to_nbt().unwrap();
+    section.set_byte("Y", 9);
+
+    assert_eq!(0, chunk.x().unwrap());
+    assert_eq!(0, chunk.section(0).unwrap().raw().get_byte("Y").unwrap());
+
+    let mut duplicate = load(written(&chunk));
+    duplicate.set_block(1, 2, 3, "minecraft:dirt").unwrap();
+    assert_eq!(Some(block("minecraft:stone")), chunk.get_block(1, 2, 3).unwrap());
+    assert_eq!(1, list_len(&chunk, "block_entities"));
+}
+
+// ------------------------------------------------------------------
+// level.datと次元
+// ------------------------------------------------------------------
+
+#[test]
+fn 一つ目の構成でもdata_spawnがあればそこから読む() {
+    let work = temp_world("spawn");
+    write_level(&work, 4671, |data| {
+        let mut spawn = NbtCompound::new();
+        spawn.set_int_array("pos", vec![467, 4, -120]);
+        spawn.set_string("dimension", "minecraft:the_end");
+        data.set("spawn", NbtTag::Compound(spawn));
+    });
+
+    let world = open_readonly(&work);
+    assert_eq!(vec![467, 4, -120], world.level().spawn_pos().unwrap());
+    assert_eq!("minecraft:the_end", world.level().spawn_dimension().unwrap());
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn 次元はregionなどを持つフォルダを下までたどって探す() {
+    let work = temp_world("nested");
+    write_level(&work, 5023, |_| {});
+    let root = work.join("dimensions");
+
+    for folder in [
+        "minecraft/overworld/region",
+        "mypack/sub/dim/region",
+        "mypack/a/region",
+        "mypack/a/b/entities",
+        "mypack/c/poi",
+        "mypack/d/data",
+        "mypack/a/region/nested/region",
+        "mypack/empty",
+    ] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+    }
+
+    let mut world = open_readonly(&work);
+    assert_eq!(
+        vec![
+            "minecraft:overworld",
+            "mypack:a",
+            "mypack:a/b",
+            "mypack:c",
+            "mypack:d",
+            "mypack:sub/dim",
+        ],
+        world.dimension_ids().unwrap()
+    );
+    let nested = world.dimension("mypack:sub/dim").unwrap().unwrap();
+    assert_eq!(root.join("mypack/sub/dim"), nested.directory());
+
+    for missing in ["mypack:sub", "mypack:empty", "mypack:a/region/nested", "minecraft:the_nether"] {
+        assert!(world.dimension(missing).unwrap().is_none(), "{missing}");
+    }
+
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn 上の階層を指すリンクはたどらない() {
+    use std::os::unix::fs::symlink;
+
+    let work = temp_world("link-loop");
+    let body = work.join("world");
+    let space = body.join("dimensions/mypack");
+    std::fs::create_dir_all(space.join("a/region")).unwrap();
+    write_level(&body, 5023, |_| {});
+    symlink(&space, space.join("a/back")).unwrap();
+
+    // ワールドを開くパスとリンク先の綴りが違っても、同じフォルダとみなす
+    let alias = work.join("alias");
+    symlink(&body, &alias).unwrap();
+
+    // dimensions/より上を指すリンクもたどらない
+    symlink(&body, space.join("world-link")).unwrap();
+    symlink(&work, space.join("parent-link")).unwrap();
+    symlink(body.join("dimensions"), body.join("dimensions/self")).unwrap();
+
+    // たどると次元に見えるフォルダを、上の階層に置く
+    std::fs::create_dir_all(body.join("backup/region")).unwrap();
+    std::fs::create_dir_all(work.join("neighbour/region")).unwrap();
+
+    let world = open_readonly(&alias);
+    assert_eq!(vec!["mypack:a"], world.dimension_ids().unwrap());
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn player_idsは小文字のdatで終わる通常のファイルだけを返す() {
+    let work = temp_world("players");
+    write_level(&work, 5023, |_| {});
+    let players = work.join("players/data");
+    std::fs::create_dir_all(&players).unwrap();
+    let mut player = NbtCompound::new();
+    player.set_int("Health", 20);
+    let named = NamedTag::new("", player);
+    write_file(players.join("a.dat"), &named, &NbtWriteOptions::default()).unwrap();
+    write_file(players.join("x.DAT"), &named, &NbtWriteOptions::default()).unwrap();
+    std::fs::create_dir_all(players.join("dir.dat")).unwrap();
+
+    let world = open_readonly(&work);
+    assert_eq!(vec!["a"], world.player_ids().unwrap());
+    assert!(world.player("dir").unwrap().is_none());
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn リンク先の無いリンクは通常のファイルとみなさない() {
+    use std::os::unix::fs::symlink;
+
+    let work = temp_world("dangling");
+    write_level(&work, 5023, |_| {});
+    let players = work.join("players/data");
+    std::fs::create_dir_all(&players).unwrap();
+    let data = work.join("data/minecraft");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut player = NbtCompound::new();
+    player.set_int("Health", 20);
+    let named = NamedTag::new("", player);
+    write_file(players.join("a.dat"), &named, &NbtWriteOptions::default()).unwrap();
+    symlink(players.join("a.dat"), players.join("link.dat")).unwrap();
+    symlink(players.join("nowhere"), players.join("gone.dat")).unwrap();
+    symlink(&players, players.join("folder.dat")).unwrap();
+    symlink(data.join("nowhere"), data.join("gone.dat")).unwrap();
+
+    let world = open_readonly(&work);
+    assert_eq!(vec!["a", "link"], world.player_ids().unwrap());
+    assert_eq!(20, world.player("link").unwrap().unwrap().get_int("Health").unwrap());
+    assert!(world.player("gone").unwrap().is_none());
+    assert!(world.player("folder").unwrap().is_none());
+    assert!(world.data_file("gone").unwrap().is_none());
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+#[test]
+fn 閉じたワールドの呼び出しはinvalid_argument() {
+    let work = make_world("closed", &[(0, 0)]);
+    let mut world = open_writable(&work);
+    world.close().unwrap();
+
+    let codes = [
+        code_of(world.player_ids()),
+        code_of(world.player("a")),
+        code_of(world.dimension_ids()),
+        code_of(world.data_file("weather")),
+        code_of(world.dimension("overworld")),
+        code_of(world.save_level()),
+    ];
+
+    for code in codes {
+        assert_eq!(ErrorCode::InvalidArgument, code);
+    }
+
+    // 閉じた次元はワールドから取り直せるので、次元だけを閉じて確かめる
+    let mut world = open_writable(&work);
+    let dimension = world.dimension("overworld").unwrap().unwrap();
+    dimension.close().unwrap();
+    assert_eq!(ErrorCode::InvalidArgument, code_of(dimension.data_file("raids")));
+    assert_eq!(ErrorCode::InvalidArgument, code_of(dimension.chunk(0, 0)));
+    std::fs::remove_dir_all(&work).unwrap();
+}
+
+// ------------------------------------------------------------------
+// ビット幅と寛容な読み方
+// ------------------------------------------------------------------
+
+#[test]
+fn ビット幅が1から31の外ならinvalid_argument() {
+    let mut container = NbtCompound::new();
+    container.set("palette", string_list(&["minecraft:air"]));
+
+    let codes = [
+        code_of(BitStorage::create(0, 16)),
+        code_of(BitStorage::create(32, 16)),
+        code_of(BitStorage::from_longs(Vec::new(), 0, 16, false)),
+        code_of(BitStorage::from_longs(Vec::new(), 65, 16, false)),
+        code_of(BitStorage::from_longs(vec![0; 16], 32, 16, false)),
+        code_of(PalettedContainer::from_nbt(&container, 64, 0, false)),
+        code_of(PalettedContainer::from_nbt(&container, 64, 32, false)),
+        // filledはResultを返さないので、最初のsetでエラーになる
+        code_of(PalettedContainer::filled(text("minecraft:air"), 64, 0).set(0, text("minecraft:air"))),
+        code_of(PalettedContainer::filled(text("minecraft:air"), 64, 32).set(0, text("minecraft:air"))),
+    ];
+
+    for code in codes {
+        assert_eq!(ErrorCode::InvalidArgument, code);
+    }
+}
+
+#[test]
+fn 幅31を読み書きできる() {
+    let max = i32::MAX as u32;
+    let mut storage = BitStorage::create(31, 4).unwrap();
+    storage.set(0, max).unwrap();
+    storage.set(1, 1).unwrap();
+    storage.set(3, max - 1).unwrap();
+
+    let reread = BitStorage::from_longs(storage.to_longs(), 31, 4, false).unwrap();
+
+    let values: Vec<u32> = (0..4).map(|index| reread.get(index).unwrap()).collect();
+    assert_eq!(vec![max, 1, 0, max - 1], values);
+}
+
+#[test]
+fn 寛容モードは長さの合わないdataを本来の幅へ詰め直す() {
+    let mut storage = BitStorage::create(5, 4096).unwrap();
+    storage.set(7, 1).unwrap();
+    let mut nbt = NbtCompound::new();
+    nbt.set_long_array("data", storage.to_longs());
+    nbt.set("palette", string_list(&["minecraft:air", "minecraft:stone"]));
+
+    let mut container = PalettedContainer::from_nbt(&nbt, 4096, 4, true).unwrap();
+    assert_eq!(4, container.bits_per_entry());
+    assert_eq!(&text("minecraft:stone"), container.get(7).unwrap());
+    container.set(0, text("minecraft:stone")).unwrap();
+    let result = container.to_nbt().unwrap();
+
+    assert_eq!(256, result.get_long_array("data").unwrap().len());
+    let reread = PalettedContainer::from_nbt(&result, 4096, 4, false).unwrap();
+    assert_eq!(&text("minecraft:stone"), reread.get(0).unwrap());
+    assert_eq!(&text("minecraft:stone"), reread.get(7).unwrap());
+    assert_eq!(&text("minecraft:air"), reread.get(8).unwrap());
+}
+
+#[test]
+fn 寛容モードは添字がパレットに収まる幅を選ぶ() {
+    for (bits, index_one, expected) in [(4, 2, "minecraft:forest"), (3, 1, "minecraft:desert")] {
+        let mut storage = BitStorage::create(bits, 64).unwrap();
+        storage.set(1, index_one).unwrap();
+        let mut nbt = NbtCompound::new();
+        nbt.set_long_array("data", storage.to_longs());
+        nbt.set(
+            "palette",
+            string_list(&["minecraft:plains", "minecraft:desert", "minecraft:forest", "minecraft:swamp"]),
+        );
+
+        let container = PalettedContainer::from_nbt(&nbt, 64, 1, true).unwrap();
+
+        assert_eq!(2, container.bits_per_entry(), "{bits}");
+        assert_eq!(&text("minecraft:plains"), container.get(0).unwrap());
+        assert_eq!(&text(expected), container.get(1).unwrap());
+    }
+}
+
+#[test]
+fn 寛容モードで幅が1つに決まらなければmalformed_data() {
+    let mut nbt = NbtCompound::new();
+    nbt.set_long_array("data", vec![0; 4]);
+    nbt.set(
+        "palette",
+        string_list(&["minecraft:plains", "minecraft:desert", "minecraft:forest", "minecraft:swamp"]),
+    );
+
+    assert_eq!(ErrorCode::MalformedData, code_of(PalettedContainer::from_nbt(&nbt, 64, 1, true)));
+
+    // BitStorageだけで読むときは、長さに合う幅が3と4の2つあるので決まらない
+    assert_eq!(ErrorCode::MalformedData, code_of(BitStorage::from_longs(vec![0; 4], 2, 64, true)));
+
+    // 長さが指定の幅と合っていれば、その幅で読む
+    assert_eq!(4, BitStorage::from_longs(vec![0; 4], 4, 64, true).unwrap().bits_per_entry());
+}
+
+#[test]
+fn パレットの要素はタグの等値で比べる() {
+    let mut first = NbtList::with_element_type(TagType::Int);
+    first.push(NbtTag::Int(1)).unwrap();
+    let mut second = NbtList::with_element_type(TagType::Int);
+    second.push(NbtTag::Int(2)).unwrap();
+    let mut left = NbtCompound::new();
+    left.set_int_array("k", vec![1]);
+    let mut right = NbtCompound::new();
+    right.set_int_array("k", vec![2]);
+    let pairs = [
+        (NbtTag::List(first), NbtTag::List(second)),
+        (NbtTag::Float(0.0), NbtTag::Float(-0.0)),
+        (NbtTag::Compound(left), NbtTag::Compound(right)),
+    ];
+
+    for (before, after) in pairs {
+        let mut container = PalettedContainer::filled(before.clone(), 64, 1);
+        container.set(0, after.clone()).unwrap();
+
+        assert_eq!(2, container.palette().len());
+        assert_eq!(&after, container.get(0).unwrap());
+        assert_eq!(&before, container.get(1).unwrap());
+    }
+}
+
+// ------------------------------------------------------------------
+// 座標の限界
+// ------------------------------------------------------------------
+
+#[test]
+fn 長さと体積は32bitを超える() {
+    let box_ = Cuboid::of(i32::MIN, 0, 0, i32::MAX, 0, 0);
+
+    assert_eq!(4294967296_i64, box_.size_x());
+    assert_eq!(4294967296_i64, box_.volume().unwrap());
+}
+
+#[test]
+fn 体積が64bitに収まらなければinvalid_argument() {
+    let square = Cuboid::of(0, 0, 0, i32::MAX, i32::MAX, 0);
+    let too_large = Cuboid::of(0, i32::MIN, 0, i32::MAX, i32::MAX, 0);
+    let whole = Cuboid::of(i32::MIN, i32::MIN, i32::MIN, i32::MAX, i32::MAX, i32::MAX);
+
+    assert_eq!(4611686018427387904_i64, square.volume().unwrap());
+    assert_eq!(ErrorCode::InvalidArgument, code_of(too_large.volume()));
+    assert_eq!(ErrorCode::InvalidArgument, code_of(whole.volume()));
+}
+
+#[test]
+fn positionsは座標の上限で終わる() {
+    let box_ = Cuboid::of(i32::MAX - 1, i32::MAX, i32::MAX, i32::MAX, i32::MAX, i32::MAX);
+
+    // 終わらない場合に備えて打ち切る
+    let found: Vec<i32> = box_.positions().take(5).map(|position| position.x).collect();
+
+    assert_eq!(vec![i32::MAX - 1, i32::MAX], found);
+}

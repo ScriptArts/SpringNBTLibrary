@@ -255,6 +255,47 @@ public class WorldTests
             Assert.Null(BlockState.Parse("minecraft:stone").Property("facing"));
         }
 
+        [Theory]
+        [InlineData("")]
+        [InlineData("x[a=b,]")]
+        [InlineData("x[,]")]
+        [InlineData("x[a=b,,]")]
+        [InlineData("x[,a=b]")]
+        [InlineData("[]")]
+        [InlineData("[a=b]")]
+        [InlineData("minecraft:")]
+        [InlineData(":x")]
+        [InlineData("x:[a=b]")]
+        public void 空の指定や空の名前はINVALID_ARGUMENT(string text)
+        {
+            SpringNbtException error = Assert.Throws<SpringNbtException>(() => BlockState.Parse(text));
+            Assert.Equal(ErrorCode.InvalidArgument, error.Code);
+        }
+
+        [Theory]
+        [InlineData("x[]", "minecraft:x")]
+        [InlineData("x[ a = b\u3000]", "minecraft:x[a=b]")]
+        [InlineData("x[\u001Ca=\u2028b]", "minecraft:x[a=b]")]
+        [InlineData("x[a=b\u00A0]", "minecraft:x[a=b\u00A0]")]
+        [InlineData("x[a=\u0085b\uFEFF]", "minecraft:x[a=\u0085b\uFEFF]")]
+        public void 空白は決まった文字だけを取り除く(string text, string expected)
+        {
+            Assert.Equal(expected, BlockState.Parse(text).ToString());
+        }
+
+        [Fact]
+        public void プロパティはUTF16の順に並ぶ()
+        {
+            // U+1F600はサロゲートペアなので、UTF-16の順ではU+FFFFより前になる
+            BlockState state = BlockState.Parse("a[\uFFFF=2,\U0001F600=1]");
+            Assert.Equal("minecraft:a[\U0001F600=1,\uFFFF=2]", state.ToString());
+
+            NbtCompound current = (NbtCompound)state.ToNbtForDataVersion(5023);
+            Assert.Equal(new[] { "\U0001F600", "\uFFFF" }, current.GetCompound("properties").Keys.ToArray());
+            NbtCompound old = (NbtCompound)state.ToNbtForDataVersion(4903);
+            Assert.Equal(new[] { "\U0001F600", "\uFFFF" }, old.GetCompound("Properties").Keys.ToArray());
+        }
+
         [Fact]
         public void NBTとの相互変換でプロパティが保たれる()
         {
@@ -2779,7 +2820,7 @@ public class WorldTests
                     ["difficulty_settings"] = settings,
                 });
 
-                System.IO.Directory.CreateDirectory(Path.Combine(root, "dimensions", "minecraft", "overworld"));
+                System.IO.Directory.CreateDirectory(Path.Combine(root, "dimensions", "minecraft", "overworld", "region"));
                 System.IO.Directory.CreateDirectory(Path.Combine(root, "dimensions", "minecraft", "the_end"));
                 WriteDat(Path.Combine(root, "players", "data", "u.dat"), new Dictionary<string, NbtTag> { ["Health"] = new NbtInt(3) });
                 WriteDat(Path.Combine(root, "data", "minecraft", "weather.dat"), new Dictionary<string, NbtTag> { ["Value"] = new NbtInt(4) });

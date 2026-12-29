@@ -110,10 +110,7 @@ public final class BlockState {
         int bracket = text.indexOf('[');
 
         if (bracket < 0) {
-            if (text.isEmpty()) {
-                throw SpringNbtException.invalidArgument("ブロック名が空");
-            }
-
+            checkName(text);
             return new BlockState(text);
         }
 
@@ -121,7 +118,9 @@ public final class BlockState {
             throw SpringNbtException.invalidArgument("角括弧が閉じられていない: " + text);
         }
 
-        BlockState state = new BlockState(text.substring(0, bracket));
+        String name = text.substring(0, bracket);
+        checkName(name);
+        BlockState state = new BlockState(name);
         String body = text.substring(bracket + 1, text.length() - 1);
 
         if (body.isEmpty()) {
@@ -129,14 +128,15 @@ public final class BlockState {
         }
 
         // "key=value"をカンマ区切りで読む
-        for (String pair : body.split(",")) {
+        // 末尾の空の要素も残し、空の指定として弾く
+        for (String pair : body.split(",", -1)) {
             int equals = pair.indexOf('=');
 
             if (equals < 0) {
                 throw SpringNbtException.invalidArgument("プロパティに '=' が無い: " + pair);
             }
 
-            String key = pair.substring(0, equals).trim();
+            String key = trimWhitespace(pair.substring(0, equals));
 
             if (key.isEmpty()) {
                 throw SpringNbtException.invalidArgument("プロパティ名が空: " + pair);
@@ -147,7 +147,7 @@ public final class BlockState {
                 throw SpringNbtException.invalidArgument("プロパティ名が重複している: " + key);
             }
 
-            state.properties.put(key, pair.substring(equals + 1).trim());
+            state.properties.put(key, trimWhitespace(pair.substring(equals + 1)));
         }
 
         return state;
@@ -354,6 +354,52 @@ public final class BlockState {
 
         result.set("Properties", propertiesTag);
         return result;
+    }
+
+    /** 解析する文字列のブロック名で、名前空間とパスのどちらも空でないことを確かめる */
+    private static void checkName(String name) {
+        int colon = name.indexOf(':');
+
+        if (name.isEmpty() || colon == 0 || colon == name.length() - 1) {
+            throw SpringNbtException.invalidArgument("ブロック名が不正: '" + name + "'");
+        }
+    }
+
+    /** 前後の空白を取り除く */
+    private static String trimWhitespace(String value) {
+        int start = 0;
+        int end = value.length();
+
+        // 先頭の空白を飛ばす
+        while (start < end && isWhitespace(value.charAt(start))) {
+            start += 1;
+        }
+
+        // 末尾の空白を削る
+        while (end > start && isWhitespace(value.charAt(end - 1))) {
+            end -= 1;
+        }
+
+        return value.substring(start, end);
+    }
+
+    /**
+     * 空白とみなす文字か
+     * SNBTの解析と同じ表で、公開APIを増やさないためにここにも置く
+     */
+    private static boolean isWhitespace(char c) {
+        // U+0009〜U+000DとU+001C〜U+0020
+        if (c <= ' ') {
+            return (c >= '\t' && c <= '\r') || c >= '\u001C';
+        }
+
+        return c == '\u1680'
+                || (c >= '\u2000' && c <= '\u2006')
+                || (c >= '\u2008' && c <= '\u200A')
+                || c == '\u2028'
+                || c == '\u2029'
+                || c == '\u205F'
+                || c == '\u3000';
     }
 
     /** 名前空間が省略されていたら{@code minecraft:}を補う */

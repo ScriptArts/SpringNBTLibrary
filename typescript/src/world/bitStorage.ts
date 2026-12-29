@@ -12,6 +12,12 @@
 import { SpringNbtError } from "../errors.js";
 
 /**
+ * 扱えるビット幅の上限
+ * 32ビット幅の値は、C#やJavaのintに収まらない
+ */
+const MAX_BITS = 31;
+
+/**
  * 添字を64bit整数の配列へ詰めた表現
  * 公開の入口は1.16以降の**跨ぎなし**パッキング
  *
@@ -68,10 +74,7 @@ export class BitStorage {
    * @internal
    */
   static createWith(bitsPerEntry: number, entryCount: number, spanning: boolean): BitStorage {
-    if (bitsPerEntry < 1 || bitsPerEntry > 32) {
-      throw SpringNbtError.invalidArgument(`ビット幅が範囲外: ${bitsPerEntry}`);
-    }
-
+    BitStorage.checkBits(bitsPerEntry);
     return new BitStorage(
       new BigInt64Array(BitStorage.longCountWith(bitsPerEntry, entryCount, spanning)),
       bitsPerEntry,
@@ -85,6 +88,8 @@ export class BitStorage {
    *
    * @param lenient trueなら、配列長が期待値と違う場合に配列長からビット幅を逆算して読む
    * 第三者ツールが書いたデータの救済用
+   * @throws SpringNbtError ビット幅が1〜31の外の場合（INVALID_ARGUMENT）、
+   * 配列長が期待値と一致しない場合と、`lenient`でも幅が1つに決まらない場合（MALFORMED_DATA）
    */
   static fromLongs(
     data: BigInt64Array,
@@ -107,6 +112,7 @@ export class BitStorage {
     lenient: boolean,
     spanning: boolean,
   ): BitStorage {
+    BitStorage.checkBits(bitsPerEntry);
     const expected = BitStorage.longCountWith(bitsPerEntry, entryCount, spanning);
 
     if (data.length === expected) {
@@ -120,16 +126,48 @@ export class BitStorage {
     }
 
     // 配列長からビット幅を逆算する
-    // 合致する幅が無ければ諦める
-    for (let candidate = 1; candidate <= 32; candidate++) {
-      if (BitStorage.longCountWith(candidate, entryCount, spanning) === data.length) {
-        return new BitStorage(data, candidate, entryCount, spanning);
+    // 合う幅が2つ以上あると値を取り違えうるので、1つに決まるときだけ読む
+    const widths = BitStorage.widthsForLength(data.length, entryCount, spanning);
+
+    if (widths.length !== 1) {
+      throw SpringNbtError.malformed(
+        `dataの長さ${data.length}に合うビット幅が1つに決まらない` +
+          `（候補${widths.length}個、エントリ数${entryCount}）`,
+      );
+    }
+
+    return new BitStorage(data, widths[0], entryCount, spanning);
+  }
+
+  /**
+   * 64bit値の個数が`length`になるビット幅を小さい順に返す
+   *
+   * @internal
+   */
+  static widthsForLength(length: number, entryCount: number, spanning: boolean): number[] {
+    const widths: number[] = [];
+
+    // 扱える幅をすべて調べる
+    for (let bits = 1; bits <= MAX_BITS; bits++) {
+      // 長さが合う幅だけを集める
+      if (BitStorage.longCountWith(bits, entryCount, spanning) === length) {
+        widths.push(bits);
       }
     }
 
-    throw SpringNbtError.malformed(
-      `data の長さ ${data.length} long に合うビット幅が無い（エントリ数 ${entryCount}）`,
-    );
+    return widths;
+  }
+
+  /**
+   * ビット幅が扱える範囲にあるか確かめる
+   *
+   * @internal
+   */
+  static checkBits(bitsPerEntry: number): void {
+    // 範囲外の幅では添字を詰められない
+    if (!Number.isInteger(bitsPerEntry) || bitsPerEntry < 1 || bitsPerEntry > MAX_BITS) {
+      throw SpringNbtError.invalidArgument(`ビット幅が範囲外: ${bitsPerEntry}`);
+    }
   }
 
   /** 必要な64bit値の個数を求める */
@@ -187,7 +225,8 @@ export class BitStorage {
   set(index: number, value: number): void {
     this.#checkIndex(index);
 
-    const limit = 1 << this.#bitsPerEntry;
+    // 幅31では`1 << 31`が負になるので、べき乗で求める
+    const limit = 2 ** this.#bitsPerEntry;
 
     if (value < 0 || value >= limit) {
       throw SpringNbtError.invalidArgument(
@@ -233,6 +272,15 @@ export class BitStorage {
    */
   toLongs(): BigInt64Array {
     return this.#data;
+  }
+
+  /**
+   * 配列を複製した、同じ中身の記憶域を返す
+   *
+   * @internal
+   */
+  copy(): BitStorage {
+    return new BitStorage(this.#data.slice(), this.#bitsPerEntry, this.#entryCount, this.#spanning);
   }
 
   /** 別のビット幅へ詰め直した新しい記憶域を返す */

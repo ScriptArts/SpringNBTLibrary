@@ -3,6 +3,23 @@
  */
 
 import { ChunkPos } from "../anvil/index.js";
+import { SpringNbtError } from "../errors.js";
+
+/** 64bit符号付き整数の最大値 */
+const INT64_MAX = 9223372036854775807n;
+
+/**
+ * 座標がi32に収まる整数か確かめる
+ *
+ * @internal
+ */
+export function checkCoordinates(x: number, y: number, z: number): void {
+  // i32へ直して値が変わるのは、小数、非数、範囲外の値
+  // そのまま計算すると、別のブロックを指してしまう
+  if ((x | 0) !== x || (y | 0) !== y || (z | 0) !== z) {
+    throw SpringNbtError.invalidArgument(`座標はi32に収まる整数でなければならない: (${x}, ${y}, ${z})`);
+  }
+}
 
 /** ブロックの絶対座標 */
 export class BlockPos {
@@ -10,7 +27,9 @@ export class BlockPos {
     readonly x: number,
     readonly y: number,
     readonly z: number,
-  ) {}
+  ) {
+    checkCoordinates(x, y, z);
+  }
 
   /**
    * この座標を含むチャンクの座標
@@ -32,6 +51,7 @@ export class BlockPos {
 
   /** 各軸へずらした座標を返す */
   offset(dx: number, dy: number, dz: number): BlockPos {
+    checkCoordinates(dx, dy, dz);
     return new BlockPos(this.x + dx, this.y + dy, this.z + dz);
   }
 
@@ -98,13 +118,25 @@ export class Cuboid {
     return this.maxZ - this.minZ + 1;
   }
 
-  /** 含まれるブロックの個数 */
+  /**
+   * 含まれるブロックの個数
+   *
+   * @throws SpringNbtError 個数が64bit整数に収まらない場合（INVALID_ARGUMENT）
+   */
   get volume(): number {
-    return this.sizeX * this.sizeY * this.sizeZ;
+    const exact = BigInt(this.sizeX) * BigInt(this.sizeY) * BigInt(this.sizeZ);
+
+    // ほかの言語の64bit整数に合わせる
+    if (exact > INT64_MAX) {
+      throw SpringNbtError.invalidArgument(`体積が64bit整数に収まらない: ${exact}`);
+    }
+
+    return Number(exact);
   }
 
   /** その座標が範囲に含まれるか */
   contains(x: number, y: number, z: number): boolean {
+    checkCoordinates(x, y, z);
     return (
       x >= this.minX &&
       x <= this.maxX &&

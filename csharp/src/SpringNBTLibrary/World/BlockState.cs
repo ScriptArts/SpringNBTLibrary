@@ -90,11 +90,7 @@ public sealed class BlockState : IEquatable<BlockState>
         // 角括弧が無ければプロパティ無しのブロック名
         if (bracket < 0)
         {
-            if (text.Length == 0)
-            {
-                throw SpringNbtException.InvalidArgument("ブロック名が空");
-            }
-
+            CheckName(text);
             return new BlockState(text);
         }
 
@@ -104,6 +100,7 @@ public sealed class BlockState : IEquatable<BlockState>
         }
 
         string name = text.Substring(0, bracket);
+        CheckName(name);
         string body = text.Substring(bracket + 1, text.Length - bracket - 2);
         BlockState state = new BlockState(name);
 
@@ -122,8 +119,8 @@ public sealed class BlockState : IEquatable<BlockState>
                 throw SpringNbtException.InvalidArgument($"プロパティに '=' が無い: {pair}");
             }
 
-            string key = pair.Substring(0, equals).Trim();
-            string value = pair.Substring(equals + 1).Trim();
+            string key = SnbtParser.TrimWhitespace(pair.Substring(0, equals));
+            string value = SnbtParser.TrimWhitespace(pair.Substring(equals + 1));
 
             if (key.Length == 0)
             {
@@ -364,6 +361,17 @@ public sealed class BlockState : IEquatable<BlockState>
 
         result.Set("Properties", propertiesTag);
         return result;
+    }
+
+    /// <summary>解析する文字列のブロック名で、名前空間とパスのどちらも空でないことを確かめる</summary>
+    private static void CheckName(string name)
+    {
+        int colon = name.IndexOf(':', StringComparison.Ordinal);
+
+        if (name.Length == 0 || colon == 0 || colon == name.Length - 1)
+        {
+            throw SpringNbtException.InvalidArgument($"ブロック名が不正: '{name}'");
+        }
     }
 
     /// <summary>名前空間が省略されていたら<c>minecraft:</c>を補う</summary>

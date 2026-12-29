@@ -117,6 +117,19 @@ public sealed class Chunk
     /// </summary>
     private ChunkFormat? format;
 
+    /// <summary>このチャンク自身への操作で立つ変更の印</summary>
+    private bool modified;
+
+    /// <summary>
+    /// 次元がこのチャンクを読んだ位置
+    /// 次元を通さずに作ったチャンクはnull
+    /// </summary>
+    internal (int X, int Z)? ReadPosition { get; private set; }
+
+    /// <summary>次元が読んだときのxPosとzPos
+    /// 読んだあとに書き換えられたかを調べるのに使う</summary>
+    private (int X, int Z)? readCoordinates;
+
     private Chunk(NbtCompound root)
     {
         this.root = root;
@@ -298,13 +311,32 @@ public sealed class Chunk
     /// <remarks>
     /// <para>
     /// ブロックやバイオームを書き換えると立つ
+    /// セクションのコンテナを直接書き換えた場合も立つ
     /// <see cref="Dimension.Flush"/>はこれが立っているチャンクだけを書き戻す
     /// </para>
     /// <para>
     /// <see cref="Raw"/>を直接いじった場合は立たないので、自分でtrueにすること
     /// </para>
     /// </remarks>
-    public bool IsModified { get; set; }
+    public bool IsModified
+    {
+        // コンテナを直接書き換えた場合は、コンテナの側に印がある
+        get => modified || sections.Values.Any(section => section.IsModified);
+        set
+        {
+            modified = value;
+
+            // 下ろすときは、コンテナの印もあわせて下ろす
+            if (!value)
+            {
+                // すべてのセクションの印を下ろす
+                foreach (ChunkSection section in sections.Values)
+                {
+                    section.ClearModified();
+                }
+            }
+        }
+    }
 
     /// <summary>存在するセクションのY位置
     /// 昇順</summary>
@@ -511,12 +543,20 @@ public sealed class Chunk
     /// <summary>
     /// NBTへ書き戻す
     /// 全セクションを読んだときの世代の形式で、読んだときの並びのまま書き戻し、他のキーはそのまま残す
+    /// 戻り値は元のNBTと何も共有しない複製
     /// </summary>
     /// <exception cref="SpringNbtException">
     /// DataVersionが扱える形式より古く、かつ
     /// <see cref="ChunkWriteOptions.AllowForeignDataVersion"/>がfalseの場合
     /// </exception>
-    public NbtCompound ToNbt(ChunkWriteOptions? options = null)
+    public NbtCompound ToNbt(ChunkWriteOptions? options = null) =>
+        (NbtCompound)BuildNbt(options).Copy();
+
+    /// <summary>
+    /// セクションを元のNBTへ書き戻し、そのNBTを返す
+    /// 次元の書き戻しは、複製を作らずにこれを使う
+    /// </summary>
+    internal NbtCompound BuildNbt(ChunkWriteOptions? options)
     {
         ChunkWriteOptions effective;
         // 省略されたら既定のオプションで書く
@@ -558,7 +598,7 @@ public sealed class Chunk
         // 読んだときの並びで書き出す
         foreach (int sectionY in readOrder)
         {
-            sectionList.Add(sections[sectionY].ToNbt());
+            sectionList.Add(sections[sectionY].BuildNbt());
         }
 
         Body().Set(format.SectionsKey, sectionList);
@@ -569,6 +609,49 @@ public sealed class Chunk
     /// チャンクの本体
     /// 1.17までの形式では<c>Level</c>の中、1.18以降はルート
     /// </summary>
+    /// <summary>次元が読んだ位置を覚える</summary>
+    internal void MarkRead(int chunkX, int chunkZ)
+    {
+        ReadPosition = (chunkX, chunkZ);
+        readCoordinates = StoredCoordinates();
+    }
+
+    /// <summary>
+    /// 次元がこのチャンクを書き戻す位置
+    /// 読んだあとにxPosとzPosを書き換えていないチャンクは読んだ位置、ほかはxPosとzPosの位置
+    /// </summary>
+    internal (int X, int Z) SaveTarget()
+    {
+        // xPosやzPosが位置と食い違うチャンクで、ほかのチャンクを上書きしないようにする
+        if (ReadPosition is not null && StoredCoordinates() == readCoordinates)
+        {
+            return ReadPosition.Value;
+        }
+
+        return (X, Z);
+    }
+
+    /// <summary>xPosとzPos
+    /// どちらかが無いか、Intでなければnull</summary>
+    private (int X, int Z)? StoredCoordinates()
+    {
+        NbtCompound body = root;
+
+        // 1.17までの形式は、本体がLevelの中にある
+        if (root.Opt("Level") is NbtCompound level)
+        {
+            body = level;
+        }
+
+        // 型の違う値は読み込みを失敗させないように無いものとする
+        if (body.Opt("xPos") is NbtInt x && body.Opt("zPos") is NbtInt z)
+        {
+            return (x.Value, z.Value);
+        }
+
+        return null;
+    }
+
     private NbtCompound Body()
     {
         NbtCompound? level = root.OptCompound("Level");
@@ -730,8 +813,9 @@ public sealed class Chunk
     /// </summary>
     /// <remarks>
     /// <para>
-    /// 置き換えによって不整合になる付随データ（<c>block_entities</c> /
+    /// 別の種類のブロックへ置き換えると不整合になる付随データ（<c>block_entities</c> /
     /// <c>block_ticks</c> / <c>fluid_ticks</c>のうち、その座標を指すもの）は同時に取り除く
+    /// 同じ種類でプロパティだけを変えた場合は残す
     /// 1.17までの形式では、<c>Level</c>の中の<c>TileEntities</c> / <c>TileTicks</c> / <c>LiquidTicks</c>から取り除く
     /// 残すとブロックと中身が食い違い、Minecraft側で予期しない挙動になるため
     /// </para>
@@ -772,11 +856,26 @@ public sealed class Chunk
             return;
         }
 
+        // 同じ種類のブロックなら、中身やティックの予約はそのまま有効
+        List<(NbtList List, int Position)> removals = new List<(NbtList List, int Position)>();
+
+        // 途中で失敗してチャンクが半端に変わらないよう、取り除く要素はブロックを置く前に調べる
+        if (current is null || current.Name != state.Name)
+        {
+            removals = FindBlockData(chunkFormat, x, y, z);
+        }
+
         // 書き戻すときに読んだときと同じ形式になるよう、世代ごとに決めたDataVersionで読み書きする
         NbtTag entry = PaletteEntryFor(section.BlockStates!, state, chunkFormat.PaletteDataVersion);
         section.BlockStates!.Set(BlockIndex(x, y, z), entry);
-        RemoveBlockData(chunkFormat, x, y, z);
-        IsModified = true;
+
+        // 後ろの位置から並んでいるので、削除しても残りの位置はずれない
+        foreach ((NbtList list, int position) in removals)
+        {
+            list.RemoveAt(position);
+        }
+
+        modified = true;
     }
 
     /// <summary>
@@ -802,15 +901,16 @@ public sealed class Chunk
     }
 
     /// <summary>
-    /// その座標を指す付随データを取り除く
+    /// その座標を指す付随データの、リストと位置の組を返す
     /// </summary>
     /// <remarks>
     /// <c>block_entities</c> / <c>block_ticks</c> / <c>fluid_ticks</c>の要素は
     /// いずれも<c>x</c> <c>y</c> <c>z</c>を**絶対座標**で持つ
     /// 1.17までの形式の<c>TileEntities</c> / <c>TileTicks</c> / <c>LiquidTicks</c>も同じ
     /// </remarks>
-    private void RemoveBlockData(ChunkFormat chunkFormat, int x, int y, int z)
+    private List<(NbtList List, int Position)> FindBlockData(ChunkFormat chunkFormat, int x, int y, int z)
     {
+        List<(NbtList List, int Position)> found = new List<(NbtList List, int Position)>();
         int absoluteX = (X * 16) + x;
         int absoluteZ = (Z * 16) + z;
         NbtCompound body = Body();
@@ -825,33 +925,27 @@ public sealed class Chunk
                 continue;
             }
 
-            // 後ろから削ると、削除しても残りの添字がずれない
+            // 後ろから順に集める
             for (int position = list.Count - 1; position >= 0; position--)
             {
-                // 座標を持つ要素のうち、指定の位置を指すものだけを取り除く
+                // 座標を持つ要素のうち、指定の位置を指すものだけが対象
                 if (list[position] is NbtCompound entry
                     && MatchesPosition(entry, absoluteX, y, absoluteZ))
                 {
-                    list.RemoveAt(position);
+                    found.Add((list, position));
                 }
             }
         }
+
+        return found;
     }
 
     /// <summary>付随データの要素が、指定の絶対座標を指しているか</summary>
     private static bool MatchesPosition(NbtCompound entry, int x, int y, int z)
     {
-        int? entryX = entry.OptInt("x");
-        int? entryY = entry.OptInt("y");
-        int? entryZ = entry.OptInt("z");
-
-        // 座標を持たない要素は、対象かどうか判断できないので触らない
-        if (entryX is null || entryY is null || entryZ is null)
-        {
-            return false;
-        }
-
-        return entryX.Value == x && entryY.Value == y && entryZ.Value == z;
+        // 座標がそろっていないか、Intでない要素は、対象かどうか判断できないので触らない
+        return entry.Opt("x") is NbtInt entryX && entry.Opt("y") is NbtInt entryY && entry.Opt("z") is NbtInt entryZ
+            && entryX.Value == x && entryY.Value == y && entryZ.Value == z;
     }
 
     /// <summary>

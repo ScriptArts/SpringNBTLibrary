@@ -132,8 +132,15 @@ public sealed class MinecraftWorld : IDisposable
         {
             using FileStream stream = new FileStream(
                 lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+
+            // LinuxのFileShare.Noneはflockになり、MinecraftのPOSIXのレコードロックと干渉しないので、レコードロックも試す
+            if (OperatingSystem.IsLinux())
+            {
+                stream.Lock(0, long.MaxValue);
+                stream.Unlock(0, long.MaxValue);
+            }
         }
-        catch (IOException error)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             throw new SpringNbtException(
                 ErrorCode.Io,
@@ -156,7 +163,8 @@ public sealed class MinecraftWorld : IDisposable
         EnsureOpen();
         string path = layout.DataFilePath(Directory, name);
 
-        if (!File.Exists(path))
+        // 通常のファイルでなければ、無いものとする
+        if (!WorldLayout.IsRegularFile(path))
         {
             return null;
         }
@@ -189,7 +197,8 @@ public sealed class MinecraftWorld : IDisposable
 
         string normalized = NormalizeDimensionId(dimensionId);
 
-        if (dimensions.TryGetValue(normalized, out Dimension? cached))
+        // 閉じられた次元は使えないので、開き直す
+        if (dimensions.TryGetValue(normalized, out Dimension? cached) && !cached.IsClosed)
         {
             return cached;
         }
@@ -212,27 +221,35 @@ public sealed class MinecraftWorld : IDisposable
         EnsureOpen();
         string directory = layout.PlayerDirectory(Directory);
 
+        List<string> found = new List<string>();
+
         // プレイヤーのフォルダが無ければプレイヤーは1人もいない
         if (!System.IO.Directory.Exists(directory))
         {
-            yield break;
+            return found;
         }
 
-        List<string> found = new List<string>();
-
-        // <uuid>.datの名前部分がUUIDにあたる
-        foreach (string path in System.IO.Directory.EnumerateFiles(directory, "*.dat"))
+        try
         {
-            found.Add(Path.GetFileNameWithoutExtension(path));
+            // <uuid>.datの名前部分がUUIDにあたる
+            foreach (string path in System.IO.Directory.EnumerateFiles(directory))
+            {
+                string name = Path.GetFileName(path);
+
+                // 拡張子は小文字の.datだけを対象にする
+                if (name.EndsWith(".dat", StringComparison.Ordinal) && WorldLayout.IsRegularFile(path))
+                {
+                    found.Add(name.Substring(0, name.Length - 4));
+                }
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            throw new SpringNbtException(ErrorCode.Io, $"プレイヤーのフォルダを走査できない: {directory}", error);
         }
 
         found.Sort(StringComparer.Ordinal);
-
-        // 並べ替えたものを1件ずつ返す
-        foreach (string id in found)
-        {
-            yield return id;
-        }
+        return found;
     }
 
     /// <summary>プレイヤーデータを読む
@@ -244,7 +261,8 @@ public sealed class MinecraftWorld : IDisposable
 
         string path = Path.Combine(layout.PlayerDirectory(Directory), uuid + ".dat");
 
-        if (!File.Exists(path))
+        // 通常のファイルでなければ、無いものとする
+        if (!WorldLayout.IsRegularFile(path))
         {
             return null;
         }

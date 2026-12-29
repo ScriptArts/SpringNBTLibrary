@@ -45,7 +45,7 @@ const BIOMES_STATUS: &str = "biomes";
 
 /// 付随データの要素が、指定の絶対座標を指しているか
 fn matches_position(entry: &NbtCompound, x: i32, y: i32, z: i32) -> bool {
-    // 座標を持たない要素は、対象かどうか判断できないので触らない
+    // 座標がそろっていないか、Intでない要素は、対象かどうか判断できないので触らない
     let entry_x = match entry.opt_int("x") {
         Ok(Some(value)) => value,
         _ => return false,
@@ -327,8 +327,22 @@ impl ChunkSection {
         Ok(section)
     }
 
+    /// 持っているコンテナのどれかが書き換えられたか
+    pub(crate) fn is_modified(&self) -> bool {
+        self.block_states.iter().chain(self.biomes.iter()).any(PalettedContainer::is_modified)
+    }
+
+    /// コンテナの変更の印を下ろす
+    pub(crate) fn clear_modified(&mut self) {
+        // 持っているコンテナだけが印を持つ
+        for container in self.block_states.iter_mut().chain(self.biomes.iter_mut()) {
+            container.clear_modified();
+        }
+    }
+
     /// NBTへ書き戻す
     /// 解釈していないキーはそのまま残る
+    /// 戻り値は元のNBTと何も共有しない複製
     pub fn to_nbt(&self) -> Result<NbtCompound> {
         let mut result = self.raw.clone();
 
@@ -488,6 +502,9 @@ pub struct Chunk {
     /// チャンクの形式の世代を選ぶのに使ったDataVersion
     /// 読み込みのオプションで指定していればその値、指定が無ければチャンク自身のDataVersion
     format_data_version: i32,
+    /// 次元がこのチャンクを読んだ位置
+    /// 次元を通さずに作ったチャンクは`None`
+    pub(crate) read_position: Option<(i32, i32)>,
 }
 
 impl Chunk {
@@ -623,17 +640,27 @@ impl Chunk {
     /// このチャンクに変更が加わったか
     ///
     /// ブロックやバイオームを書き換えると立つ
+    /// セクションのコンテナを直接書き換えた場合も立つ
     /// [`Dimension::flush`](crate::world::Dimension::flush)は
     /// これが立っているチャンクだけを書き戻す
     ///
     /// [`Chunk::raw`]を直接いじった場合は立たないので、自分で[`Chunk::set_is_modified`]を呼ぶこと
     pub fn is_modified(&self) -> bool {
-        self.modified
+        // コンテナを直接書き換えた場合は、コンテナの側に印がある
+        self.modified || self.sections.values().any(ChunkSection::is_modified)
     }
 
     /// 変更の印を付け外しする
     pub fn set_is_modified(&mut self, value: bool) {
         self.modified = value;
+
+        // 下ろすときは、コンテナの印もあわせて下ろす
+        if !value {
+            // すべてのセクションの印を下ろす
+            for section in self.sections.values_mut() {
+                section.clear_modified();
+            }
+        }
     }
 
     /// 存在するセクションのY位置
@@ -676,6 +703,7 @@ impl Chunk {
             modified: false,
             format: None,
             format_data_version: 0,
+            read_position: None,
         };
         chunk.check_data_version(options)?;
         let data_version = chunk.own_data_version()?;
@@ -818,6 +846,7 @@ impl Chunk {
 
     /// NBTへ書き戻す
     /// 全セクションを読んだときの世代の形式で、読んだときの並びのまま書き戻し、他のキーはそのまま残す
+    /// 戻り値は元のNBTと何も共有しない複製
     pub fn to_nbt(&self, options: &ChunkWriteOptions) -> Result<NbtCompound> {
         let version = self.own_data_version()?;
         let supported = match version {
@@ -967,8 +996,9 @@ impl Chunk {
     ///
     /// `&BlockState`のほか、`"minecraft:oak_stairs[facing=north]"`の形の文字列でも指定できる
     ///
-    /// 置き換えによって不整合になる付随データ（`block_entities` /
+    /// 別の種類のブロックへ置き換えると不整合になる付随データ（`block_entities` /
     /// `block_ticks` / `fluid_ticks`のうち、その座標を指すもの）は同時に取り除く
+    /// 同じ種類でプロパティだけを変えた場合は残す
     /// 1.17までの形式では、`Level`の中の`TileEntities` / `TileTicks` / `LiquidTicks`から取り除く
     /// パレットには、チャンクを読んだときの世代の形式で入れる
     ///
@@ -987,84 +1017,100 @@ impl Chunk {
 
         // 同じ状態を置き直すだけなら、付随データを触る理由がない
         // プロパティの並び順に左右されないよう、NBTではなくBlockStateとして比べる
-        if let Some(current) = self.get_block(x, y, z)? {
-            if &current == state {
-                return Ok(());
-            }
+        let current = self.get_block(x, y, z)?;
+
+        if current.as_ref() == Some(state) {
+            return Ok(());
         }
 
-        let section = match self.sections.get_mut(&section_y) {
-            Some(section) if section.has_block_states() => section,
-            _ => {
-                return Err(Error::new(
-                    ErrorCode::InvalidArgument,
-                    format!(
-                        "Y={y} を含むセクション（Y={section_y}）が無いか、ブロックを持たない。\
-                         本ライブラリはセクションを新規生成しない"
-                    ),
-                ))
-            }
+        // セクションが無ければ、付随データを調べる前にエラーにする
+        if !matches!(self.sections.get(&section_y), Some(section) if section.has_block_states()) {
+            return Err(Error::new(
+                ErrorCode::InvalidArgument,
+                format!(
+                    "Y={y} を含むセクション（Y={section_y}）が無いか、ブロックを持たない。\
+                     本ライブラリはセクションを新規生成しない"
+                ),
+            ));
+        }
+
+        // 同じ種類のブロックなら、中身やティックの予約はそのまま有効
+        // 途中で失敗してチャンクが半端に変わらないよう、取り除いたあとのリストはブロックを置く前に作る
+        let replaced = match &current {
+            Some(current) => current.name() != state.name(),
+            None => true,
+        };
+        let filtered = if replaced {
+            self.without_block_data(format, x, y, z)?
+        } else {
+            Vec::new()
         };
 
         // 書き戻すときに読んだときと同じ形式になるよう、世代ごとに決めたDataVersionで読み書きする
-        let container = section.block_states_mut().unwrap();
-        let entry = palette_entry_for(container, state, format.palette_data_version)?;
-        container.set(index, entry)?;
+        if let Some(container) = self.sections.get_mut(&section_y).and_then(ChunkSection::block_states_mut) {
+            let entry = palette_entry_for(container, state, format.palette_data_version)?;
+            container.set(index, entry)?;
+        }
 
-        self.remove_block_data(format, x, y, z)?;
+        // 要素が減ったリストだけを書き戻す
+        for (key, list) in filtered {
+            body_mut(&mut self.raw)?.set(key, NbtTag::List(list));
+        }
+
         self.modified = true;
         Ok(())
     }
 
-    /// その座標を指す付随データを取り除く
+    /// その座標を指す付随データを除いたリストを、キーと組にして返す
+    /// 要素が減らないリストは返さない
     ///
     /// `block_entities` / `block_ticks` / `fluid_ticks`の要素は
     /// いずれも`x` `y` `z`を**絶対座標**で持つ
     /// 1.17までの形式の`TileEntities` / `TileTicks` / `LiquidTicks`も同じ
-    fn remove_block_data(&mut self, format: &ChunkFormat, x: i32, y: i32, z: i32) -> Result<()> {
+    fn without_block_data(
+        &self,
+        format: &ChunkFormat,
+        x: i32,
+        y: i32,
+        z: i32,
+    ) -> Result<Vec<(&'static str, NbtList)>> {
         let absolute_x = (self.x()? * 16) + x;
         let absolute_z = (self.z()? * 16) + z;
+        let mut result = Vec::new();
 
         // 3つのリストは形が同じなので、まとめて同じ処理をかける
         for key in format.block_data_keys {
-            let filtered = match self.body()?.opt_list(key)? {
-                Some(list) if !list.is_empty() => {
-                    // 全要素を消しても要素型が変わらないよう、元の型で作り直す
-                    let mut kept = NbtList::with_element_type(list.element_type());
-
-                    // 座標を持つ要素のうち、指定の位置を指すものだけを取り除く
-                    for entry in list.iter() {
-                        let keep = match entry {
-                            NbtTag::Compound(compound) => {
-                                !matches_position(compound, absolute_x, y, absolute_z)
-                            }
-                            // 座標を持たない要素は、対象か判断できないので触らない
-                            _ => true,
-                        };
-
-                        // 残す要素だけを新しいリストへ積む
-                        if keep {
-                            kept.push(entry.clone())?;
-                        }
-                    }
-
-                    // 何も減っていないなら書き戻す必要がない
-                    if kept.len() == list.len() {
-                        None
-                    } else {
-                        Some(kept)
-                    }
-                }
-                _ => None,
+            let list = match self.body()?.opt_list(key)? {
+                Some(list) if !list.is_empty() => list,
+                _ => continue,
             };
 
-            // 減ったときだけ書き戻す
-            if let Some(kept) = filtered {
-                body_mut(&mut self.raw)?.set(key, NbtTag::List(kept));
+            // 全要素を消しても要素型が変わらないよう、元の型で作り直す
+            let mut kept = NbtList::with_element_type(list.element_type());
+
+            // 座標を持つ要素のうち、指定の位置を指すものだけを取り除く
+            for entry in list.iter() {
+                let keep = match entry {
+                    NbtTag::Compound(compound) => {
+                        !matches_position(compound, absolute_x, y, absolute_z)
+                    }
+                    // 座標を持たない要素は、対象か判断できないので触らない
+                    _ => true,
+                };
+
+                // 残す要素だけを新しいリストへ積む
+                if keep {
+                    kept.push(entry.clone())?;
+                }
+            }
+
+            // 何も減っていないなら書き戻す必要がない
+            if kept.len() != list.len() {
+                result.push((key, kept));
             }
         }
 
-        Ok(())
+        Ok(result)
     }
 
     /// バイオームを取得する

@@ -3,6 +3,7 @@
 use std::fmt;
 
 use crate::anvil::ChunkPos;
+use crate::error::{Error, ErrorCode, Result};
 
 /// ブロックの絶対座標
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -92,23 +93,30 @@ impl Cuboid {
     }
 
     /// X方向の長さ
-    pub fn size_x(&self) -> i32 {
-        self.max_x - self.min_x + 1
+    pub fn size_x(&self) -> i64 {
+        i64::from(self.max_x) - i64::from(self.min_x) + 1
     }
 
     /// Y方向の長さ
-    pub fn size_y(&self) -> i32 {
-        self.max_y - self.min_y + 1
+    pub fn size_y(&self) -> i64 {
+        i64::from(self.max_y) - i64::from(self.min_y) + 1
     }
 
     /// Z方向の長さ
-    pub fn size_z(&self) -> i32 {
-        self.max_z - self.min_z + 1
+    pub fn size_z(&self) -> i64 {
+        i64::from(self.max_z) - i64::from(self.min_z) + 1
     }
 
     /// 含まれるブロックの個数
-    pub fn volume(&self) -> i64 {
-        self.size_x() as i64 * self.size_y() as i64 * self.size_z() as i64
+    ///
+    /// 個数が64bit整数に収まらなければ[`ErrorCode::InvalidArgument`]を返す
+    pub fn volume(&self) -> Result<i64> {
+        self.size_x()
+            .checked_mul(self.size_y())
+            .and_then(|area| area.checked_mul(self.size_z()))
+            .ok_or_else(|| {
+                Error::new(ErrorCode::InvalidArgument, format!("体積が64bit整数に収まらない: {self}"))
+            })
     }
 
     /// その座標が範囲に含まれるか

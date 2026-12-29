@@ -9,9 +9,9 @@
 from __future__ import annotations
 
 import os
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
-from ..errors import SpringNbtError
+from ..errors import ErrorCode, SpringNbtError
 from ..nbt import NbtCompound
 from ._chunk_format import OLDEST_FORMAT_DATA_VERSION
 
@@ -26,6 +26,10 @@ _L1_STANDARD_DIMENSIONS = (
     ("minecraft:the_end", "DIM1"),
 )
 
+#: 次元のフォルダの中身にあたるフォルダ
+#: どれかを直接持つフォルダを次元とする
+_DIMENSION_CONTENTS = ("region", "entities", "poi", "data")
+
 #: L1の``Difficulty``の数値と名前
 _L1_DIFFICULTIES = ("peaceful", "easy", "normal", "hard")
 
@@ -38,6 +42,66 @@ def _is_l1_standard(dimension_id: str) -> bool:
             return True
 
     return False
+
+
+def _leads_up(target: str, chain: Sequence[str]) -> bool:
+    """targetがchainのどれかと同じか、その上の階層か"""
+    # 区切りで終わらせて、名前の前半が同じだけのフォルダと区別する
+    prefix = os.path.join(target, "")
+
+    for passed in chain:
+        # 通ってきたフォルダか、その上の階層なら真
+        if passed == target or passed.startswith(prefix):
+            return True
+
+    return False
+
+
+def _holds_dimension(directory: str) -> bool:
+    """次元の中身にあたるフォルダを直接持つか"""
+    for name in _DIMENSION_CONTENTS:
+        # 1つでもあれば次元
+        if os.path.isdir(os.path.join(directory, name)):
+            return True
+
+    return False
+
+
+def _child_directories(directory: str) -> List[str]:
+    """直下のフォルダの名前を返す"""
+    try:
+        names = os.listdir(directory)
+    except OSError as error:
+        raise SpringNbtError(ErrorCode.IO, "dimensionsを走査できない: %s" % directory) from error
+
+    return [name for name in names if os.path.isdir(os.path.join(directory, name))]
+
+
+def _collect_dimensions(directory: str, prefix: str, chain: Sequence[str],
+                        found: List[str]) -> None:
+    """directoryの下をたどり、次元のパスをfoundへ足す
+
+    ``chain``は、ワールドのフォルダと、ここまでに通ってきたフォルダの実体のパス
+    """
+    for name in _child_directories(directory):
+        # 次元の中身のフォルダへは降りない
+        if name in _DIMENSION_CONTENTS:
+            continue
+
+        child = os.path.join(directory, name)
+        real = os.path.realpath(child)
+
+        # 上の階層を指すリンクをたどると、終わらなくなるか、ワールドの外まで調べることになる
+        if _leads_up(real, chain):
+            continue
+
+        relative = prefix + name
+
+        # 次元の中にさらに次元があることもあるので、下もたどる
+        if _holds_dimension(child):
+            found.append(relative)
+
+        _collect_dimensions(child, relative + "/", [*chain, real], found)
 
 
 class WorldLayout:
@@ -116,11 +180,28 @@ class WorldLayout:
         """次元が存在するか"""
         directory = self.dimension_directory(world_directory, dimension_id)
 
-        # L1のオーバーワールドはワールド直下なので、``region/``の有無で判断する
-        if self.legacy and dimension_id == _L1_STANDARD_DIMENSIONS[0][0]:
-            return os.path.isdir(os.path.join(directory, "region"))
+        # L1の標準の次元は、専用の場所で判断する
+        if self.legacy and _is_l1_standard(dimension_id):
+            # オーバーワールドはワールド直下なので、``region/``の有無で判断する
+            if dimension_id == _L1_STANDARD_DIMENSIONS[0][0]:
+                return os.path.isdir(os.path.join(directory, "region"))
 
-        return os.path.isdir(directory)
+            return os.path.isdir(directory)
+
+        colon = dimension_id.index(":")
+        parts = dimension_id[colon + 1:].split("/")
+
+        # 列挙で返さないIDは、存在しないものとする
+        if dimension_id[:colon] in ("", ".", "..") or "/" in dimension_id[:colon]:
+            return False
+
+        # 次元のパスの各部分は、そのままフォルダ名になる
+        for part in parts:
+            # 次元の中身のフォルダは、次元のパスにならない
+            if part in ("", ".", "..") or part in _DIMENSION_CONTENTS:
+                return False
+
+        return _holds_dimension(directory)
 
     def dimension_ids(self, world_directory: str) -> List[str]:
         """存在する次元のIDを返す
@@ -139,21 +220,24 @@ class WorldLayout:
         root = os.path.join(world_directory, "dimensions")
 
         if os.path.isdir(root):
-            # dimensions/<名前空間>/<パス>/の2段を辿る
-            for namespace_name in os.listdir(root):
-                namespace_dir = os.path.join(root, namespace_name)
+            # ワールドのフォルダやその上を指すリンクもたどらないよう、ワールドの実体から比べる
+            above = [os.path.realpath(world_directory), os.path.realpath(root)]
 
-                # 名前空間はディレクトリだけ
-                if not os.path.isdir(namespace_dir):
+            # dimensions/<名前空間>/の下を、次元のパスの深さまでたどる
+            for namespace_name in _child_directories(root):
+                namespace_dir = os.path.join(root, namespace_name)
+                real = os.path.realpath(namespace_dir)
+
+                # 名前空間のフォルダが上の階層を指すリンクなら、たどらない
+                if _leads_up(real, above):
                     continue
 
-                # 2段目が次元のパス
-                for path_name in os.listdir(namespace_dir):
-                    dimension_id = "%s:%s" % (namespace_name, path_name)
+                paths: List[str] = []
+                _collect_dimensions(namespace_dir, "", [*above, real], paths)
 
-                    # ディレクトリだけを次元として数える
-                    if not os.path.isdir(os.path.join(namespace_dir, path_name)):
-                        continue
+                # 見つけたパスに名前空間を付ける
+                for path_name in paths:
+                    dimension_id = "%s:%s" % (namespace_name, path_name)
 
                     # L1では標準の次元をdimensions/の下からは探さない
                     if self.legacy and _is_l1_standard(dimension_id):
@@ -175,8 +259,9 @@ class WorldLayout:
 
     def spawn_pos(self, data: NbtCompound) -> List[int]:
         """スポーン地点の``[x, y, z]``"""
-        # L1は3つの整数に分かれて入っている
-        if self.legacy:
+        # 1.21.8までは3つの整数に分かれて入っている
+        # 1.21.9からは``spawn``にまとまっているので、あればそちらを読む
+        if self.legacy and "spawn" not in data:
             return [data.get_int("SpawnX"), data.get_int("SpawnY"), data.get_int("SpawnZ")]
 
         return data.get_compound("spawn").get_int_array("pos")
@@ -186,8 +271,8 @@ class WorldLayout:
 
         :raises SpringNbtError: この世代の``level.dat``に無い場合（``UNSUPPORTED_FEATURE``）
         """
-        # L1にはスポーン地点の次元を持つキーが無い
-        if self.legacy:
+        # 1.21.8までのlevel.datには、スポーン地点の次元を持つキーが無い
+        if self.legacy and "spawn" not in data:
             raise SpringNbtError.unsupported_feature(
                 "26.1より前のlevel.datにはスポーン地点の次元が無い")
 

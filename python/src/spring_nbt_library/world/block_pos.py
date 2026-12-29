@@ -6,8 +6,12 @@ from __future__ import annotations
 from typing import Iterator
 
 from ..anvil import ChunkPos
+from ..errors import SpringNbtError
 
 __all__ = ["BlockPos", "Cuboid"]
+
+#: 64bit符号付き整数の最大値
+_INT64_MAX = 9223372036854775807
 
 
 class BlockPos:
@@ -110,8 +114,17 @@ class Cuboid:
 
     @property
     def volume(self) -> int:
-        """含まれるブロックの個数"""
-        return self.size_x * self.size_y * self.size_z
+        """含まれるブロックの個数
+
+        :raises SpringNbtError: 個数が64bit整数に収まらない場合（INVALID_ARGUMENT）
+        """
+        result = self.size_x * self.size_y * self.size_z
+
+        # ほかの言語の64bit整数に合わせる
+        if result > _INT64_MAX:
+            raise SpringNbtError.invalid_argument("体積が64bit整数に収まらない: %d" % result)
+
+        return result
 
     def contains(self, x: int, y: int, z: int) -> bool:
         """その座標が範囲に含まれるか"""

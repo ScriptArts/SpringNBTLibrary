@@ -9,6 +9,23 @@
 
 use crate::error::{Error, ErrorCode, Result};
 
+/// 扱えるビット幅の上限
+/// 32ビット幅の値は、C#やJavaのintに収まらない
+const MAX_BITS: usize = 31;
+
+/// ビット幅が扱える範囲にあるか確かめる
+pub(crate) fn check_bits(bits_per_entry: usize) -> Result<()> {
+    // 範囲外の幅では添字を詰められない
+    if !(1..=MAX_BITS).contains(&bits_per_entry) {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!("ビット幅が範囲外: {bits_per_entry}"),
+        ));
+    }
+
+    Ok(())
+}
+
 /// packedな添字の並び
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitStorage {
@@ -46,12 +63,7 @@ impl BitStorage {
         entry_count: usize,
         spanning: bool,
     ) -> Result<BitStorage> {
-        if bits_per_entry < 1 || bits_per_entry > 32 {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                format!("ビット幅が範囲外: {bits_per_entry}"),
-            ));
-        }
+        check_bits(bits_per_entry)?;
 
         Ok(BitStorage {
             data: vec![0; Self::long_count_with(bits_per_entry, entry_count, spanning)],
@@ -65,6 +77,9 @@ impl BitStorage {
     ///
     /// `lenient`が`true`なら、配列長が期待値と違う場合に配列長からビット幅を逆算して読む
     /// 第三者ツールが書いたデータの救済用
+    ///
+    /// ビット幅が1〜31の外なら[`ErrorCode::InvalidArgument`]、
+    /// 配列長が期待値と一致しない場合と、`lenient`でも幅が1つに決まらない場合は[`ErrorCode::MalformedData`]
     pub fn from_longs(
         data: Vec<i64>,
         bits_per_entry: usize,
@@ -82,6 +97,7 @@ impl BitStorage {
         lenient: bool,
         spanning: bool,
     ) -> Result<BitStorage> {
+        check_bits(bits_per_entry)?;
         let expected = Self::long_count_with(bits_per_entry, entry_count, spanning);
 
         if data.len() == expected {
@@ -99,20 +115,25 @@ impl BitStorage {
         }
 
         // 配列長からビット幅を逆算する
-        // 合致する幅が無ければ諦める
-        for candidate in 1..=32usize {
-            if Self::long_count_with(candidate, entry_count, spanning) == data.len() {
-                return Ok(BitStorage { data, bits_per_entry: candidate, entry_count, spanning });
-            }
+        // 合う幅が2つ以上あると値を取り違えうるので、1つに決まるときだけ読む
+        match Self::widths_for_length(data.len(), entry_count, spanning).as_slice() {
+            [width] => Ok(BitStorage { data, bits_per_entry: *width, entry_count, spanning }),
+            widths => Err(Error::new(
+                ErrorCode::MalformedData,
+                format!(
+                    "dataの長さ{}に合うビット幅が1つに決まらない（候補{}個、エントリ数{entry_count}）",
+                    data.len(),
+                    widths.len()
+                ),
+            )),
         }
+    }
 
-        Err(Error::new(
-            ErrorCode::MalformedData,
-            format!(
-                "data の長さ {} long に合うビット幅が無い（エントリ数 {entry_count}）",
-                data.len()
-            ),
-        ))
+    /// `i64`の個数が`length`になるビット幅を小さい順に返す
+    pub(crate) fn widths_for_length(length: usize, entry_count: usize, spanning: bool) -> Vec<usize> {
+        (1..=MAX_BITS)
+            .filter(|&bits| Self::long_count_with(bits, entry_count, spanning) == length)
+            .collect()
     }
 
     /// 必要な`i64`の個数を求める

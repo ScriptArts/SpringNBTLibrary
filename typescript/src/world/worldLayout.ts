@@ -7,10 +7,10 @@
  * ワールドと`level.dat`の読み書きは表の値に従い、DataVersionによる分岐をほかの場所に書かない
  */
 
-import { existsSync, readdirSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { join, sep } from "node:path";
 
-import { SpringNbtError } from "../errors.js";
+import { ErrorCode, SpringNbtError } from "../errors.js";
 import type { NbtCompound } from "../nbt/index.js";
 import { OLDEST_FORMAT_DATA_VERSION } from "./chunkFormat.js";
 
@@ -27,6 +27,12 @@ const L1_STANDARD_DIMENSIONS: ReadonlyArray<readonly [string, string]> = [
   ["minecraft:the_end", "DIM1"],
 ];
 
+/**
+ * 次元のフォルダの中身にあたるフォルダ
+ * どれかを直接持つフォルダを次元とする
+ */
+const DIMENSION_CONTENTS: readonly string[] = ["region", "entities", "poi", "data"];
+
 /** L1の`Difficulty`の数値に対応する名前 */
 const L1_DIFFICULTIES: readonly string[] = ["peaceful", "easy", "normal", "hard"];
 
@@ -39,6 +45,74 @@ function isDirectory(path: string): boolean {
 function isL1Standard(dimensionId: string): boolean {
   // 標準の次元のIDと一致するものがあれば真
   return L1_STANDARD_DIMENSIONS.some(([standardId]) => standardId === dimensionId);
+}
+
+/** `target`が`chain`のどれかと同じか、その上の階層か */
+function leadsUp(target: string, chain: readonly string[]): boolean {
+  // 区切りで終わらせて、名前の前半が同じだけのフォルダと区別する
+  const prefix = join(target, sep);
+  return chain.some((passed) => passed === target || passed.startsWith(prefix));
+}
+
+/** 次元の中身にあたるフォルダを直接持つか */
+function holdsDimension(directory: string): boolean {
+  return DIMENSION_CONTENTS.some((name) => isDirectory(join(directory, name)));
+}
+
+/** 直下のフォルダの名前を返す */
+function childDirectories(directory: string): string[] {
+  let names: string[];
+
+  try {
+    names = readdirSync(directory);
+  } catch (error) {
+    throw new SpringNbtError(ErrorCode.Io, `dimensionsを走査できない: ${directory}`, { cause: error });
+  }
+
+  return names.filter((name) => isDirectory(join(directory, name)));
+}
+
+/** フォルダの実体のパス */
+function realPath(directory: string): string {
+  try {
+    return realpathSync(directory);
+  } catch (error) {
+    throw new SpringNbtError(ErrorCode.Io, `dimensionsを走査できない: ${directory}`, { cause: error });
+  }
+}
+
+/**
+ * `directory`の下をたどり、次元のパスを`found`へ足す
+ *
+ * `chain`は、ワールドのフォルダと、ここまでに通ってきたフォルダの実体のパス
+ */
+function collectDimensions(directory: string, prefix: string, chain: string[], found: string[]): void {
+  // 直下のフォルダを順に調べる
+  for (const name of childDirectories(directory)) {
+    // 次元の中身のフォルダへは降りない
+    if (DIMENSION_CONTENTS.includes(name)) {
+      continue;
+    }
+
+    const child = join(directory, name);
+    const real = realPath(child);
+
+    // 上の階層を指すリンクをたどると、終わらなくなるか、ワールドの外まで調べることになる
+    if (leadsUp(real, chain)) {
+      continue;
+    }
+
+    const relative = prefix + name;
+
+    // 次元の中にさらに次元があることもあるので、下もたどる
+    if (holdsDimension(child)) {
+      found.push(relative);
+    }
+
+    chain.push(real);
+    collectDimensions(child, `${relative}/`, chain, found);
+    chain.pop();
+  }
 }
 
 /** ワールドの構成の世代1つ分 */
@@ -129,12 +203,33 @@ export class WorldLayout {
   hasDimension(worldDirectory: string, dimensionId: string): boolean {
     const directory = this.dimensionDirectory(worldDirectory, dimensionId);
 
-    // L1のオーバーワールドはワールド直下なので、region/の有無で判断する
-    if (this.legacy && dimensionId === L1_STANDARD_DIMENSIONS[0]![0]) {
-      return isDirectory(join(directory, "region"));
+    // L1の標準の次元は、専用の場所で判断する
+    if (this.legacy && isL1Standard(dimensionId)) {
+      // オーバーワールドはワールド直下なので、region/の有無で判断する
+      if (dimensionId === L1_STANDARD_DIMENSIONS[0]![0]) {
+        return isDirectory(join(directory, "region"));
+      }
+
+      return isDirectory(directory);
     }
 
-    return isDirectory(directory);
+    const colon = dimensionId.indexOf(":");
+    const namespaceName = dimensionId.slice(0, colon);
+
+    // 列挙で返さないIDは、存在しないものとする
+    if (["", ".", ".."].includes(namespaceName) || namespaceName.includes("/")) {
+      return false;
+    }
+
+    // 次元のパスの各部分は、そのままフォルダ名になる
+    for (const part of dimensionId.slice(colon + 1).split("/")) {
+      // 次元の中身のフォルダは、次元のパスにならない
+      if (["", ".", ".."].includes(part) || DIMENSION_CONTENTS.includes(part)) {
+        return false;
+      }
+    }
+
+    return holdsDimension(directory);
   }
 
   /**
@@ -157,22 +252,30 @@ export class WorldLayout {
     const extra: string[] = [];
     const root = join(worldDirectory, "dimensions");
 
-    if (existsSync(root)) {
-      // dimensions/<名前空間>/<パス>/の2段を辿る
-      for (const namespaceName of readdirSync(root)) {
-        const namespaceDir = join(root, namespaceName);
+    // dimensions/が無ければ、データパックが足した次元は無い
+    if (isDirectory(root)) {
+      // ワールドのフォルダやその上を指すリンクもたどらないよう、ワールドの実体から比べる
+      const above = [realPath(worldDirectory), realPath(root)];
 
-        if (!statSync(namespaceDir).isDirectory()) {
+      // dimensions/<名前空間>/の下を、次元のパスの深さまでたどる
+      for (const namespaceName of childDirectories(root)) {
+        const namespaceDir = join(root, namespaceName);
+        const real = realPath(namespaceDir);
+
+        // 名前空間のフォルダが上の階層を指すリンクなら、たどらない
+        if (leadsUp(real, above)) {
           continue;
         }
 
-        // 2段目が次元のパス
-        for (const pathName of readdirSync(namespaceDir)) {
-          const dimensionId = `${namespaceName}:${pathName}`;
+        const paths: string[] = [];
+        collectDimensions(namespaceDir, "", [...above, real], paths);
 
-          // ディレクトリだけを次元として数える
+        // 見つけたパスに名前空間を付ける
+        for (const path of paths) {
+          const dimensionId = `${namespaceName}:${path}`;
+
           // L1では標準の次元をdimensions/の下からは探さない
-          if (statSync(join(namespaceDir, pathName)).isDirectory() && !(this.legacy && isL1Standard(dimensionId))) {
+          if (!(this.legacy && isL1Standard(dimensionId))) {
             extra.push(dimensionId);
           }
         }
@@ -196,8 +299,9 @@ export class WorldLayout {
 
   /** スポーン地点の`[x, y, z]` */
   spawnPos(data: NbtCompound): Int32Array {
-    // L1は3つの整数に分かれて入っている
-    if (this.legacy) {
+    // 1.21.8までは3つの整数に分かれて入っている
+    // 1.21.9からはspawnにまとまっているので、あればそちらを読む
+    if (this.legacy && !data.containsKey("spawn")) {
       return Int32Array.of(data.getInt("SpawnX"), data.getInt("SpawnY"), data.getInt("SpawnZ"));
     }
 
@@ -210,8 +314,8 @@ export class WorldLayout {
    * @throws SpringNbtError この世代の`level.dat`に無い場合（`UnsupportedFeature`）
    */
   spawnDimension(data: NbtCompound): string {
-    // L1にはスポーン地点の次元を持つキーが無い
-    if (this.legacy) {
+    // 1.21.8までのlevel.datには、スポーン地点の次元を持つキーが無い
+    if (this.legacy && !data.containsKey("spawn")) {
       throw SpringNbtError.unsupportedFeature("26.1より前のlevel.datにはスポーン地点の次元が無い");
     }
 

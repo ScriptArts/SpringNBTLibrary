@@ -37,6 +37,8 @@ public final class Dimension implements AutoCloseable {
     private final Path directory;
     private final WorldOpenOptions options;
     private final WorldLayout layout;
+    // キーは読んだ位置
+    // xPosやzPosが食い違うチャンクも、読んだ位置へ書き戻す
     private final Map<Long, Chunk> chunkCache = new HashMap<>();
 
     private RegionFolder regions;
@@ -115,7 +117,8 @@ public final class Dimension implements AutoCloseable {
         ensureOpen();
         Path path = layout.dataFilePath(directory, name);
 
-        if (!Files.exists(path)) {
+        // 通常のファイルでなければ、無いものとする
+        if (!Files.isRegularFile(path)) {
             return null;
         }
 
@@ -169,14 +172,19 @@ public final class Dimension implements AutoCloseable {
         }
 
         Chunk chunk = Chunk.fromNbt(nbt, options.chunkRead());
+        chunk.markRead(new ChunkPos(chunkX, chunkZ));
         chunkCache.put(key, chunk);
         return chunk;
     }
 
     /**
-     * チャンクを書き戻す
+     * チャンクを書き戻し、キャッシュをそのチャンクに置き換える
+     *
+     * <p>{@link #chunk}が返したチャンクは読んだ位置へ書く
+     * 読んだあとにxPosかzPosを書き換えたチャンクと、ほかのチャンクは、xPosとzPosの位置へ書く
      *
      * @param chunk チャンク
+     * @throws SpringNbtException 同じ位置のキャッシュに別のチャンクがあり、未保存の変更を持つ場合（INVALID_ARGUMENT）
      */
     public void saveChunk(Chunk chunk) {
         Objects.requireNonNull(chunk, "chunk");
@@ -189,8 +197,28 @@ public final class Dimension implements AutoCloseable {
             throw SpringNbtException.invalidArgument("region/ が無い次元には書き込めない: " + id);
         }
 
-        folder.writeChunk(chunk.x(), chunk.z(), chunk.toNbt(options.chunkWrite()));
+        ChunkPos target = chunk.saveTarget();
+        long key = chunkKey(target.x(), target.z());
+        Chunk cached = chunkCache.get(key);
+
+        // 別のチャンクに未保存の変更があれば、上書きで失わないようエラーにする
+        if (cached != null && cached != chunk && cached.isModified()) {
+            throw SpringNbtException.invalidArgument(
+                    "チャンク (" + target.x() + ", " + target.z() + ") には未保存の変更がある。先にflushすること");
+        }
+
+        folder.writeChunk(target.x(), target.z(), chunk.buildNbt(options.chunkWrite()));
         chunk.setIsModified(false);
+        ChunkPos previous = chunk.readPosition();
+
+        // 別の位置へ移したチャンクを元の位置のキャッシュに残すと、次のflushが元の位置へ書き戻す
+        // ほかのインスタンスはそのまま残す
+        if (previous != null && !previous.equals(target)) {
+            chunkCache.remove(chunkKey(previous.x(), previous.z()), chunk);
+        }
+
+        chunk.markRead(target);
+        chunkCache.put(key, chunk);
     }
 
     /**
@@ -308,11 +336,15 @@ public final class Dimension implements AutoCloseable {
             return;
         }
 
-        // 印の立っているチャンクだけを書き戻す
-        for (Chunk chunk : chunkCache.values()) {
+        // 印の立っているチャンクだけを、読んだ位置へ書き戻す
+        for (Map.Entry<Long, Chunk> cached : chunkCache.entrySet()) {
+            long key = cached.getKey();
+            Chunk chunk = cached.getValue();
+
             // 触っていないチャンクは書き戻さない
             if (chunk.isModified()) {
-                regionFolder().writeChunk(chunk.x(), chunk.z(), chunk.toNbt(options.chunkWrite()));
+                // キーの上位32bitがX、下位32bitがZ
+                regionFolder().writeChunk((int) (key >> 32), (int) key, chunk.buildNbt(options.chunkWrite()));
                 chunk.setIsModified(false);
             }
         }
@@ -397,6 +429,11 @@ public final class Dimension implements AutoCloseable {
         if (closed) {
             throw SpringNbtException.invalidArgument("既に閉じられた次元");
         }
+    }
+
+    /** 閉じたか */
+    boolean isClosed() {
+        return closed;
     }
 
     /** チャンク座標を1つのlongに詰めてキャッシュのキーにする */

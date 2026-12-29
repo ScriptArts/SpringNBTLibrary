@@ -32,12 +32,22 @@ export class PalettedContainer {
 
   #storage: BitStorage | undefined;
 
+  /**
+   * 記憶域の配列をNBTなどと共有しているか
+   * 共有している間は、書き換える前に複製する
+   */
+  #sharesData = false;
+
+  /** set / fill / compactで中身が変わったか */
+  #modified = false;
+
   private constructor(
     entryCount: number,
     minBits: number,
     spanning: boolean,
     alwaysHasData: boolean,
   ) {
+    BitStorage.checkBits(minBits);
     this.#entryCount = entryCount;
     this.#minBits = minBits;
     this.#spanning = spanning;
@@ -87,13 +97,56 @@ export class PalettedContainer {
     return result;
   }
 
-  /** NBTから読み込む */
+  /**
+   * set / fill / compactで中身が変わったか
+   *
+   * @internal
+   */
+  get isModified(): boolean {
+    return this.#modified;
+  }
+
+  /**
+   * 変更の印を下ろす
+   *
+   * @internal
+   */
+  clearModified(): void {
+    this.#modified = false;
+  }
+
+  /**
+   * NBTから読み込む
+   *
+   * @throws SpringNbtError `minBits`が1〜31の外の場合（INVALID_ARGUMENT）、
+   * パレットが空、dataの長さが合わない、添字がパレット範囲外のいずれか（MALFORMED_DATA）
+   */
   static fromNbt(
     nbt: NbtCompound,
     entryCount: number,
     minBits: number,
     lenientBitStorage = false,
   ): PalettedContainer {
+    const result = PalettedContainer.fromChunkNbt(nbt, entryCount, minBits, lenientBitStorage);
+
+    // 渡されたNBTの配列を後から書き換えられても変わらないよう、複製して持つ
+    result.#ownData();
+    return result;
+  }
+
+  /**
+   * チャンクの読み込みで使う`fromNbt`
+   * 読み込みを速くするため、dataの配列は書き換えるまでチャンクのNBTと共有する
+   *
+   * @internal
+   */
+  static fromChunkNbt(
+    nbt: NbtCompound,
+    entryCount: number,
+    minBits: number,
+    lenientBitStorage: boolean,
+  ): PalettedContainer {
+    BitStorage.checkBits(minBits);
     const paletteTag = nbt.optList("palette");
 
     if (paletteTag === undefined || paletteTag.size === 0) {
@@ -166,7 +219,16 @@ export class PalettedContainer {
     }
 
     const bits = Math.max(minBits, ceilLog2(result.#palette.length));
-    result.#storage = BitStorage.fromLongsWith(data, bits, entryCount, lenientBitStorage, spanning);
+
+    // 寛容モードで長さが合わなければ、幅を逆算して本来の幅へ詰め直す
+    if (lenientBitStorage && data.length !== BitStorage.longCountWith(bits, entryCount, spanning)) {
+      result.#storage = recoverStorage(data, bits, entryCount, spanning, result.#palette.length);
+      return result;
+    }
+
+    // 渡された配列は、書き換える前に複製する
+    result.#storage = BitStorage.fromLongsWith(data, bits, entryCount, false, spanning);
+    result.#sharesData = true;
 
     // 取り出した添字がパレットの範囲に収まっているか確かめる
     // エラーを出さずに0番目で代替すると、おかしくなったデータをそうと分からない形で書き戻してしまう
@@ -195,6 +257,8 @@ export class PalettedContainer {
 
     // パレットが2要素以上なら、記憶域をそのまま返す
     if (this.#storage !== undefined && this.#palette.length > 1) {
+      // 配列を渡すので、次に書き換える前に複製する
+      this.#sharesData = true;
       return { palette: entries, data: this.#storage.toLongs() };
     }
 
@@ -208,8 +272,25 @@ export class PalettedContainer {
     return { palette: entries, data: undefined };
   }
 
-  /** NBTへ変換する */
+  /**
+   * NBTへ変換する
+   * dataの配列は複製して返す
+   */
   toNbt(): NbtCompound {
+    return this.#buildNbt(true);
+  }
+
+  /**
+   * dataの配列を複製せずにNBTへ変換する
+   * 次元の書き戻しで使う
+   *
+   * @internal
+   */
+  toNbtShared(): NbtCompound {
+    return this.#buildNbt(false);
+  }
+
+  #buildNbt(copyData: boolean): NbtCompound {
     const result = new NbtCompound();
 
     // パレットの要素は読んだときのまま書き出す
@@ -219,7 +300,17 @@ export class PalettedContainer {
     // パレットが1要素ならdataは書かない
     // Minecraftと同じ振る舞い
     if (this.#storage !== undefined && this.#palette.length > 1) {
-      result.set("data", new NbtLongArray(this.#storage.toLongs()));
+      let data = this.#storage.toLongs();
+
+      // 呼び出し側へ返すときは、記憶域の配列を共有しない
+      // 複製せずに渡すときは、次に書き換える前に複製する
+      if (copyData) {
+        data = data.slice();
+      } else {
+        this.#sharesData = true;
+      }
+
+      result.set("data", new NbtLongArray(data));
     }
 
     result.set("palette", paletteTag);
@@ -252,7 +343,15 @@ export class PalettedContainer {
     }
 
     this.#ensureStorage();
+
+    // 指す添字が変わらなければ、中身は変わらない
+    if (this.#storage!.get(index) === paletteIndex) {
+      return;
+    }
+
+    this.#ownData();
     this.#storage!.set(index, paletteIndex);
+    this.#modified = true;
   }
 
   /**
@@ -260,6 +359,11 @@ export class PalettedContainer {
    * パレットもその1要素だけにする
    */
   fill(value: NbtTag): void {
+    // パレットがその値1つだけなら、中身は変わらない
+    if (this.#palette.length !== 1 || !this.#palette[0].equals(value)) {
+      this.#modified = true;
+    }
+
     this.#palette.length = 0;
     this.#palette.push(value);
     this.#storage = undefined;
@@ -310,12 +414,14 @@ export class PalettedContainer {
 
     this.#palette.length = 0;
     this.#palette.push(...compacted);
+    this.#modified = true;
 
     if (compacted.length === 1) {
       // 1要素になったら記憶域を捨てる
       this.#storage = undefined;
     } else {
       this.#storage = rebuilt;
+      this.#sharesData = false;
     }
   }
 
@@ -326,13 +432,22 @@ export class PalettedContainer {
   #indexOfOrAdd(value: NbtTag): number {
     // パレットは高々4096要素なので線形探索で足りる
     for (let index = 0; index < this.#palette.length; index++) {
-      if (nbtEquals(this.#palette[index], value)) {
+      if (this.#palette[index].equals(value)) {
         return index;
       }
     }
 
     this.#palette.push(value);
     return this.#palette.length - 1;
+  }
+
+  /** 記憶域の配列をほかと共有していれば複製する */
+  #ownData(): void {
+    // 共有している配列は書き換えない
+    if (this.#sharesData && this.#storage !== undefined) {
+      this.#storage = this.#storage.copy();
+      this.#sharesData = false;
+    }
   }
 
   /** 現在のパレット長に合うビット幅の記憶域を用意する */
@@ -342,6 +457,7 @@ export class PalettedContainer {
     if (this.#storage === undefined) {
       // これまで単一値だったので、全エントリが0番目のまま始まる
       this.#storage = BitStorage.createWith(required, this.#entryCount, this.#spanning);
+      this.#sharesData = false;
       return;
     }
 
@@ -351,6 +467,7 @@ export class PalettedContainer {
 
     // パレットが増えてビット幅が足りなくなったら、全体を詰め直す
     this.#storage = this.#storage.resize(required);
+    this.#sharesData = false;
   }
 
   #checkIndex(index: number): void {
@@ -375,6 +492,58 @@ export function ceilLog2(count: number): number {
   }
 
   return bits;
+}
+
+/**
+ * 長さの合わないdataを読み、本来の幅へ詰め直した記憶域を返す
+ *
+ * 長さに合う幅のうち、パレットの長さを表せて、すべての添字がパレットに収まるものを探す
+ *
+ * @throws SpringNbtError そのような幅が1つに決まらない場合（MALFORMED_DATA）
+ */
+function recoverStorage(
+  data: BigInt64Array,
+  bits: number,
+  entryCount: number,
+  spanning: boolean,
+  paletteLength: number,
+): BitStorage {
+  const found: BitStorage[] = [];
+
+  // 長さに合う幅を順に試す
+  for (const candidate of BitStorage.widthsForLength(data.length, entryCount, spanning)) {
+    // パレットの添字を表しきれない幅は対象外
+    if (2 ** candidate < paletteLength) {
+      continue;
+    }
+
+    const storage = BitStorage.fromLongsWith(data, candidate, entryCount, false, spanning);
+    let fits = true;
+
+    // すべての添字がパレットに収まる幅だけを残す
+    for (let index = 0; index < entryCount; index++) {
+      // パレットの外を指す添字があれば、この幅ではない
+      if (storage.get(index) >= paletteLength) {
+        fits = false;
+        break;
+      }
+    }
+
+    // 条件を満たす幅を候補に残す
+    if (fits) {
+      found.push(storage);
+    }
+  }
+
+  // 候補が1つでなければ、値を取り違えうるので読まない
+  if (found.length !== 1) {
+    throw SpringNbtError.malformed(
+      `dataの長さ${data.length}に合うビット幅が1つに決まらない` +
+        `（候補${found.length}個、パレット${paletteLength}要素）`,
+    );
+  }
+
+  return found[0].resize(bits);
 }
 
 /**
@@ -434,42 +603,4 @@ function paletteToList(entries: readonly NbtTag[]): NbtList {
   }
 
   return result;
-}
-
-/**
- * タグどうしが等しいか
- *
- * パレットの重複判定に使う
- * パレットに入るのはCompoundかStringだけ
- */
-function nbtEquals(left: NbtTag, right: NbtTag): boolean {
-  if (left.type !== right.type) {
-    return false;
-  }
-
-  if (left instanceof NbtCompound && right instanceof NbtCompound) {
-    if (left.size !== right.size) {
-      return false;
-    }
-
-    const leftEntries = [...left.entries()];
-    const rightEntries = [...right.entries()];
-
-    // 挿入順まで含めて一致することを確かめる
-    for (let index = 0; index < leftEntries.length; index++) {
-      if (leftEntries[index][0] !== rightEntries[index][0]) {
-        return false;
-      }
-
-      if (!nbtEquals(leftEntries[index][1], rightEntries[index][1])) {
-        return false;
-      }
-    }
-
-    return true;
-  }
-
-  // それ以外は値の比較で足りる（パレットに入るのはStringまで）
-  return String((left as { value?: unknown }).value)
-    === String((right as { value?: unknown }).value);
 }
