@@ -11,13 +11,6 @@ import os
 import stat
 from typing import Dict, List, Optional, Tuple, Union
 
-try:
-    import fcntl
-except ImportError:
-    # Windowsにはfcntlが無い
-    # その場合session.lockの確認は行わない
-    fcntl = None
-
 from .._integers import I32_MAX, I32_MIN, to_block_coordinates, to_i32
 from ..anvil import ChunkPos, RegionFileMode, RegionFolder
 from ..anvil._files import (file_exists, is_directory, is_regular_file, replace_files,
@@ -34,20 +27,16 @@ __all__ = ["Dimension", "LevelData", "MinecraftWorld", "WorldOpenOptions"]
 class WorldOpenOptions:
     """ワールドを開くときの動作"""
 
-    def __init__(self, writable: bool = False, ignore_session_lock: bool = False,
+    def __init__(self, writable: bool = False,
                  chunk_read: Optional[ChunkReadOptions] = None,
                  chunk_write: Optional[ChunkWriteOptions] = None,
                  format_data_version: Optional[int] = None) -> None:
         #: 読み書きで開くか
         #: 既定は読み取り専用
-        self.writable = writable
-
-        #: ``session.lock``の確認を飛ばすか
         #:
-        #: Minecraftが起動中のワールドへ書き込むとデータがおかしくなる
-        #: 既定では書き込みモードで開くときに必ず確認する
-        #: これを立てるのは自己責任
-        self.ignore_session_lock = ignore_session_lock
+        #: Minecraftが起動中かは確かめない
+        #: 起動中のワールドへ書き込むとデータがおかしくなるので、Minecraftを終了してから開くこと
+        self.writable = writable
 
         #: チャンク読み込みのオプション
         if chunk_read is None:
@@ -552,8 +541,7 @@ class MinecraftWorld:
              options: Optional[WorldOpenOptions] = None) -> "MinecraftWorld":
         """ワールドを開く
 
-        :raises SpringNbtError: ディレクトリや``level.dat``が無い場合、``level.dat``が通常のファイルでない場合、
-            または書き込みモードで``session.lock``を取得できない場合（``fcntl``が使える環境のみ確かめる）（IO）、
+        :raises SpringNbtError: ディレクトリや``level.dat``が無い場合と、``level.dat``が通常のファイルでない場合（IO）、
             ``format_data_version``が1519未満の場合（INVALID_ARGUMENT）
         """
         if options is None:
@@ -569,10 +557,6 @@ class MinecraftWorld:
         # FIFOなどは開くと止まるので、リンクをたどった先が通常のファイルのときだけ読む
         if not is_regular_file(level_path):
             raise SpringNbtError(ErrorCode.IO, "level.dat が無いか、通常のファイルでない: %s" % level_path)
-
-        # 書き込むなら、Minecraftが起動中でないことを先に確かめる
-        if effective.writable and not effective.ignore_session_lock:
-            _check_session_lock(directory)
 
         return MinecraftWorld(directory, effective, read_file(level_path))
 
@@ -779,44 +763,6 @@ def _replaceable(paths: List[str]):
                 pass
 
 
-def _check_session_lock(directory: str) -> None:
-    """``session.lock``を排他で開けるか確かめる
-
-    Minecraftは起動中このファイルのロックを保持し続ける
-    ファイルの存在自体は起動していなくても残るので、
-    ロックが取れるかどうかで判定する
-    """
-    lock_path = os.path.join(directory, "session.lock")
-
-    if not os.path.exists(lock_path):
-        return
-
-    # ロックの手段が無い環境では確認できないので、確認せずに進める
-    if fcntl is None:
-        return
-
-    try:
-        handle = open(lock_path, "r+b")
-    except OSError as error:
-        raise SpringNbtError(ErrorCode.IO, "session.lockを確認できない: %s" % lock_path) from error
-
-    try:
-        try:
-            # MinecraftはPOSIXのレコードロックで持つ
-            # Linuxではflockと別物なので、両方を順に確かめる
-            fcntl.lockf(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.lockf(handle.fileno(), fcntl.LOCK_UN)
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        except OSError as error:
-            raise SpringNbtError(
-                ErrorCode.IO,
-                "session.lock を排他で開けない。Minecraft が起動中の可能性がある。"
-                "無視するなら WorldOpenOptions(ignore_session_lock=True)") from error
-    finally:
-        handle.close()
-
-
 def _with_format_data_version(options: WorldOpenOptions) -> WorldOpenOptions:
     """ワールドで世代を指定されていれば、チャンクの読み込みにも同じ指定を入れた複製を返す
     渡されたオプションは書き換えない
@@ -834,7 +780,6 @@ def _with_format_data_version(options: WorldOpenOptions) -> WorldOpenOptions:
 
     return WorldOpenOptions(
         writable=options.writable,
-        ignore_session_lock=options.ignore_session_lock,
         chunk_read=chunk_read,
         chunk_write=options.chunk_write,
         format_data_version=options.format_data_version)

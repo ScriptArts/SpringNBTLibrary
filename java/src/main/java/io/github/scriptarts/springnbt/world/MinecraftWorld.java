@@ -7,10 +7,6 @@ import io.github.scriptarts.springnbt.nbt.NamedTag;
 import io.github.scriptarts.springnbt.nbt.NbtCompound;
 import io.github.scriptarts.springnbt.nbt.NbtIo;
 import java.io.IOException;
-import java.io.RandomAccessFile;
-import java.nio.channels.FileChannel;
-import java.nio.channels.FileLock;
-import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.DirectoryIteratorException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
@@ -75,7 +71,6 @@ public final class MinecraftWorld implements AutoCloseable {
      * @return ワールド
      * @throws SpringNbtException ディレクトリやlevel.datが無い場合と、
      *                            level.datが通常のファイルでない場合（{@link ErrorCode#IO}）、
-     *                            または書き込みモードでsession.lockを取得できない場合、
      *                            またはformatDataVersionが1519未満の場合（{@link ErrorCode#INVALID_ARGUMENT}）
      */
     public static MinecraftWorld open(Path directory, WorldOpenOptions options) {
@@ -99,11 +94,6 @@ public final class MinecraftWorld implements AutoCloseable {
             throw new SpringNbtException(ErrorCode.IO, "level.dat が無いか、通常のファイルではない: " + levelPath);
         }
 
-        // 書き込むなら、Minecraftが起動中でないことを先に確かめる
-        if (effective.writable() && !effective.ignoreSessionLock()) {
-            checkSessionLock(directory);
-        }
-
         return new MinecraftWorld(directory, effective, NbtIo.readFile(levelPath, null));
     }
 
@@ -115,31 +105,6 @@ public final class MinecraftWorld implements AutoCloseable {
      */
     public static MinecraftWorld open(Path directory) {
         return open(directory, null);
-    }
-
-    /** {@code session.lock}を排他で開けるか確かめる */
-    private static void checkSessionLock(Path directory) {
-        Path lockPath = directory.resolve("session.lock");
-
-        if (!Files.exists(lockPath)) {
-            return;
-        }
-
-        try (RandomAccessFile file = new RandomAccessFile(lockPath.toFile(), "rw");
-             FileChannel channel = file.getChannel()) {
-            FileLock lock = channel.tryLock();
-
-            if (lock == null) {
-                throw new SpringNbtException(ErrorCode.IO,
-                        "session.lock を排他で開けない。Minecraft が起動中の可能性がある。"
-                                + "無視するなら WorldOpenOptions.setIgnoreSessionLock(true)");
-            }
-
-            lock.release();
-        } catch (IOException | OverlappingFileLockException error) {
-            throw new SpringNbtException(ErrorCode.IO,
-                    "session.lock を確認できない: " + lockPath, error);
-        }
     }
 
     /**
@@ -366,7 +331,6 @@ public final class MinecraftWorld implements AutoCloseable {
 
         return new WorldOpenOptions()
                 .setWritable(source.writable())
-                .setIgnoreSessionLock(source.ignoreSessionLock())
                 .setChunkRead(new ChunkReadOptions()
                         .setOnVersionMismatch(read.onVersionMismatch())
                         .setOnWarning(read.onWarning())

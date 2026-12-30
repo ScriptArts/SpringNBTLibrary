@@ -80,8 +80,8 @@ WorldOpenOptions options = new WorldOpenOptions { Writable = true };
 using MinecraftWorld world = MinecraftWorld.Open(worldPath, options);
 ```
 
-> 書き込みで開くと`session.lock`を確認します（C# / Java / Python(POSIX)のみ）。Linuxでも、起動中のMinecraftが持つロックを検出します。
-> TypeScriptとRustは確認しないので、Minecraftが起動していないことを呼び出し側で確かめてください。
+> 書き込みで開くときは、先にMinecraftを終了してください。起動中のワールドへ書き込むとデータがおかしくなります。
+> ライブラリは、Minecraftが起動中かを確かめません。
 
 ---
 

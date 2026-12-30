@@ -76,7 +76,7 @@
 |---|:--:|:--:|:--:|:--:|:--:|---|---|
 | `level.dat` の読み込み | ✅ | ✅ | ✅ | ✅ | ✅ | [40](spec/40-world-layout.md#2-leveldat) | |
 | `level.dat`の安全な書き込み | ✅ | ✅ | ✅ | ✅ | ✅ | [40](spec/40-world-layout.md#22-書き込み時の安全策) | 一時ファイルに書いて置き換える。直前の内容は`level.dat_old`に残す |
-| `session.lock`の確認 | ✅ | ✅ | ❌ | 🔶 | ❌ | [40](spec/40-world-layout.md#31-言語による差異) | 起動中のワールドへの書き込みを防ぐ。排他ロックを扱える言語のみ。LinuxではMinecraftと同じレコードロックも確かめる。PyはPOSIXのみ |
+| 起動中のMinecraftの検出 | ❌ | ❌ | ❌ | ❌ | ❌ | [40](spec/40-world-layout.md#3-sessionlock) | 確かめない。書き込む前にMinecraftを終了する |
 | 標準3次元 + カスタム次元の解決 | ✅ | ✅ | ✅ | ✅ | ✅ | [40](spec/40-world-layout.md#1-ディレクトリ構成) | 1.21.xまでの構成（直下の`region/`、`DIM-1/` / `DIM1/`）も読む。パスに`/`を含む次元も列挙する |
 | 1.21.xまでの`level.dat`とプレイヤーデータ | ✅ | ✅ | ✅ | ✅ | ✅ | [40](spec/40-world-layout.md#5-261より前の構成) | `SpawnX`などの古いキーを読む。`spawn_dimension`は`Data.spawn`を持つ1.21.9以降だけ読め、それより前は`UNSUPPORTED_FEATURE` |
 | チャンクの解釈（未知キーの保持つき） | ✅ | ✅ | ✅ | ✅ | ✅ | [30](spec/30-chunk-format.md#1-ルート要素) | 読んだ要素をすべて残す |
@@ -128,7 +128,6 @@
 | Javaの検査例外 | 使わない | シグネチャを他言語と揃えるため |
 | Pythonの再帰上限 | 読み書き時に一時的に引き上げ、すべての読み書きが終わると元へ戻す | 既定の上限1000が仕様の深さ上限512に届かないため |
 | ストリーム入出力 | TypeScriptには無い | Nodeのストリームは非同期しか無く、同期APIで揃えられないため。ファイルとバイト列の入出力は同じ |
-| `session.lock`の確認 | C# / Java / Python(POSIX)のみ実施 | 標準ライブラリでファイルの排他ロックを扱えない言語があるため |
 | 座標の検査 | TypeScriptとPythonは`i32`に収まる整数でない値を`INVALID_ARGUMENT`にする | C# / Java / Rustは型で保証される |
 | `save_chunk`のあとの変更の印 | Rustは渡したチャンクの印を下ろさない | 引数が`&Chunk`で、渡したチャンクを変更できないため |
 | FIFOとソケットの扱い | 古いLinux（glibc 2.28より前、musl 1.2.5より前）のC#だけは通常のファイルとみなす | .NETの公開APIでは見分けられず、OSの`statx`で調べるため |

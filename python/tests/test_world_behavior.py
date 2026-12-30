@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import os
 import stat
-import subprocess
 import sys
 
 import pytest
@@ -1572,34 +1571,18 @@ class TestSessionLock:
     """session.lock
     """
 
-    def test_レコードロックで持たれていると書き込みで開けない(self, tmp_path):
-        pytest.importorskip("fcntl")
+    def test_ロックされていても書き込みで開いて保存できる(self, tmp_path):
+        fcntl = pytest.importorskip("fcntl")
         make_world(tmp_path, [(0, 0)])
-        lock_path = tmp_path / "session.lock"
-        lock_path.write_bytes(b"x")
 
-        # Minecraftと同じPOSIXのレコードロックを、別のプロセスで持つ
-        holder = subprocess.Popen(
-            [sys.executable, "-c",
-             "import fcntl, sys\n"
-             "handle = open(sys.argv[1], 'r+b')\n"
-             "fcntl.lockf(handle.fileno(), fcntl.LOCK_EX)\n"
-             "print('locked', flush=True)\n"
-             "sys.stdin.read()\n",
-             str(lock_path)],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        # 起動中のMinecraftと同じように、ロックしたまま持ち続ける
+        with open(tmp_path / "session.lock", "wb") as holder:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
 
-        try:
-            assert holder.stdout.readline().strip() == b"locked"
-            options = WorldOpenOptions(writable=True)
-            code = error_code(lambda: MinecraftWorld.open(str(tmp_path), options))
-            assert code == ErrorCode.IO
-        finally:
-            holder.stdin.close()
-            holder.wait()
+            with open_writable(tmp_path) as world:
+                world.dimension("minecraft:overworld").set_block(1, 0, 0, block("minecraft:dirt"))
 
-        # 解放されれば開ける
-        MinecraftWorld.open(str(tmp_path), WorldOpenOptions(writable=True)).close()
+        assert stored_block(tmp_path, 1, 0) == block("minecraft:dirt")
 
 
 class TestLayout:

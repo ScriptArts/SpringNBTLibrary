@@ -148,18 +148,11 @@ export interface WorldOpenOptions {
   /**
    * 読み書きで開くか
    * 既定は読み取り専用
+   *
+   * Minecraftが起動中かは確かめない
+   * 起動中のワールドへ書き込むとデータがおかしくなるので、Minecraftを終了してから開くこと
    */
   writable?: boolean;
-  /**
-   * `session.lock`の確認を飛ばすか
-   *
-   * Nodeには移植性のあるファイルロックの手段が無いため、TypeScript版はこの確認を行わない
-   * 他言語版とAPIを揃えるためにフィールドだけ用意してある
-   *
-   * Minecraftが起動中のワールドへ書き込むとデータがおかしくなるので、
-   * 起動していないことは呼び出し側で確かめること
-   */
-  ignoreSessionLock?: boolean;
   /** チャンク読み込みのオプション */
   chunkRead?: ChunkReadOptions;
   /** チャンク書き込みのオプション */
@@ -760,11 +753,6 @@ export class MinecraftWorld {
       throw new SpringNbtError(ErrorCode.Io, `level.dat が無いか、通常のファイルでない: ${levelPath}`);
     }
 
-    // 書き込むなら、Minecraftが起動中でないことを先に確かめる
-    if (options.writable === true && options.ignoreSessionLock !== true) {
-      checkSessionLock(directory);
-    }
-
     return new MinecraftWorld(directory, options, new LevelData(readFile(levelPath), options.formatDataVersion));
   }
 
@@ -950,19 +938,6 @@ export class MinecraftWorld {
       throw SpringNbtError.invalidArgument("既に閉じられたワールド");
     }
   }
-}
-
-/**
- * `session.lock`を確認する（TypeScript版では何もしない）
- *
- * Minecraftは起動中このファイルのロックを保持し続けるので、本来は「ロックを取れるか」で判定する
- * しかしNodeには移植性のあるファイルロックの手段が無く、ファイルの存在自体は起動していなくても残るため、
- * 存在確認だけでは何も判定できない
- *
- * 誤った判定を返すよりは何もしないほうが安全なので、確認せずに進める
- */
-function checkSessionLock(directory: string): void {
-  void directory;
 }
 
 /**

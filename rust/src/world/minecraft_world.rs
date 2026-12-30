@@ -22,15 +22,10 @@ use super::world_layout::WorldLayout;
 pub struct WorldOpenOptions {
     /// 読み書きで開くか
     /// 既定は読み取り専用
+    ///
+    /// Minecraftが起動中かは確かめない
+    /// 起動中のワールドへ書き込むとデータがおかしくなるので、Minecraftを終了してから開くこと
     pub writable: bool,
-    /// `session.lock`の確認を飛ばすか
-    ///
-    /// 標準ライブラリだけではファイルの排他ロックを扱えないため、Rust版はこの確認を行わない
-    /// 他言語版とAPIを揃えるためにフィールドだけ用意してある
-    ///
-    /// Minecraftが起動中のワールドへ書き込むとデータがおかしくなるので、
-    /// 起動していないことは呼び出し側で確かめること
-    pub ignore_session_lock: bool,
     /// チャンク読み込みのオプション
     pub chunk_read: ChunkReadOptions,
     /// チャンク書き込みのオプション

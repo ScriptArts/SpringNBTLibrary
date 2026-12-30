@@ -85,7 +85,7 @@ with MinecraftWorld.open(world_path, WorldOpenOptions(writable=True)) as world:
 ```
 
 > **Minecraftを終了してから実行してください。**
-> Python版が`session.lock`を確認するのはPOSIX環境だけです（Windowsには`fcntl`がありません）。
+> 起動中のワールドへ書き込むとデータがおかしくなります。ライブラリは、Minecraftが起動中かを確かめません。
 
 > ブロックを置き換えてもHeightmapsと光源は再計算されません。
 

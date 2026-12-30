@@ -11,17 +11,11 @@ public sealed class WorldOpenOptions
 
     /// <summary>読み書きで開くか
     /// 既定は読み取り専用</summary>
-    public bool Writable { get; set; }
-
-    /// <summary>
-    /// <c>session.lock</c>の確認を飛ばすか
-    /// </summary>
     /// <remarks>
-    /// Minecraftが起動中のワールドへ書き込むとデータがおかしくなる
-    /// 既定では書き込みモードで開くときに必ず確認する
-    /// これを立てるのは自己責任
+    /// Minecraftが起動中かは確かめない
+    /// 起動中のワールドへ書き込むとデータがおかしくなるので、Minecraftを終了してから開くこと
     /// </remarks>
-    public bool IgnoreSessionLock { get; set; }
+    public bool Writable { get; set; }
 
     /// <summary>チャンク読み込みのオプション</summary>
     public ChunkReadOptions ChunkRead { get; set; } = ChunkReadOptions.Default;
@@ -77,7 +71,6 @@ public sealed class MinecraftWorld : IDisposable
     /// <exception cref="SpringNbtException">
     /// ディレクトリや<c>level.dat</c>が無い場合と、
     /// <c>level.dat</c>が通常のファイルでない場合（<see cref="ErrorCode.Io"/>）、
-    /// または書き込みモードで<c>session.lock</c>を取得できない場合、
     /// または<see cref="WorldOpenOptions.FormatDataVersion"/>が1519未満の場合
     /// </exception>
     public static MinecraftWorld Open(string directory, WorldOpenOptions? options = null)
@@ -108,48 +101,8 @@ public sealed class MinecraftWorld : IDisposable
             throw new SpringNbtException(ErrorCode.Io, $"level.dat が無い: {levelPath}");
         }
 
-        // 書き込むなら、Minecraftが起動中でないことを先に確かめる
-        if (effective.Writable && !effective.IgnoreSessionLock)
-        {
-            CheckSessionLock(directory);
-        }
-
         NamedTag level = NbtIo.ReadFile(levelPath);
         return new MinecraftWorld(directory, effective, level);
-    }
-
-    /// <summary>
-    /// <c>session.lock</c>を排他で開けるか確かめる
-    /// </summary>
-    private static void CheckSessionLock(string directory)
-    {
-        string lockPath = Path.Combine(directory, "session.lock");
-
-        if (!File.Exists(lockPath))
-        {
-            return;
-        }
-
-        try
-        {
-            using FileStream stream = new FileStream(
-                lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-
-            // LinuxのFileShare.Noneはflockになり、MinecraftのPOSIXのレコードロックと干渉しないので、レコードロックも試す
-            if (OperatingSystem.IsLinux())
-            {
-                stream.Lock(0, long.MaxValue);
-                stream.Unlock(0, long.MaxValue);
-            }
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-        {
-            throw new SpringNbtException(
-                ErrorCode.Io,
-                "session.lock を排他で開けない。Minecraft が起動中の可能性がある。"
-                    + "無視するなら WorldOpenOptions.IgnoreSessionLock を立てること",
-                error);
-        }
     }
 
     /// <summary>
@@ -396,7 +349,6 @@ public sealed class MinecraftWorld : IDisposable
         return new WorldOpenOptions
         {
             Writable = source.Writable,
-            IgnoreSessionLock = source.IgnoreSessionLock,
             ChunkRead = new ChunkReadOptions
             {
                 OnVersionMismatch = read.OnVersionMismatch,

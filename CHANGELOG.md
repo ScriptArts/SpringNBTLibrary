@@ -33,6 +33,8 @@ Java版26.4以降のワールド形式に対応し、5言語で見つかった�
 - `save_chunk`は、書く位置のチャンクに`flush`していない変更があると`INVALID_ARGUMENT`にする。先に`flush`する。Rustでは`chunk_mut`で書き換えたチャンクの複製を渡すとこのエラーになるので、書き換えたチャンクは`flush`で書き出す
 - 別のチャンクを`save_chunk`した位置で、前に`chunk`から受け取ったチャンクを変えても、その変更は`flush`で書き出されない。`chunk`で読み直してから変える
 - C# / Java / TypeScript / Python: `chunk`で受け取ったチャンクを変えてから別の次元やワールドの`save_chunk`へ渡すと、その変更は読んだ側の`flush`でも書き出される。これまでは渡した先にだけ書かれていた。写し先だけを変えるときは、写したあとに写し先を変える
+- ワールドを書き込みモードで開くとき、Minecraftが起動中かを確かめなくなった。これまではC#・Java・Python（Windowsを除く）が`session.lock`のロックを試し、起動中だと分かれば`IO`にしていた。書き込む前にMinecraftを終了する
+- `WorldOpenOptions`から`ignore_session_lock`を外した。指定しているコードからは消す。Pythonで`chunk_read`以降の引数を位置で渡しているコードは、位置が1つ前へずれる
 - TypeScript: 小数の座標と32ビットを超える座標は`INVALID_ARGUMENT`になる。プレイヤーの座標は`Math.floor`で切り捨ててから渡す
 - Python: `int`でない座標（`float`や`bool`）と32ビットを超える座標は`INVALID_ARGUMENT`になる。プレイヤーの座標は`math.floor`で切り捨ててから渡す。NumPyの整数などはそのまま渡せる
 - Python: `NbtList.insert`は範囲外の位置で`IndexError`を出す。末尾に足すときは`append`を使う
@@ -149,8 +151,6 @@ Java版26.4以降のワールド形式に対応し、5言語で見つかった�
 - 26.4以降のチャンクで、バイオームが1種類だけのセクションに`set_biome`を使うと、Minecraftが読めない長さの`data`を書き出していた
 - 同じ種類のブロックのプロパティだけを変えると、チェストの中身やティックの予約が消えていた
 - 座標が`Int`でない付随データがあると、C#・Java・TypeScript・Pythonの`set_block`が途中で失敗し、チャンクが半端に書き換わっていた
-- LinuxのC#とPythonで、起動中のMinecraftが使っているワールドを書き込みモードで開けていた
-- `session.lock`を開けないときやロックできないときに、C#・Java・Pythonがライブラリの外の例外を出すことがあった
 - 別に読んだチャンクを`save_chunk`すると、キャッシュに古い内容が残り、後の`flush`で書き戻した内容が失われることがあった
 - 未保存の変更があるチャンクを別の次元やワールドの`save_chunk`へ渡すと、変更が元の次元に保存されなかった
 - ワールドの`close`が書き出せない次元で止まり、残りの次元を書き出さなかった

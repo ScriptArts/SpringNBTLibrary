@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using SpringNBTLibrary.Anvil;
 using SpringNBTLibrary.Nbt;
 using SpringNBTLibrary.World;
@@ -1206,50 +1205,23 @@ public class WorldBehaviorTests
     // ------------------------------------------------------------------
 
     [Fact]
-    public void レコードロックで持たれていると書き込みで開けない()
+    public void session_lockをロックされていても書き込みで開いて保存できる()
     {
-        // レコードロックを持つ別プロセスはPythonで用意するので、POSIXだけで確かめる
-        if (OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         WithTempWorld(root =>
         {
             MakeWorld(root, (0, 0));
             string lockPath = Path.Combine(root, "session.lock");
-            File.WriteAllText(lockPath, "x");
 
-            // Minecraftと同じPOSIXのレコードロックを、別のプロセスで持つ
-            ProcessStartInfo start = new ProcessStartInfo("python3")
-            {
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-            };
-            start.ArgumentList.Add("-c");
-            start.ArgumentList.Add(
-                "import fcntl, sys\n"
-                + "handle = open(sys.argv[1], 'r+b')\n"
-                + "fcntl.lockf(handle.fileno(), fcntl.LOCK_EX)\n"
-                + "print('locked', flush=True)\n"
-                + "sys.stdin.read()\n");
-            start.ArgumentList.Add(lockPath);
-            using Process holder = Process.Start(start)!;
+            // 起動中のMinecraftと同じように、ロックしたまま持ち続ける
+            using FileStream holder = new FileStream(
+                lockPath, FileMode.Create, FileAccess.ReadWrite, FileShare.None);
 
-            try
+            using (MinecraftWorld world = OpenWritable(root))
             {
-                Assert.Equal("locked", holder.StandardOutput.ReadLine());
-                WorldOpenOptions options = new WorldOpenOptions { Writable = true };
-                Assert.Equal(ErrorCode.Io, CodeOf(() => MinecraftWorld.Open(root, options)));
-            }
-            finally
-            {
-                holder.StandardInput.Close();
-                holder.WaitForExit();
+                world.Dimension("minecraft:overworld")!.SetBlock(1, 0, 0, Block("minecraft:dirt"));
             }
 
-            // 解放されれば開ける
-            MinecraftWorld.Open(root, new WorldOpenOptions { Writable = true }).Close();
+            Assert.Equal(Block("minecraft:dirt"), SavedBlock(OverworldRegion(root), 0, 0, 1, 0, 0));
         });
     }
 

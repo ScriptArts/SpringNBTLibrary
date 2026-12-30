@@ -29,12 +29,8 @@ import io.github.scriptarts.springnbt.nbt.NbtList;
 import io.github.scriptarts.springnbt.nbt.NbtString;
 import io.github.scriptarts.springnbt.nbt.NbtTag;
 import io.github.scriptarts.springnbt.nbt.TagType;
-import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStreamReader;
 import java.nio.channels.FileChannel;
-import java.nio.channels.FileLock;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1050,48 +1046,21 @@ class WorldBehaviorTest {
     // ------------------------------------------------------------------
 
     @Test
-    @DisabledOnOs(OS.WINDOWS)
-    void レコードロックで持たれていると書き込みで開けない() throws Exception {
+    void session_lockをロックされていても書き込みで開いて保存できる() throws IOException {
         makeWorld(new int[] {0, 0});
         Path lockPath = work.resolve("session.lock");
-        Files.writeString(lockPath, "x");
 
-        // Minecraftと同じPOSIXのレコードロックを、別のプロセスで持つ
-        Process holder = new ProcessBuilder("python3", "-c",
-                "import fcntl, sys\n"
-                        + "handle = open(sys.argv[1], 'r+b')\n"
-                        + "fcntl.lockf(handle.fileno(), fcntl.LOCK_EX)\n"
-                        + "print('locked', flush=True)\n"
-                        + "sys.stdin.read()\n",
-                lockPath.toString())
-                .start();
+        // 起動中のMinecraftと同じように、ロックしたまま持ち続ける
+        try (FileChannel channel = FileChannel.open(
+                lockPath, StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+            channel.lock();
 
-        try (BufferedReader output = new BufferedReader(
-                new InputStreamReader(holder.getInputStream(), StandardCharsets.UTF_8))) {
-            assertEquals("locked", output.readLine());
-            WorldOpenOptions options = new WorldOpenOptions().setWritable(true);
-            assertEquals(ErrorCode.IO, codeOf(() -> MinecraftWorld.open(work, options)));
-        } finally {
-            holder.getOutputStream().close();
-            holder.waitFor();
+            try (MinecraftWorld world = openWritable()) {
+                world.dimension("minecraft:overworld").setBlock(1, 0, 0, block("minecraft:dirt"));
+            }
         }
 
-        // 解放されれば開ける
-        MinecraftWorld.open(work, new WorldOpenOptions().setWritable(true)).close();
-    }
-
-    @Test
-    void 同じプロセスがロックを持っていてもIO() throws IOException {
-        makeWorld(new int[] {0, 0});
-        Path lockPath = work.resolve("session.lock");
-        Files.writeString(lockPath, "x");
-
-        // Javaは同じプロセス内の重複したロックを例外にするので、それもIOとして返す
-        try (FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.WRITE);
-                FileLock lock = channel.lock()) {
-            WorldOpenOptions options = new WorldOpenOptions().setWritable(true);
-            assertEquals(ErrorCode.IO, codeOf(() -> MinecraftWorld.open(work, options)));
-        }
+        assertEquals(block("minecraft:dirt"), stored(work, "overworld", 1));
     }
 
     // ------------------------------------------------------------------
