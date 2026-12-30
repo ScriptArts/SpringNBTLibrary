@@ -27,7 +27,7 @@
 | `write_chunk` | `WriteChunk()` | `writeChunk()` | `writeChunk()` | `write_chunk()` | `write_chunk()` | チャンクをNBTとして、圧縮方式を指定して書き込む |
 | `write_chunk_raw` | `WriteChunkRaw()` | `writeChunkRaw()` | `writeChunkRaw()` | `write_chunk_raw()` | `write_chunk_raw()` | 圧縮済みのチャンクをそのまま書き込む |
 | **RegionFolder** | `RegionFolder` | `RegionFolder` | `RegionFolder` | `RegionFolder` | `RegionFolder` | リージョンファイルが並ぶディレクトリ1つ分（region/、entities/、poi/のいずれか） |
-| `cached_region_count` | `CachedRegionCount` | `cachedRegionCount()` | `cachedRegionCount()` | `cached_region_count` | `cached_region_count()` | いま開いているリージョンファイル数 |
+| `cached_region_count` | `CachedRegionCount` | `cachedRegionCount()` | `cachedRegionCount` | `cached_region_count` | `cached_region_count()` | いま開いているリージョンファイル数 |
 | `chunk_positions` | `ChunkPositions()` | `chunkPositions()` | `chunkPositions()` | `chunk_positions()` | `chunk_positions()` | このフォルダに存在する全チャンクの座標を列挙する |
 | `default_max_cached_regions` | `DefaultMaxCachedRegions` | `DEFAULT_MAX_CACHED_REGIONS` | `DEFAULT_MAX_CACHED_REGIONS` | `DEFAULT_MAX_CACHED_REGIONS` | `DEFAULT_MAX_CACHED_REGIONS` | 同時に開いておくリージョンファイル数の既定の上限 |
 | `delete_chunk` | `DeleteChunk()` | `deleteChunk()` | `deleteChunk()` | `delete_chunk()` | `delete_chunk()` |  |
@@ -38,7 +38,7 @@
 | `open` | `Open()` | `open()` | `open()` | `open()` | `open()` | リージョンフォルダを開く |
 | `open_with_limit` | — | — | — | — | `open_with_limit()` |  |
 | `read_chunk` | `ReadChunk()` | `readChunk()` | `readChunk()` | `read_chunk()` | `read_chunk()` |  |
-| `region` | `Region` | `region()` | `region()` | `region()` | `region()` | リージョンファイルを取得する |
+| `region` | `Region()` | `region()` | `region()` | `region()` | `region()` | リージョンファイルを取得する |
 | `region_positions` | `RegionPositions()` | `regionPositions()` | `regionPositions()` | `region_positions()` | `region_positions()` | このフォルダに存在するリージョンの座標を列挙する |
 | `write_chunk` | `WriteChunk()` | `writeChunk()` | `writeChunk()` | `write_chunk()` | `write_chunk()` | チャンクをNBTとして書き込む |
 | `write_chunk_nbt` | — | — | — | — | `write_chunk_nbt()` |  |
@@ -50,19 +50,19 @@
 | **ChunkPos** | `ChunkPos` | `ChunkPos` | `ChunkPos` | `ChunkPos` | `ChunkPos` | チャンクの絶対座標 |
 | `copy` | — | — | — | — | `clone()` |  |
 | `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
-| `index` | `Index` | `index()` | `index()` | `index()` | `index()` | ロケーションテーブル内の添字 (0..1023) |
-| `local_x` | `LocalX` | `localX()` | `localX()` | `local_x()` | `local_x()` | リージョン内でのX位置 (0..31) |
-| `local_z` | `LocalZ` | `localZ()` | `localZ()` | `local_z()` | `local_z()` | リージョン内でのZ位置 (0..31) |
-| `region` | `Region` | `region()` | `region()` | `region()` | `region()` | このチャンクを含むリージョンの座標 |
+| `index` | `Index` | `index()` | `index` | `index()` | `index()` | ロケーションテーブル内の添字 (0..1023) |
+| `local_x` | `LocalX` | `localX()` | `localX` | `local_x()` | `local_x()` | リージョン内でのX位置 (0..31) |
+| `local_z` | `LocalZ` | `localZ()` | `localZ` | `local_z()` | `local_z()` | リージョン内でのZ位置 (0..31) |
+| `region` | `Region` | `region()` | `region` | `region()` | `region()` | このチャンクを含むリージョンの座標 |
 | `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | `to_string()` |  |
 | `x` | `X` | `x()` | `x` | `x` | `x` | 絶対チャンクX座標 |
 | `z` | `Z` | `z()` | `z` | `z` | `z` | 絶対チャンクZ座標 |
 | **RegionPos** | `RegionPos` | `RegionPos` | `RegionPos` | `RegionPos` | `RegionPos` | リージョンの座標 |
 | `copy` | — | — | — | — | `clone()` |  |
 | `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
-| `file_name` | `FileName` | `fileName()` | `fileName()` | `file_name()` | `file_name()` | このリージョンのファイル名（r.X.Z.mca） |
+| `file_name` | `FileName` | `fileName()` | `fileName` | `file_name()` | `file_name()` | このリージョンのファイル名（r.X.Z.mca） |
 | `from_file_name` | `FromFileName()` | `fromFileName()` | `fromFileName()` | `from_file_name()` | `from_file_name()` | r.X.Z.mca形式のファイル名から座標を得る |
-| `key` | — | — | `key()` | — | — |  |
+| `key` | — | — | `key` | — | — |  |
 | `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | `to_string()` |  |
 | `x` | `X` | `x()` | `x` | `x` | `x` | リージョンX座標 |
 | `z` | `Z` | `z()` | `z` | `z` | `z` | リージョンZ座標 |
