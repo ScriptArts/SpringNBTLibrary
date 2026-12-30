@@ -53,31 +53,31 @@ NBTのタグ型・読み書き・SNBT。バージョンに依存しない純粋�
 | `equals` | `Equals()` | `equals()` | `equals()` | `==` | — |  |
 | `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | — |  |
 | `type` | `Type` | `type()` | `type` | `type` | — |  |
-| `value` | `Value` | `value()` | `value()` | `value` | — | 保持している値 |
+| `value` | `Value` | `value()` | `value` | `value` | — | 保持している値 |
 | **NbtShort** | `NbtShort` | `NbtShort` | `NbtShort` | `NbtShort` | — |  |
 | `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | — |  |
 | `equals` | `Equals()` | `equals()` | `equals()` | `==` | — |  |
 | `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | — |  |
 | `type` | `Type` | `type()` | `type` | `type` | — |  |
-| `value` | `Value` | `value()` | `value()` | `value` | — | 保持している値 |
+| `value` | `Value` | `value()` | `value` | `value` | — | 保持している値 |
 | **NbtInt** | `NbtInt` | `NbtInt` | `NbtInt` | `NbtInt` | — |  |
 | `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | — |  |
 | `equals` | `Equals()` | `equals()` | `equals()` | `==` | — |  |
 | `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | — |  |
 | `type` | `Type` | `type()` | `type` | `type` | — |  |
-| `value` | `Value` | `value()` | `value()` | `value` | — | 保持している値 |
+| `value` | `Value` | `value()` | `value` | `value` | — | 保持している値 |
 | **NbtLong** | `NbtLong` | `NbtLong` | `NbtLong` | `NbtLong` | — |  |
 | `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | — |  |
 | `equals` | `Equals()` | `equals()` | `equals()` | `==` | — |  |
 | `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | — |  |
 | `type` | `Type` | `type()` | `type` | `type` | — |  |
-| `value` | `Value` | `value()` | `value()` | `value` | — | 保持している値 |
+| `value` | `Value` | `value()` | `value` | `value` | — | 保持している値 |
 | **NbtFloat** | `NbtFloat` | `NbtFloat` | `NbtFloat` | `NbtFloat` | — |  |
 | `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | — |  |
 | `equals` | `Equals()` | `equals()` | `equals()` | `==` | — |  |
 | `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | — |  |
 | `type` | `Type` | `type()` | `type` | `type` | — |  |
-| `value` | `Value` | `value()` | `value()` | `value` | — | 保持している値 |
+| `value` | `Value` | `value()` | `value` | `value` | — | 保持している値 |
 | **NbtDouble** | `NbtDouble` | `NbtDouble` | `NbtDouble` | `NbtDouble` | — |  |
 | `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | — |  |
 | `equals` | `Equals()` | `equals()` | `equals()` | `==` | — |  |
@@ -114,11 +114,11 @@ NBTのタグ型・読み書き・SNBT。バージョンに依存しない純粋�
 | `to_string` | `ToString()` | `toString()` | `toString()` | `repr()` | `to_string()` |  |
 | `to_utf16` | — | — | — | — | `to_utf16()` |  |
 | `type` | `Type` | `type()` | `type` | `type` | — |  |
-| `value` | `Value` | `value()` | `value()` | `value` | — | 保持している値 |
+| `value` | `Value` | `value()` | `value` | `value` | — | 保持している値 |
 | **NbtList** | `NbtList` | `NbtList` | `NbtList` | `NbtList` | `NbtList` | TAG_List |
 | `clear` | `Clear()` | `clear()` | `clear()` | `clear()` | `clear()` |  |
 | `copy` | `Copy()` | `copy()` | `copy()` | `copy()` | `clone()` |  |
-| `element_type` | `ElementType` | `elementType()` | `elementType()` | `element_type` | `element_type()` |  |
+| `element_type` | `ElementType` | `elementType()` | `elementType` | `element_type` | `element_type()` |  |
 | `equals` | `Equals()` | `equals()` | `equals()` | `==` | `==` |  |
 | `get` | — | `get()` | `get()` | — | `get()` |  |
 | `remove` | `Remove()` | — | — | — | — |  |

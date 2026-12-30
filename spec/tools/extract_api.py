@@ -475,10 +475,13 @@ def split_parameters(text: str):
     return names
 
 
-def with_parens(line: str, name: str) -> str:
-    """宣言行を見て、メソッドなら`名前()`、プロパティなら`名前`を返す。"""
-    tail = line[line.index(name) + len(name):]
+def with_parens(name: str, tail: str) -> str:
+    """メソッドなら`名前()`、プロパティなら`名前`を返す。
 
+    `tail`には、宣言行のうち名前より後ろだけを渡す。
+    `Dimension? Dimension(string id)`のように、戻り値の型が名前と同じ宣言があるため、
+    行の中から名前を探すと型のほうを見つけてしまう。
+    """
     # 名前の直後が ( ならメソッド
     if tail.lstrip().startswith("("):
         return name + "()"
@@ -609,7 +612,8 @@ def extract_csharp() -> Api:
 
             if member_match is not None:
                 name = member_match.group(1)
-                api.add_member(current, normalize_member(name), with_parens(line, name),
+                actual = with_parens(name, line[member_match.end(1):])
+                api.add_member(current, normalize_member(name), actual,
                                doc.take())
             else:
                 doc.take()
@@ -708,7 +712,8 @@ def extract_java() -> Api:
 
             if member_match is not None:
                 name = member_match.group(1)
-                api.add_member(current, normalize_member(name), with_parens(line, name))
+                actual = with_parens(name, line[member_match.end(1):])
+                api.add_member(current, normalize_member(name), actual)
 
     return api
 
@@ -731,7 +736,8 @@ TS_FUNCTION = re.compile(r"^export\s+function\s+([A-Za-z0-9_]+)")
 TS_CONST = re.compile(r"^export\s+const\s+([A-Za-z0-9_]+)")
 
 TS_MEMBER = re.compile(
-    r"^  (?:static\s+|readonly\s+|override\s+)*(?:get\s+|set\s+)?\*?([A-Za-z0-9_]+)\s*[\(:<]")
+    r"^  (?:static\s+|readonly\s+|override\s+)*(?:(?P<accessor>get|set)\s+)?"
+    r"\*?(?P<name>[A-Za-z0-9_]+)\s*[\(:<]")
 
 TS_ENUM_VALUE = re.compile(r"^  ([A-Za-z0-9_]+)\s*=")
 
@@ -898,8 +904,14 @@ def extract_typescript() -> Api:
             member_match = TS_MEMBER.match(line)
 
             if member_match is not None:
-                name = member_match.group(1)
-                api.add_member(current, normalize_member(name), with_parens(line, name))
+                name = member_match.group("name")
+                actual = with_parens(name, line[member_match.end("name"):])
+
+                # getとsetで書いたものは、フィールドと同じく丸かっこを付けずに使う
+                if member_match.group("accessor") is not None:
+                    actual = name
+
+                api.add_member(current, normalize_member(name), actual)
 
     return api
 
