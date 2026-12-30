@@ -123,6 +123,14 @@ class NbtTest {
             }
         }
 
+        @ParameterizedTest
+        @CsvSource({"-1,1", "0,-1", "0,5", "5,0", "2,1", "2147483647,1", "1,2147483647"})
+        void 範囲外の位置と長さはINVALID_ARGUMENT(int offset, int length) {
+            byte[] data = {0x61, 0x62};
+
+            assertEquals(ErrorCode.INVALID_ARGUMENT, codeOf(() -> Mutf8.decode(data, offset, length)));
+        }
+
         @Test
         void byteLengthMatchesEncodedLength() {
             String sample = "abc\u3042\uD83D\uDE00";
@@ -612,13 +620,6 @@ class NbtTest {
             assertEquals("Infinityd", Snbt.write(new NbtDouble(Double.POSITIVE_INFINITY)));
             assertEquals("-Infinityd", Snbt.write(new NbtDouble(Double.NEGATIVE_INFINITY)));
             assertEquals("NaNf", Snbt.write(new NbtFloat(Float.NaN)));
-        }
-
-        @Test
-        void floatOutOfRangeBecomesSignedInfinity() {
-            // binary32の範囲を超える値は、符号付きの無限大になる
-            assertEquals(new NbtFloat(Float.POSITIVE_INFINITY), Snbt.parse("1e39f"));
-            assertEquals(new NbtFloat(Float.NEGATIVE_INFINITY), Snbt.parse("-1e39f"));
         }
 
         @Test

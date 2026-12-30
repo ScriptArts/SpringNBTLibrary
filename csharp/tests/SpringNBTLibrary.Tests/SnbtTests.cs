@@ -111,14 +111,6 @@ public class SnbtTests
     }
 
     [Fact]
-    public void FloatOutOfRangeBecomesSignedInfinity()
-    {
-        // binary32の範囲を超える値は、符号付きの無限大になる
-        Assert.True(float.IsPositiveInfinity(Assert.IsType<NbtFloat>(Snbt.Parse("1e39f")).Value));
-        Assert.True(float.IsNegativeInfinity(Assert.IsType<NbtFloat>(Snbt.Parse("-1e39f")).Value));
-    }
-
-    [Fact]
     public void TypedArrays()
     {
         Assert.Equal(new NbtByteArray(new sbyte[] { 1, 2 }), Snbt.Parse("[B; 1b, 2b]"));

@@ -90,11 +90,7 @@ public sealed class BlockState : IEquatable<BlockState>
         // 角括弧が無ければプロパティ無しのブロック名
         if (bracket < 0)
         {
-            if (text.Length == 0)
-            {
-                throw SpringNbtException.InvalidArgument("ブロック名が空");
-            }
-
+            CheckName(text);
             return new BlockState(text);
         }
 
@@ -104,6 +100,7 @@ public sealed class BlockState : IEquatable<BlockState>
         }
 
         string name = text.Substring(0, bracket);
+        CheckName(name);
         string body = text.Substring(bracket + 1, text.Length - bracket - 2);
         BlockState state = new BlockState(name);
 
@@ -122,8 +119,8 @@ public sealed class BlockState : IEquatable<BlockState>
                 throw SpringNbtException.InvalidArgument($"プロパティに '=' が無い: {pair}");
             }
 
-            string key = pair.Substring(0, equals).Trim();
-            string value = pair.Substring(equals + 1).Trim();
+            string key = SnbtParser.TrimWhitespace(pair.Substring(0, equals));
+            string value = SnbtParser.TrimWhitespace(pair.Substring(equals + 1));
 
             if (key.Length == 0)
             {
@@ -304,7 +301,8 @@ public sealed class BlockState : IEquatable<BlockState>
     /// </remarks>
     /// <param name="dataVersion">書き込み先のチャンクのDataVersion（1519以上）</param>
     /// <exception cref="SpringNbtException">
-    /// <paramref name="dataVersion"/>が1519未満の場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// <paramref name="dataVersion"/>が1519未満の場合と、
+    /// ブロック名かプロパティの名前か値がMUTF-8で65535バイトを超える場合（<see cref="ErrorCode.InvalidArgument"/>）
     /// </exception>
     public NbtTag ToNbtForDataVersion(int dataVersion)
     {
@@ -330,15 +328,7 @@ public sealed class BlockState : IEquatable<BlockState>
 
         NbtCompound result = new NbtCompound();
         result.Set("id", new NbtString(Name));
-        NbtCompound propertiesTag = new NbtCompound();
-
-        // 名前の昇順で並ぶ
-        foreach (KeyValuePair<string, string> entry in properties)
-        {
-            propertiesTag.Set(entry.Key, new NbtString(entry.Value));
-        }
-
-        result.Set("properties", propertiesTag);
+        result.Set("properties", PropertiesTag());
         return result;
     }
 
@@ -354,16 +344,42 @@ public sealed class BlockState : IEquatable<BlockState>
             return result;
         }
 
-        NbtCompound propertiesTag = new NbtCompound();
+        result.Set("Properties", PropertiesTag());
+        return result;
+    }
+
+    /// <summary>プロパティを、名前の昇順で並ぶCompoundにする</summary>
+    /// <exception cref="SpringNbtException">
+    /// 名前か値がMUTF-8で65535バイトを超える場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// </exception>
+    private NbtCompound PropertiesTag()
+    {
+        NbtCompound result = new NbtCompound();
 
         // 名前の昇順で並ぶ
         foreach (KeyValuePair<string, string> entry in properties)
         {
-            propertiesTag.Set(entry.Key, new NbtString(entry.Value));
+            // Compoundはキーの長さを調べないので、書き出すときに失敗しないようここで調べる
+            if (Mutf8.ByteLength(entry.Key) > Mutf8.MaxByteLength)
+            {
+                throw SpringNbtException.InvalidArgument($"プロパティの名前が長すぎる: MUTF-8で{Mutf8.MaxByteLength}バイトを超える");
+            }
+
+            result.Set(entry.Key, new NbtString(entry.Value));
         }
 
-        result.Set("Properties", propertiesTag);
         return result;
+    }
+
+    /// <summary>解析する文字列のブロック名で、名前空間とパスのどちらも空でないことを確かめる</summary>
+    private static void CheckName(string name)
+    {
+        int colon = name.IndexOf(':', StringComparison.Ordinal);
+
+        if (name.Length == 0 || colon == 0 || colon == name.Length - 1)
+        {
+            throw SpringNbtException.InvalidArgument($"ブロック名が不正: '{name}'");
+        }
     }
 
     /// <summary>名前空間が省略されていたら<c>minecraft:</c>を補う</summary>

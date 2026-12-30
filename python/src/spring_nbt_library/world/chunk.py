@@ -8,9 +8,10 @@
 from __future__ import annotations
 
 import enum
-from typing import Callable, Dict, List, Optional, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 from .. import MIN_SUPPORTED_DATA_VERSION, TARGET_DATA_VERSION
+from .._integers import I32_MAX, I32_MIN, describe, to_block_coordinates
 from ..errors import ErrorCode, SpringNbtError
 from ..nbt import NbtCompound, NbtInt, NbtIntArray, NbtList, NbtString, NbtTag, TagType
 from ._chunk_format import (
@@ -111,15 +112,14 @@ def _write_container(section: NbtCompound, key: str, written: NbtCompound,
 
 def _matches_position(entry: NbtCompound, x: int, y: int, z: int) -> bool:
     """付随データの要素が、指定の絶対座標を指しているか"""
-    entry_x = entry.opt_int("x")
-    entry_y = entry.opt_int("y")
-    entry_z = entry.opt_int("z")
+    # 座標がそろっていないか、Intでない要素は、対象かどうか判断できないので触らない
+    for key, expected in (("x", x), ("y", y), ("z", z)):
+        value = entry.opt(key)
 
-    # 座標を持たない要素は、対象かどうか判断できないので触らない
-    if entry_x is None or entry_y is None or entry_z is None:
-        return False
+        if not isinstance(value, NbtInt) or value.value != expected:
+            return False
 
-    return entry_x == x and entry_y == y and entry_z == z
+    return True
 
 
 def _strip_namespace(status: str) -> str:
@@ -261,7 +261,7 @@ class ChunkSection:
 
         # 光源専用のセクションはblock_statesを持たない
         if block_states is not None:
-            section.block_states = PalettedContainer.from_nbt(
+            section.block_states = PalettedContainer._from_nbt_shared(
                 block_states, BLOCKS_PER_SECTION, 4, options.lenient_bit_storage)
             section._container_keys["block_states"] = list(block_states.keys())
 
@@ -269,7 +269,7 @@ class ChunkSection:
 
         # 光源だけを持つセクションにはバイオームが無い
         if biomes is not None:
-            section.biomes = PalettedContainer.from_nbt(
+            section.biomes = PalettedContainer._from_nbt_shared(
                 biomes, biome_count, 1, options.lenient_bit_storage)
             section._container_keys["biomes"] = list(biomes.keys())
 
@@ -310,7 +310,12 @@ class ChunkSection:
     def to_nbt(self) -> NbtCompound:
         """NBTへ書き戻す
         解釈していないキーはそのまま残る
+        戻り値は元のNBTと何も共有しない複製
         """
+        return self._build_nbt().copy()
+
+    def _build_nbt(self) -> NbtCompound:
+        """解釈した部分を元のNBTへ書き戻し、そのNBTを返す（内部用）"""
         # 1.17までの形式は、セクションの直下のPaletteとBlockStatesへ書き戻す
         if self.block_states is not None \
                 and self._block_storage == BlockStorage.SECTION_PALETTE:
@@ -329,13 +334,13 @@ class ChunkSection:
         # 解釈したコンテナだけを書き戻す
         # 持たないキーは元のまま残す
         if self.block_states is not None:
-            _write_container(self.raw, "block_states", self.block_states.to_nbt(),
+            _write_container(self.raw, "block_states", self.block_states._to_nbt_shared(),
                              self._container_keys.get("block_states"))
 
         # 解釈したコンテナだけを書き戻す
         # 持たないキーは元のまま残す
         if self.biomes is not None:
-            _write_container(self.raw, "biomes", self.biomes.to_nbt(),
+            _write_container(self.raw, "biomes", self.biomes._to_nbt_shared(),
                              self._container_keys.get("biomes"))
 
         return self.raw
@@ -349,11 +354,30 @@ class ChunkSection:
         if self.biomes is not None:
             self.biomes.compact()
 
+    def _is_modified(self) -> bool:
+        """持っているコンテナのどれかが書き換えられたか（内部用）"""
+        # ブロックとバイオームの両方を見る
+        for container in (self.block_states, self.biomes):
+            # 持っているコンテナだけが印を持つ
+            if container is not None and container._modified:
+                return True
+
+        return False
+
+    def _clear_modified(self) -> None:
+        """コンテナの変更の印を下ろす（内部用）"""
+        # ブロックとバイオームの両方を下ろす
+        for container in (self.block_states, self.biomes):
+            # 持っているコンテナだけが印を持つ
+            if container is not None:
+                container._modified = False
+
 
 class Chunk:
     """チャンク1つ分"""
 
-    __slots__ = ("raw", "_sections", "_modified", "_format", "_format_data_version")
+    __slots__ = ("raw", "_sections", "_modified", "_format", "_format_data_version",
+                 "_read_position", "_read_coordinates")
 
     def __init__(self, raw: NbtCompound) -> None:
         self.raw = raw
@@ -363,6 +387,12 @@ class Chunk:
         # 世代を引けなかったチャンクはNoneのままで、元のNBTだけを持つ
         self._format: Optional[ChunkFormat] = None
         self._format_data_version = 0
+        # 次元がこのチャンクを読んだ位置
+        # 次元を通さずに作ったチャンクはNone
+        self._read_position: Optional[Tuple[int, int]] = None
+        # 次元が読んだときのxPosとzPos
+        # 読んだあとに書き換えられたかを調べるのに使う
+        self._read_coordinates: Optional[Tuple[int, int]] = None
 
     @property
     def data_version(self) -> int:
@@ -486,16 +516,31 @@ class Chunk:
         """このチャンクに変更が加わったか
 
         ブロックやバイオームを書き換えると立つ
+        セクションのコンテナを直接書き換えた場合も立つ
         :meth:`Dimension.flush`はこれが立っているチャンクだけを書き戻す
 
         ``raw``を直接いじった場合は立たないので、自分でTrueにすること
         """
-        return self._modified
+        if self._modified:
+            return True
+
+        # コンテナを直接書き換えた場合は、コンテナの側に印がある
+        for section in self._sections.values():
+            if section._is_modified():
+                return True
+
+        return False
 
     @is_modified.setter
     def is_modified(self, value: bool) -> None:
         """変更の印を付け外しする"""
         self._modified = value
+
+        # 下ろすときは、コンテナの印もあわせて下ろす
+        if not value:
+            # すべてのセクションの印を下ろす
+            for section in self._sections.values():
+                section._clear_modified()
 
     @property
     def section_ys(self) -> List[int]:
@@ -525,8 +570,8 @@ class Chunk:
         # 1.13より前の形式は、どの世代の部品でも読めない
         if override is not None and override < OLDEST_FORMAT_DATA_VERSION:
             raise SpringNbtError.invalid_argument(
-                "世代を選ぶDataVersionは%d以上でなければならない: %d"
-                % (OLDEST_FORMAT_DATA_VERSION, override))
+                "世代を選ぶDataVersionは%d以上でなければならない: %s"
+                % (OLDEST_FORMAT_DATA_VERSION, describe(override)))
 
         chunk = Chunk(nbt)
         chunk._check_data_version(effective)
@@ -556,8 +601,8 @@ class Chunk:
         # 選んだ世代と本体の包み方が食い違うなら、空のチャンクとして読み進めずにエラーにする
         if has_level != chunk._format.wrapped_in_level:
             raise SpringNbtError.malformed(
-                "DataVersion %dで選んだ形式と、ルートのLevelの有無が合わない"
-                % chunk._format_data_version)
+                "DataVersion %sで選んだ形式と、ルートのLevelの有無が合わない"
+                % describe(chunk._format_data_version))
 
         chunk._check_status_key(chunk._format)
         section_list = chunk._body().opt_list(chunk._format.sections_key)
@@ -596,8 +641,8 @@ class Chunk:
             # ほかの世代のキーがあれば、形式を取り違えている
             if body.contains_key(key):
                 raise SpringNbtError.malformed(
-                    "DataVersion %dで選んだ形式の生成段階のキーは%sだが、%sを持つ"
-                    % (self._format_data_version, chunk_format.status_key, key))
+                    "DataVersion %sで選んだ形式の生成段階のキーは%sだが、%sを持つ"
+                    % (describe(self._format_data_version), chunk_format.status_key, key))
 
     def _own_data_version(self) -> Optional[int]:
         """チャンク自身のDataVersion
@@ -627,8 +672,15 @@ class Chunk:
     def to_nbt(self, options: Optional[ChunkWriteOptions] = None) -> NbtCompound:
         """NBTへ書き戻す
         全セクションを読んだときの世代の形式で、読んだときの並びのまま書き戻し、他のキーはそのまま残す
+        戻り値は元のNBTと何も共有しない複製
 
         :raises SpringNbtError: DataVersionが扱える形式より古く、かつ書き戻しが許可されていない場合
+        """
+        return self._build_nbt(options).copy()
+
+    def _build_nbt(self, options: Optional[ChunkWriteOptions]) -> NbtCompound:
+        """セクションを元のNBTへ書き戻し、そのNBTを返す（内部用）
+        次元の書き戻しは、複製を作らずにこれを使う
         """
         if options is None:
             effective = _DEFAULT_WRITE
@@ -657,10 +709,44 @@ class Chunk:
 
         # 読んだときの並びで書き出す
         for section in self._sections.values():
-            section_list.append(section.to_nbt())
+            section_list.append(section._build_nbt())
 
         self._body().set(self._format.sections_key, section_list)
         return self.raw
+
+    def _mark_read(self, position: Tuple[int, int]) -> None:
+        """次元が読んだ位置を覚える（内部用）"""
+        self._read_position = position
+        self._read_coordinates = self._stored_coordinates()
+
+    def _save_target(self) -> Tuple[int, int]:
+        """次元がこのチャンクを書き戻す位置（内部用）
+        読んだあとにxPosとzPosを書き換えていないチャンクは読んだ位置、ほかはxPosとzPosの位置
+        """
+        # xPosやzPosが位置と食い違うチャンクで、ほかのチャンクを上書きしないようにする
+        if self._read_position is not None \
+                and self._stored_coordinates() == self._read_coordinates:
+            return self._read_position
+
+        return (self.x, self.z)
+
+    def _stored_coordinates(self) -> Optional[Tuple[int, int]]:
+        """xPosとzPos、どちらかが無いかIntでなければNone（内部用）"""
+        body = self.raw
+        level = self.raw.opt("Level")
+
+        # 1.17までの形式は、本体がLevelの中にある
+        if isinstance(level, NbtCompound):
+            body = level
+
+        x = body.opt("xPos")
+        z = body.opt("zPos")
+
+        # 型の違う値は読み込みを失敗させないように無いものとする
+        if isinstance(x, NbtInt) and isinstance(z, NbtInt):
+            return (x.value, z.value)
+
+        return None
 
     def _body(self) -> NbtCompound:
         """チャンクの本体
@@ -699,8 +785,8 @@ class Chunk:
         # 1.17まではバイオームを数値のIDで持ち、名前では読み書きできない
         if not _has_named_biomes(chunk_format):
             raise SpringNbtError.unsupported_feature(
-                "DataVersion %dのチャンクはバイオームを数値のIDで持つ。"
-                "get_biome_id / set_biome_idを使うこと" % self._format_data_version)
+                "DataVersion %sのチャンクはバイオームを数値のIDで持つ。"
+                "get_biome_id / set_biome_idを使うこと" % describe(self._format_data_version))
 
         return chunk_format
 
@@ -715,8 +801,8 @@ class Chunk:
         # 1.18以降はバイオームを名前で持ち、数値のIDでは読み書きできない
         if _has_named_biomes(chunk_format):
             raise SpringNbtError.unsupported_feature(
-                "DataVersion %dのチャンクはバイオームを名前で持つ。"
-                "get_biome / set_biomeを使うこと" % self._format_data_version)
+                "DataVersion %sのチャンクはバイオームを名前で持つ。"
+                "get_biome / set_biomeを使うこと" % describe(self._format_data_version))
 
         return chunk_format
 
@@ -747,13 +833,32 @@ class Chunk:
         :param z: チャンク内相対Z座標 (0..15)
         :return: ブロック
         セクションが無い、またはblock_statesを持たない場合はNone
-        :raises SpringNbtError: 元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）
+        :raises SpringNbtError: 座標がi32に収まる整数でないか、XとZが0..15の外の場合（INVALID_ARGUMENT）、
+            元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）
         """
-        chunk_format = self._require_format()
-        _check_local_coordinates(x, z)
-        section = self.section(y >> 4)
+        # 何度も呼ばれるので、ふつうのintは関数を呼ばずにここで確かめる
+        if not (type(x) is int and type(y) is int and type(z) is int
+                and I32_MIN <= x <= I32_MAX and I32_MIN <= y <= I32_MAX and I32_MIN <= z <= I32_MAX):
+            x, y, z = to_block_coordinates(x, y, z)
 
-        if section is None or not section.has_block_states:
+        return self._get_block(x, y, z)
+
+    def _get_block(self, x: int, y: int, z: int) -> Optional[BlockState]:
+        """確かめ済みの整数の座標でブロックを取得する（内部用）"""
+        chunk_format = self._format
+
+        # 何度も呼ばれるので、世代を引けなかったときだけ関数を呼んでエラーにする
+        if chunk_format is None:
+            chunk_format = self._require_format()
+
+        # チャンクの中の座標も、範囲外のときだけ関数を呼んでエラーにする
+        if not (0 <= x <= 15 and 0 <= z <= 15):
+            _check_local_coordinates(x, z)
+
+        section = self._sections.get(y >> 4)
+
+        # セクションかブロックが無ければ、返す値が無い
+        if section is None or section.block_states is None:
             return None
 
         # パレットの要素の形は世代で違うので、世代ごとに決めたDataVersionで読む
@@ -765,16 +870,20 @@ class Chunk:
 
         ``minecraft:oak_stairs[facing=north]``の形の文字列でも指定できる
 
-        置き換えによって不整合になる付随データ（``block_entities`` /
+        別の種類のブロックへ置き換えると不整合になる付随データ（``block_entities`` /
         ``block_ticks`` / ``fluid_ticks``のうち、その座標を指すもの）は同時に取り除く
+        同じ種類でプロパティだけを変えた場合は残す
         1.17までの形式では、``Level``の中の``TileEntities`` / ``TileTicks`` / ``LiquidTicks``から取り除く
         残すとブロックと中身が食い違い、Minecraft側で予期しない挙動になるため
 
         パレットには、チャンクを読んだときの世代の形式で入れる
 
-        :raises SpringNbtError: 対象のセクションが無い、またはblock_statesを持たない場合、
+        :raises SpringNbtError: 対象のセクションが無い、またはblock_statesを持たない場合と、
+            ブロックやプロパティの名前、値がMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）、
             元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）
         """
+        x, y, z = to_block_coordinates(x, y, z)
+
         # 文字列で渡されたらBlockStateへ直してから進む
         if isinstance(state, str):
             state = BlockState.parse(state)
@@ -791,24 +900,38 @@ class Chunk:
 
         # 同じ状態を置き直すだけなら、付随データを触る理由がない
         # プロパティの並び順に左右されないよう、NBTではなくBlockStateとして比べる
-        current = self.get_block(x, y, z)
+        current = self._get_block(x, y, z)
 
         if current is not None and current == state:
             return
 
+        # 同じ種類のブロックなら、中身やティックの予約はそのまま有効
+        removals: List[Tuple[NbtList, int]] = []
+
+        # 途中で失敗してチャンクが半端に変わらないよう、取り除く要素はブロックを置く前に調べる
+        if current is None or current.name != state.name:
+            removals = self._find_block_data(chunk_format, x, y, z)
+
         # 書き戻すときに読んだときと同じ形式になるよう、世代ごとに決めたDataVersionで読み書きする
         entry = _palette_entry_for(section.block_states, state, chunk_format.palette_data_version)
-        section.block_states.set(block_index(x, y, z), entry)
-        self._remove_block_data(chunk_format, x, y, z)
+        # パレットに足すのは今作ったタグなので、複製しない
+        section.block_states._set_owned(block_index(x, y, z), entry)
+
+        # 後ろの位置から並んでいるので、削除しても残りの位置はずれない
+        for values, position in removals:
+            del values[position]
+
         self._modified = True
 
-    def _remove_block_data(self, chunk_format: ChunkFormat, x: int, y: int, z: int) -> None:
-        """その座標を指す付随データを取り除く
+    def _find_block_data(self, chunk_format: ChunkFormat,
+                         x: int, y: int, z: int) -> List[Tuple[NbtList, int]]:
+        """その座標を指す付随データの、リストと位置の組を返す
 
         ``block_entities`` / ``block_ticks`` / ``fluid_ticks``の要素は
         いずれも``x`` ``y`` ``z``を**絶対座標**で持つ
         1.17までの形式の``TileEntities`` / ``TileTicks`` / ``LiquidTicks``も同じ
         """
+        found: List[Tuple[NbtList, int]] = []
         absolute_x = (self.x * 16) + x
         absolute_z = (self.z * 16) + z
         body = self._body()
@@ -820,14 +943,16 @@ class Chunk:
             if values is None or len(values) == 0:
                 continue
 
-            # 後ろから削ると、削除しても残りの添字がずれない
+            # 後ろから順に集める
             for position in range(len(values) - 1, -1, -1):
                 entry = values[position]
 
-                # 座標を持つ要素のうち、指定の位置を指すものだけを取り除く
+                # 座標を持つ要素のうち、指定の位置を指すものだけが対象
                 if isinstance(entry, NbtCompound) and _matches_position(
                         entry, absolute_x, y, absolute_z):
-                    del values[position]
+                    found.append((values, position))
+
+        return found
 
     def get_biome(self, x: int, y: int, z: int) -> Optional[str]:
         """バイオームを取得する
@@ -837,6 +962,7 @@ class Chunk:
         :raises SpringNbtError: 元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）、
             バイオームを数値のIDで持つ1.17までの形式の場合（UNSUPPORTED_FEATURE）
         """
+        x, y, z = to_block_coordinates(x, y, z)
         chunk_format = self._require_named_biomes()
         _check_local_coordinates(x, z)
         section = self.section(y >> 4)
@@ -856,10 +982,12 @@ class Chunk:
         """バイオームを設定する
         26.4以降の形式は指定した1ブロックだけ、26.3までの形式はその座標を含む4×4×4の枠を変える
 
-        :raises SpringNbtError: 対象のセクションが無い、またはバイオームを持たない場合、
+        :raises SpringNbtError: 対象のセクションが無い、またはバイオームを持たない場合と、
+            バイオーム名がMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）、
             元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）、
             バイオームを数値のIDで持つ1.17までの形式の場合（UNSUPPORTED_FEATURE）
         """
+        x, y, z = to_block_coordinates(x, y, z)
         chunk_format = self._require_named_biomes()
         _check_local_coordinates(x, z)
         section_y = y >> 4
@@ -869,7 +997,8 @@ class Chunk:
             raise SpringNbtError.invalid_argument(
                 "Y=%d を含むセクション（Y=%d）が無いか、バイオームを持たない" % (y, section_y))
 
-        section.biomes.set(_named_biome_index(chunk_format, x, y, z), NbtString(biome))
+        # パレットに足すのは今作ったタグなので、複製しない
+        section.biomes._set_owned(_named_biome_index(chunk_format, x, y, z), NbtString(biome))
         self._modified = True
 
     def get_biome_id(self, x: int, y: int, z: int) -> Optional[int]:
@@ -888,6 +1017,7 @@ class Chunk:
         :raises SpringNbtError: 元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）、
             バイオームを名前で持つ1.18以降の形式の場合（UNSUPPORTED_FEATURE）
         """
+        x, y, z = to_block_coordinates(x, y, z)
         chunk_format = self._require_biome_ids()
         _check_local_coordinates(x, z)
         biomes = self._biome_ids(chunk_format)
@@ -916,6 +1046,7 @@ class Chunk:
             元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）、
             バイオームを名前で持つ1.18以降の形式の場合（UNSUPPORTED_FEATURE）
         """
+        x, y, z = to_block_coordinates(x, y, z)
         chunk_format = self._require_biome_ids()
         _check_local_coordinates(x, z)
         index = _biome_id_2d_index(x, z)
@@ -963,7 +1094,8 @@ class Chunk:
         # 書き足さない世代では、isLightOnの無いチャンクは光源の印を持たない
         if not chunk_format.adds_light_flag and "isLightOn" not in body:
             raise SpringNbtError.unsupported_feature(
-                "DataVersion %dのチャンクはisLightOnを持たない" % self._format_data_version)
+                "DataVersion %sのチャンクはisLightOnを持たない"
+                % describe(self._format_data_version))
 
         body.set_byte("isLightOn", 0)
         self._modified = True

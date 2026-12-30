@@ -169,8 +169,9 @@ EXPECTED_MEMBER_GAPS = {
     # 他言語は位置指定のremove_atだけを提供する
     ("NbtList", "remove"): ["java", "typescript", "python", "rust"],
 
-    # C#は添字子list[i]で取り出すのが作法
+    # C#は添字子list[i]で取り出し、差し替えるのが作法
     ("NbtList", "get"): ["csharp"],
+    ("NbtList", "set"): ["csharp"],
 
     # TypeScriptのオプションは素のオブジェクトなので、
     # { compression: Compression.None }をそのまま書く

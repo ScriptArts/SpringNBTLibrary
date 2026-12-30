@@ -51,16 +51,32 @@ public sealed class Cuboid : IEquatable<Cuboid>
     public int MaxZ { get; }
 
     /// <summary>X方向の長さ</summary>
-    public int SizeX => MaxX - MinX + 1;
+    public long SizeX => (long)MaxX - MinX + 1;
 
     /// <summary>Y方向の長さ</summary>
-    public int SizeY => MaxY - MinY + 1;
+    public long SizeY => (long)MaxY - MinY + 1;
 
     /// <summary>Z方向の長さ</summary>
-    public int SizeZ => MaxZ - MinZ + 1;
+    public long SizeZ => (long)MaxZ - MinZ + 1;
 
     /// <summary>含まれるブロックの個数</summary>
-    public long Volume => (long)SizeX * SizeY * SizeZ;
+    /// <exception cref="SpringNbtException">
+    /// 個数が64bit整数に収まらない場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// </exception>
+    public long Volume
+    {
+        get
+        {
+            try
+            {
+                return checked(SizeX * SizeY * SizeZ);
+            }
+            catch (OverflowException error)
+            {
+                throw new SpringNbtException(ErrorCode.InvalidArgument, $"体積が64bit整数に収まらない: {this}", error);
+            }
+        }
+    }
 
     /// <summary>その座標が範囲に含まれるか</summary>
     public bool Contains(int x, int y, int z) =>
@@ -73,15 +89,16 @@ public sealed class Cuboid : IEquatable<Cuboid>
     public IEnumerable<BlockPos> Positions()
     {
         // Xがいちばん内側で動くので、同じチャンクの並びを続けて扱える
-        for (int y = MinY; y <= MaxY; y++)
+        // intの上限まで進んでも終わるように、longで数える
+        for (long y = MinY; y <= MaxY; y++)
         {
             // Zを進めながら、その行のXを端から端まで返す
-            for (int z = MinZ; z <= MaxZ; z++)
+            for (long z = MinZ; z <= MaxZ; z++)
             {
                 // Xはチャンク内で連続するので、まとめて扱える
-                for (int x = MinX; x <= MaxX; x++)
+                for (long x = MinX; x <= MaxX; x++)
                 {
-                    yield return new BlockPos(x, y, z);
+                    yield return new BlockPos((int)x, (int)y, (int)z);
                 }
             }
         }

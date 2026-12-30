@@ -1,6 +1,7 @@
 //! ブロック座標と範囲の統合テスト
 
 use spring_nbt_library::anvil::ChunkPos;
+use spring_nbt_library::error::ErrorCode;
 use spring_nbt_library::world::{BlockPos, Cuboid};
 
 #[test]
@@ -15,10 +16,27 @@ fn resolves_chunk_and_local_coordinates() {
 
 #[test]
 fn offsets_each_axis() {
-    let moved = BlockPos::new(1, 2, 3).offset(10, -20, 30);
+    let moved = BlockPos::new(1, 2, 3).offset(10, -20, 30).unwrap();
 
     assert_eq!(moved, BlockPos::new(11, -18, 33));
     assert_ne!(moved, BlockPos::new(11, -18, 34));
+}
+
+#[test]
+fn offset_outside_i32_is_invalid_argument() {
+    let corner = BlockPos::new(i32::MAX, i32::MIN, 0);
+
+    // 上端と下端のどちらを超えても同じ
+    for (dx, dy, dz) in [(1, 0, 0), (0, -1, 0), (i32::MAX, 0, 0)] {
+        let error = corner.offset(dx, dy, dz).unwrap_err();
+        assert_eq!(ErrorCode::InvalidArgument, error.code(), "({dx}, {dy}, {dz})");
+    }
+
+    // i32の端ちょうどまでは動かせる
+    assert_eq!(
+        BlockPos::new(i32::MAX, i32::MIN, i32::MAX),
+        BlockPos::new(i32::MAX - 1, i32::MIN + 1, 0).offset(1, -1, i32::MAX).unwrap()
+    );
 }
 
 #[test]
@@ -47,7 +65,7 @@ fn walks_every_position_inside() {
     let box_ = Cuboid::of(0, 0, 0, 1, 2, 3);
     let positions: Vec<BlockPos> = box_.positions().collect();
 
-    assert_eq!(positions.len() as i64, box_.volume());
+    assert_eq!(positions.len() as i64, box_.volume().unwrap());
     assert_eq!(positions.len(), 2 * 3 * 4);
 
     // 並びはY、Z、Xの順で、Xがいちばん内側で動く
@@ -61,6 +79,6 @@ fn walks_every_position_inside() {
 fn one_block_box_has_volume_one() {
     let box_ = Cuboid::of(5, 5, 5, 5, 5, 5);
 
-    assert_eq!(box_.volume(), 1);
+    assert_eq!(box_.volume().unwrap(), 1);
     assert_eq!(box_.positions().count(), 1);
 }

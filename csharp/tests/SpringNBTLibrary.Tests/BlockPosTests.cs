@@ -28,6 +28,28 @@ public class BlockPosTests
         Assert.False(moved.Equals(new BlockPos(11, -18, 34)));
     }
 
+    [Theory]
+    [InlineData(int.MaxValue, 0, 0, 1, 0, 0)]
+    [InlineData(0, int.MaxValue, 0, 0, 1, 0)]
+    [InlineData(0, 0, int.MaxValue, 0, 0, 1)]
+    [InlineData(int.MinValue, 0, 0, -1, 0, 0)]
+    [InlineData(0, int.MinValue, 0, 0, -1, 0)]
+    [InlineData(0, 0, -1, 0, 0, int.MinValue)]
+    public void OffsetsOverflowingIntAreInvalid(int x, int y, int z, int dx, int dy, int dz)
+    {
+        // 収まらない結果は、丸めずにエラーにする
+        SpringNbtException error = Assert.Throws<SpringNbtException>(() => new BlockPos(x, y, z).Offset(dx, dy, dz));
+        Assert.Equal(ErrorCode.InvalidArgument, error.Code);
+    }
+
+    [Fact]
+    public void OffsetsReachBothEndsOfInt()
+    {
+        BlockPos moved = new BlockPos(int.MaxValue - 1, int.MinValue + 1, -1).Offset(1, -1, int.MinValue + 1);
+
+        Assert.Equal(new BlockPos(int.MaxValue, int.MinValue, int.MinValue), moved);
+    }
+
     [Fact]
     public void NormalizesTheOrderOfTheTwoCorners()
     {

@@ -11,10 +11,17 @@ import java.util.UUID;
  */
 final class SnbtParser {
 
-    private static final String WIDTH_SUFFIXES = "bBsSlLfFdD";
+    /**
+     * ネストの深さの上限
+     * バイナリの読み込みの既定値と同じ
+     */
+    static final int MAX_DEPTH = 512;
 
     private final String text;
     private int position;
+
+    /** 入れ子になっているbool() / uuid()の数 */
+    private int functionDepth;
 
     SnbtParser(String text) {
         this.text = text;
@@ -26,7 +33,7 @@ final class SnbtParser {
      * 末尾に余りがあれば例外
      */
     NbtTag parseWhole() {
-        NbtTag value = parseValue();
+        NbtTag value = parseValue(1);
         skipWhitespace();
 
         // 値の後に余分な文字が残っていたら、書き手の意図と違う解釈をしている
@@ -37,8 +44,13 @@ final class SnbtParser {
         return value;
     }
 
-    private NbtTag parseValue() {
+    /**
+     * 値を1つ読む
+     * 深さはバイナリの読み込みと同じく、ルートを1段目として数える
+     */
+    private NbtTag parseValue(int depth) {
         skipWhitespace();
+        checkDepth(depth);
 
         if (position >= text.length()) {
             throw malformed("値が来るべき位置で入力が尽きた");
@@ -47,21 +59,31 @@ final class SnbtParser {
         char c = text.charAt(position);
 
         if (c == '{') {
-            return parseCompound();
+            return parseCompound(depth);
         }
 
         if (c == '[') {
-            return parseListOrArray();
+            return parseListOrArray(depth);
         }
 
         if (c == '"' || c == '\'') {
             return new NbtString(parseQuotedString());
         }
 
-        return parseUnquoted();
+        return parseUnquoted(depth, TagType.INT);
     }
 
-    private NbtCompound parseCompound() {
+    /**
+     * 深さが上限を超えていたら例外
+     * 再帰でスタックが尽きる前に止める
+     */
+    static void checkDepth(int depth) {
+        if (depth > MAX_DEPTH) {
+            throw SpringNbtException.limitExceeded("SNBTのネストが深すぎる (上限 " + MAX_DEPTH + ")");
+        }
+    }
+
+    private NbtCompound parseCompound(int depth) {
         expect('{');
         NbtCompound compound = new NbtCompound();
         skipWhitespace();
@@ -85,7 +107,7 @@ final class SnbtParser {
             String key = parseKey();
             skipWhitespace();
             expect(':');
-            compound.set(key, parseValue());
+            compound.set(key, parseValue(depth + 1));
 
             skipWhitespace();
             char next = peek();
@@ -101,23 +123,32 @@ final class SnbtParser {
         }
     }
 
-    private NbtTag parseListOrArray() {
+    private NbtTag parseListOrArray(int depth) {
         expect('[');
+        int afterBracket = position;
 
         // "[B;"のような型付き配列かどうかを先に判定する
-        if (position + 1 < text.length() && text.charAt(position + 1) == ';') {
-            char marker = text.charAt(position);
+        // 型の文字の前後には空白を置ける
+        skipWhitespace();
+        char marker = peekOrNul();
 
-            if (marker == 'B' || marker == 'I' || marker == 'L') {
-                position += 2;
-                return parseTypedArray(marker);
+        if (marker == 'B' || marker == 'I' || marker == 'L') {
+            position += 1;
+            skipWhitespace();
+
+            // 型の文字の後ろに;があれば型付き配列
+            if (peekOrNul() == ';') {
+                position += 1;
+                return parseTypedArray(marker, depth);
             }
         }
 
-        return parseList();
+        // 型付き配列でなければ、角括弧の直後に戻ってListとして読む
+        position = afterBracket;
+        return parseList(depth);
     }
 
-    private NbtList parseList() {
+    private NbtList parseList(int depth) {
         NbtList list = new NbtList();
         skipWhitespace();
 
@@ -137,7 +168,7 @@ final class SnbtParser {
                 return list;
             }
 
-            NbtTag value = parseValue();
+            NbtTag value = parseValue(depth + 1);
 
             // 異種リストはバイナリNBTへ写せないため受理しない
             if (list.elementType() != TagType.END && list.elementType() != value.type()) {
@@ -161,7 +192,16 @@ final class SnbtParser {
         }
     }
 
-    private NbtTag parseTypedArray(char marker) {
+    private NbtTag parseTypedArray(char marker, int depth) {
+        TagType elementType = TagType.INT;
+
+        // 接尾辞の無い整数は、配列の要素の型で読む
+        if (marker == 'B') {
+            elementType = TagType.BYTE;
+        } else if (marker == 'L') {
+            elementType = TagType.LONG;
+        }
+
         List<Long> values = new ArrayList<>();
         skipWhitespace();
 
@@ -179,7 +219,7 @@ final class SnbtParser {
                     break;
                 }
 
-                values.add(toIntegral(parseValue()));
+                values.add(toIntegral(parseArrayElement(elementType, depth)));
 
                 skipWhitespace();
                 char next = peek();
@@ -240,6 +280,23 @@ final class SnbtParser {
     }
 
     /**
+     * 型付き配列の要素を1つ読む
+     * 要素は配列の中に直接並ぶので、深さには数えない
+     */
+    private NbtTag parseArrayElement(TagType elementType, int depth) {
+        skipWhitespace();
+        char first = peek();
+
+        // 入れ子や文字列は整数にならないので、読み進める前に弾く
+        // ここで読み進めると、深さを数えないまま再帰が続いてしまう
+        if (first == '{' || first == '[' || first == '"' || first == '\'') {
+            throw malformed("型付き配列の要素が整数でない: '" + first + "'");
+        }
+
+        return parseUnquoted(depth, elementType);
+    }
+
+    /**
      * 整数タグから値を取り出す
      * 整数以外なら例外
      */
@@ -265,6 +322,7 @@ final class SnbtParser {
                 throw malformed("Compound のキーが UTF-8 に写せない（孤立サロゲートを含む）");
             }
 
+            checkKeyLength(quoted);
             return quoted;
         }
 
@@ -274,7 +332,24 @@ final class SnbtParser {
             throw malformed("Compound のキーが空");
         }
 
+        checkKeyLength(bare);
         return bare;
+    }
+
+    /**
+     * バイナリNBTに書けない長さのキーは、解析の時点で弾く
+     * 文字列の値は{@link NbtString}が同じ検査をする
+     */
+    private static void checkKeyLength(String key) {
+        // 1文字は最大3バイトなので、短いキーは数えなくてよい
+        if (key.length() <= Mutf8.MAX_BYTE_LENGTH / 3) {
+            return;
+        }
+
+        if (Mutf8.byteLength(key) > Mutf8.MAX_BYTE_LENGTH) {
+            throw SpringNbtException.invalidArgument(
+                    "キーが長すぎる: MUTF-8で" + Mutf8.MAX_BYTE_LENGTH + "バイトを超える");
+        }
     }
 
     private String parseQuotedString() {
@@ -365,16 +440,21 @@ final class SnbtParser {
 
     /** Unicode文字名によるエスケープ{@code \N{...}}を読む */
     private void appendNamedCharacter(StringBuilder builder) {
-        expect('{');
+        // \N{名前}の形になっていなければ、壊れた入力とする
+        if (peekOrNul() != '{') {
+            throw malformed("文字名エスケープに '{' が無い");
+        }
+
+        position += 1;
         int start = position;
 
-        // 閉じ波括弧まで名前を読む
-        while (position < text.length() && text.charAt(position) != '}') {
+        // 名前に使える文字を読み進める
+        while (position < text.length() && isNameChar(text.charAt(position))) {
             position += 1;
         }
 
-        if (position >= text.length()) {
-            throw malformed("文字名エスケープが閉じられていない");
+        if (position == start || peekOrNul() != '}') {
+            throw malformed("文字名エスケープの名前が不正");
         }
 
         String name = text.substring(start, position);
@@ -386,7 +466,16 @@ final class SnbtParser {
                 "文字名によるエスケープには対応していない: \\N{" + name + "}");
     }
 
-    private NbtTag parseUnquoted() {
+    /** Unicodeの文字名に使える文字か */
+    private static boolean isNameChar(char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == ' ';
+    }
+
+    /**
+     * 引用符なしの値を読む
+     * 接尾辞の無い整数は{@code integerType}で読む
+     */
+    private NbtTag parseUnquoted(int depth, TagType integerType) {
         String token = readBareToken();
 
         if (token.isEmpty()) {
@@ -396,298 +485,481 @@ final class SnbtParser {
         // bool(...) / uuid(...)の関数呼び出し
         skipWhitespace();
         if (peekOrNul() == '(' && (token.equals("bool") || token.equals("uuid"))) {
-            return parseFunction(token);
+            return parseFunction(token, depth);
         }
 
-        if (token.equals("true")) {
+        // trueとfalseは、ASCIIの大文字と小文字を区別しない
+        if (token.equalsIgnoreCase("true")) {
             return new NbtByte((byte) 1);
         }
 
-        if (token.equals("false")) {
+        if (token.equalsIgnoreCase("false")) {
             return new NbtByte((byte) 0);
         }
 
-        NbtTag number = tryParseNumber(token);
+        NbtTag special = tryParseSpecial(token);
 
-        if (number != null) {
-            return number;
+        if (special != null) {
+            return special;
+        }
+
+        // 数字や符号で始まる値は数値として読む
+        // 文法に合わなければ文字列にせずエラーにする
+        char head = token.charAt(0);
+
+        if (head == '+' || head == '-' || head == '.' || (head >= '0' && head <= '9')) {
+            return parseNumber(token, integerType);
         }
 
         return new NbtString(token);
     }
 
-    private NbtTag parseFunction(String name) {
+    private NbtTag parseFunction(String name, int depth) {
         expect('(');
-        NbtTag argument = parseValue();
+
+        // 引数の入れ子は値の深さに含めず、関数だけで数える
+        functionDepth += 1;
+        checkDepth(functionDepth);
         skipWhitespace();
+        char first = peekOrNul();
+
+        // 引数は数値か文字列だけなので、入れ子は読み進める前に弾く
+        if (first == '{' || first == '[') {
+            throw malformed(name + "()の引数に入れ子は渡せない");
+        }
+
+        NbtTag argument = parseValue(depth);
+        skipWhitespace();
+
+        // 引数の後ろのカンマは許す
+        if (peekOrNul() == ',') {
+            position += 1;
+        }
+
         expect(')');
+        functionDepth -= 1;
 
         if (name.equals("bool")) {
-            // 0以外を真とする
-            if (toIntegral(argument) != 0) {
-                return new NbtByte((byte) 1);
-            }
-
-            return new NbtByte((byte) 0);
+            return toBoolean(argument);
         }
 
         return uuidToIntArray(argument);
     }
 
+    /**
+     * {@code bool()}の結果を作る
+     * 0以外の数値は1、NaNも1になる
+     */
+    private NbtByte toBoolean(NbtTag argument) {
+        double number = switch (argument) {
+            case NbtByte value -> value.value();
+            case NbtShort value -> value.value();
+            case NbtInt value -> value.value();
+            case NbtLong value -> value.value();
+            case NbtFloat value -> value.value();
+            case NbtDouble value -> value.value();
+            default -> throw malformed("bool()の引数が数値でない: " + argument.type().asString());
+        };
+
+        if (number != 0) {
+            return new NbtByte((byte) 1);
+        }
+
+        return new NbtByte((byte) 0);
+    }
+
+    /**
+     * {@code uuid()}の引数をIntArrayへ変換する
+     * Minecraftと同じく、5つの16進数字の並びを{@code -}でつないだ36文字以下の文字列を受け取る
+     */
     private NbtIntArray uuidToIntArray(NbtTag argument) {
         if (!(argument instanceof NbtString stringTag)) {
             throw malformed("uuid() の引数は文字列でなければならない");
         }
 
-        UUID parsed;
-        try {
-            parsed = UUID.fromString(stringTag.value());
-        } catch (IllegalArgumentException error) {
-            throw malformed("UUID として解釈できない: " + stringTag.value());
+        // UUID.fromStringは+や全角の数字も受け取るので、使わずに読む
+        String source = stringTag.value();
+        String[] parts = source.split("-", -1);
+
+        if (source.length() > 36 || parts.length != 5) {
+            throw malformed("UUID として解釈できない: " + source);
         }
 
-        // UUIDを上位から32bitずつ4要素のIntArrayへ写す
-        long high = parsed.getMostSignificantBits();
-        long low = parsed.getLeastSignificantBits();
+        long[] groups = new long[5];
 
+        // 各部分は短くても長くてもよく、下位の桁だけを使う
+        for (int index = 0; index < parts.length; index++) {
+            groups[index] = parseUuidGroup(parts[index], source);
+        }
+
+        long most = ((groups[0] & 0xFFFFFFFFL) << 32) | ((groups[1] & 0xFFFFL) << 16) | (groups[2] & 0xFFFFL);
+        long least = ((groups[3] & 0xFFFFL) << 48) | (groups[4] & 0xFFFFFFFFFFFFL);
+
+        // UUIDを上位から32bitずつ4要素のIntArrayへ写す
         return new NbtIntArray(new int[] {
-            (int) (high >>> 32), (int) high, (int) (low >>> 32), (int) low,
+            (int) (most >>> 32), (int) most, (int) (least >>> 32), (int) least,
         });
     }
 
     /**
-     * 数値トークンを解釈する
-     * 数値として読めなければnullを返す（文字列として扱われる）
+     * UUIDの1つの部分を16進数として読む
+     * 2の63乗以上は受け取らない
      */
-    private NbtTag tryParseNumber(String token) {
-        boolean negative = false;
-        int start = 0;
-
-        // 先頭の符号を取り除き、数字の並びだけを残す
-        if (token.charAt(0) == '+' || token.charAt(0) == '-') {
-            negative = token.charAt(0) == '-';
-            start = 1;
+    private long parseUuidGroup(String part, String source) {
+        if (part.isEmpty()) {
+            throw malformed("UUID として解釈できない: " + source);
         }
 
-        String body = token.substring(start);
+        long value = 0;
 
-        if (body.isEmpty()) {
-            return null;
-        }
+        // 1桁ずつ積み上げ、桁があふれる前に打ち切る
+        for (int index = 0; index < part.length(); index++) {
+            int digit = hexDigitValue(part.charAt(index));
 
-        char widthSuffix = '\0';
-        boolean unsignedSuffix = false;
-
-        boolean isHex = isHexBody(body);
-
-        // 幅接尾辞を末尾から剥がす
-        // 16進ではb/d/fが数字と紛れるためs/lだけを認める
-        char last = body.charAt(body.length() - 1);
-        boolean suffixAllowed;
-
-        if (isHex) {
-            suffixAllowed = last == 's' || last == 'S' || last == 'l' || last == 'L';
-        } else {
-            suffixAllowed = WIDTH_SUFFIXES.indexOf(last) >= 0;
-        }
-
-        // 末尾1文字が型の印なら切り離す
-        // 符号を除いた本体が1文字だけなら、接尾辞とみなさず剥がさない
-        if (suffixAllowed && body.length() >= 2) {
-            widthSuffix = Character.toLowerCase(last);
-            body = body.substring(0, body.length() - 1);
-
-            // 符号接尾辞u / sは幅接尾辞の手前に置かれる
-            if (body.length() >= 2) {
-                char signChar = body.charAt(body.length() - 1);
-
-                if (signChar == 'u' || signChar == 'U') {
-                    unsignedSuffix = true;
-                    body = body.substring(0, body.length() - 1);
-                } else if (signChar == 's' || signChar == 'S') {
-                    body = body.substring(0, body.length() - 1);
-                }
-            }
-        }
-
-        body = body.replace("_", "");
-
-        if (body.isEmpty()) {
-            return null;
-        }
-
-        // 特殊な浮動小数点値
-        if (body.equals("Infinity")) {
-            return makeFloating(Double.POSITIVE_INFINITY, negative, widthSuffix);
-        }
-
-        if (body.equals("NaN")) {
-            return makeFloating(Double.NaN, negative, widthSuffix);
-        }
-
-        if (isHexBody(body)) {
-            return parseRadix(body.substring(2), 16, negative, widthSuffix, unsignedSuffix);
-        }
-
-        if (isBinaryBody(body)) {
-            return parseRadix(body.substring(2), 2, negative, widthSuffix, unsignedSuffix);
-        }
-
-        boolean looksFloating = body.indexOf('.') >= 0
-                || body.indexOf('e') >= 0 || body.indexOf('E') >= 0;
-
-        if (looksFloating || widthSuffix == 'f' || widthSuffix == 'd') {
-            double parsed;
-            try {
-                parsed = Double.parseDouble(body);
-            } catch (NumberFormatException error) {
-                return null;
+            if (digit < 0 || value > (Long.MAX_VALUE - digit) / 16) {
+                throw malformed("UUID として解釈できない: " + source);
             }
 
-            return makeFloating(parsed, negative, widthSuffix);
-        }
-
-        return parseRadix(body, 10, negative, widthSuffix, unsignedSuffix);
-    }
-
-    private static boolean isHexBody(String body) {
-        return body.length() > 2 && body.charAt(0) == '0'
-                && (body.charAt(1) == 'x' || body.charAt(1) == 'X');
-    }
-
-    private static boolean isBinaryBody(String body) {
-        // 0b / 0Bで始まり、続きがある場合だけ2進リテラルとみなす
-        if (!(body.length() > 2 && body.charAt(0) == '0'
-                && (body.charAt(1) == 'b' || body.charAt(1) == 'B'))) {
-            return false;
-        }
-
-        // 2進リテラルの本体は0と1だけ
-        for (int index = 2; index < body.length(); index++) {
-            char c = body.charAt(index);
-
-            if (c != '0' && c != '1') {
-                return false;
-            }
-        }
-
-        return true;
-    }
-
-    private NbtTag makeFloating(double value, boolean negative, char widthSuffix) {
-        double signed;
-
-        if (negative) {
-            signed = -value;
-        } else {
-            signed = value;
-        }
-
-        if (widthSuffix == 'f') {
-            return new NbtFloat((float) signed);
-        }
-
-        // 接尾辞なしの小数はDouble
-        if (widthSuffix == '\0' || widthSuffix == 'd') {
-            return new NbtDouble(signed);
-        }
-
-        throw malformed("小数に整数の接尾辞 '" + widthSuffix + "' は付けられない");
-    }
-
-    private NbtTag parseRadix(String digits, int radix, boolean negative,
-            char widthSuffix, boolean unsignedSuffix) {
-        if (digits.isEmpty()) {
-            return null;
-        }
-
-        long magnitude = 0;
-
-        // 桁を1つずつ積み上げる
-        // 桁あふれはその場で検出する
-        for (int index = 0; index < digits.length(); index++) {
-            int digit = digitValue(digits.charAt(index), radix);
-
-            if (digit < 0) {
-                return null;
-            }
-
-            long next = (magnitude * radix) + digit;
-
-            if (Long.compareUnsigned(next, magnitude) < 0) {
-                throw malformed("整数が大きすぎる: " + digits);
-            }
-
-            magnitude = next;
-        }
-
-        return makeIntegral(magnitude, negative, widthSuffix, unsignedSuffix);
-    }
-
-    private NbtTag makeIntegral(long magnitude, boolean negative,
-            char widthSuffix, boolean unsignedSuffix) {
-        if (unsignedSuffix) {
-            // 符号なし指定は、その幅の符号なし最大値までを受け付けて符号付きへ読み替える
-            return switch (widthSuffix) {
-                case 'b' -> new NbtByte((byte) checkUnsigned(magnitude, 0xFFL));
-                case 's' -> new NbtShort((short) checkUnsigned(magnitude, 0xFFFFL));
-                case 'l' -> new NbtLong(magnitude);
-                default -> new NbtInt((int) checkUnsigned(magnitude, 0xFFFFFFFFL));
-            };
-        }
-
-        long value = toSigned(magnitude, negative);
-
-        return switch (widthSuffix) {
-            case 'b' -> new NbtByte((byte) checkRange(value, Byte.MIN_VALUE, Byte.MAX_VALUE, "byte"));
-            case 's' -> new NbtShort(
-                    (short) checkRange(value, Short.MIN_VALUE, Short.MAX_VALUE, "short"));
-            case 'l' -> new NbtLong(value);
-            case 'f' -> new NbtFloat((float) value);
-            case 'd' -> new NbtDouble(value);
-            // 接尾辞なしの整数はInt
-            // 暗黙にLongへ格上げしない
-            default -> new NbtInt(
-                    (int) checkRange(value, Integer.MIN_VALUE, Integer.MAX_VALUE, "int"));
-        };
-    }
-
-    private long checkUnsigned(long magnitude, long max) {
-        if (Long.compareUnsigned(magnitude, max) > 0) {
-            throw malformed("符号なし整数が範囲外: " + Long.toUnsignedString(magnitude)
-                    + " (上限 " + max + ")");
-        }
-
-        return magnitude;
-    }
-
-    private long toSigned(long magnitude, boolean negative) {
-        if (negative) {
-            // Long.MIN_VALUEの絶対値はlongに収まらないため個別に扱う
-            if (magnitude == Long.MIN_VALUE) {
-                return Long.MIN_VALUE;
-            }
-
-            if (magnitude < 0) {
-                throw malformed("整数が小さすぎる: -" + Long.toUnsignedString(magnitude));
-            }
-
-            return -magnitude;
-        }
-
-        if (magnitude < 0) {
-            throw malformed("整数が大きすぎる: " + Long.toUnsignedString(magnitude));
-        }
-
-        return magnitude;
-    }
-
-    private long checkRange(long value, long min, long max, String typeName) {
-        if (value < min || value > max) {
-            throw malformed(typeName + " の範囲外: " + value);
+            value = (value * 16) + digit;
         }
 
         return value;
+    }
+
+    /**
+     * {@code Infinity}と{@code NaN}を読む
+     * 特殊値の綴りでなければnullを返す
+     */
+    private static NbtTag tryParseSpecial(String token) {
+        boolean negative = token.charAt(0) == '-';
+        int start = 0;
+        int end = token.length();
+        char width = '\0';
+
+        // 先頭の符号を外す
+        if (token.charAt(0) == '+' || token.charAt(0) == '-') {
+            start = 1;
+        }
+
+        char last = token.charAt(end - 1);
+
+        // 末尾のfとdは型の接尾辞
+        if (last == 'f' || last == 'F' || last == 'd' || last == 'D') {
+            width = Character.toLowerCase(last);
+            end -= 1;
+        }
+
+        if (end <= start) {
+            return null;
+        }
+
+        String body = token.substring(start, end);
+
+        // NaNは符号に関わらず、決まったビット列にする
+        if (body.equals("NaN")) {
+            if (width == 'f') {
+                return new NbtFloat(Float.intBitsToFloat(0x7fc00000));
+            }
+
+            return new NbtDouble(Double.longBitsToDouble(0x7ff8000000000000L));
+        }
+
+        if (!body.equals("Infinity")) {
+            return null;
+        }
+
+        double infinity = Double.POSITIVE_INFINITY;
+
+        if (negative) {
+            infinity = Double.NEGATIVE_INFINITY;
+        }
+
+        if (width == 'f') {
+            return new NbtFloat((float) infinity);
+        }
+
+        return new NbtDouble(infinity);
+    }
+
+    /** 数値の文法に全体が一致すれば値を返し、一致しなければ例外にする */
+    private NbtTag parseNumber(String token, TagType integerType) {
+        boolean negative = token.charAt(0) == '-';
+        int start = 0;
+
+        // 先頭の符号を飛ばし、数字の並びから読む
+        if (token.charAt(0) == '+' || token.charAt(0) == '-') {
+            start = 1;
+        }
+
+        NbtTag integer = tryParseInteger(token, start, negative, integerType);
+
+        if (integer != null) {
+            return integer;
+        }
+
+        return parseDecimal(token, start, negative);
+    }
+
+    /**
+     * 整数の文法で読む
+     * 文法に合わなければnullを返し、合っていて範囲に収まらなければ例外にする
+     */
+    private NbtTag tryParseInteger(String token, int start, boolean negative, TagType integerType) {
+        int radix = 10;
+        int digitsStart = start;
+
+        // 0xは16進、後ろに2進の数字がある0bは2進
+        // それ以外の0bは「0にByte接尾辞」
+        if (hasPrefix(token, start, 'x')) {
+            radix = 16;
+            digitsStart = start + 2;
+        } else if (hasPrefix(token, start, 'b') && start + 2 < token.length()
+                && (token.charAt(start + 2) == '0' || token.charAt(start + 2) == '1')) {
+            radix = 2;
+            digitsStart = start + 2;
+        }
+
+        int digitsEnd = scanDigits(token, digitsStart, radix);
+
+        if (!isDigitRun(token, digitsStart, digitsEnd)) {
+            return null;
+        }
+
+        // 10進の整数は、0そのもの以外を0で始められない
+        if (radix == 10 && token.charAt(digitsStart) == '0' && digitsEnd - digitsStart > 1) {
+            return null;
+        }
+
+        char sign = '\0';
+        char width = '\0';
+
+        // 接尾辞は型の1文字か、符号の印と型の2文字
+        if (token.length() - digitsEnd == 1) {
+            width = Character.toLowerCase(token.charAt(digitsEnd));
+        } else if (token.length() - digitsEnd == 2) {
+            sign = Character.toLowerCase(token.charAt(digitsEnd));
+            width = Character.toLowerCase(token.charAt(digitsEnd + 1));
+
+            if (sign != 'u' && sign != 's') {
+                return null;
+            }
+        } else if (token.length() != digitsEnd) {
+            return null;
+        }
+
+        TagType type = integerType;
+
+        // 接尾辞があれば、その型で読む
+        if (width != '\0') {
+            if (width == 'b') {
+                type = TagType.BYTE;
+            } else if (width == 's') {
+                type = TagType.SHORT;
+            } else if (width == 'i') {
+                type = TagType.INT;
+            } else if (width == 'l') {
+                type = TagType.LONG;
+            } else {
+                return null;
+            }
+        }
+
+        // 符号の印が無いとき、10進は符号付き、16進と2進は符号なし
+        boolean unsigned = radix != 10;
+
+        if (sign != '\0') {
+            unsigned = sign == 'u';
+        }
+
+        long magnitude = readMagnitude(token, digitsStart, digitsEnd, radix);
+        return makeIntegral(magnitude, negative, unsigned, type);
+    }
+
+    private static boolean hasPrefix(String token, int start, char marker) {
+        return start + 1 < token.length() && token.charAt(start) == '0'
+                && Character.toLowerCase(token.charAt(start + 1)) == marker;
+    }
+
+    /** 数字と桁区切りが続く範囲の終わりを返す */
+    private static int scanDigits(String token, int start, int radix) {
+        int index = start;
+
+        // 基数の数字と_を読み進める
+        while (index < token.length() && (token.charAt(index) == '_' || digitValue(token.charAt(index), radix) >= 0)) {
+            index += 1;
+        }
+
+        return index;
+    }
+
+    /** 空でなく、先頭と末尾が桁区切りでない数字の並びか */
+    private static boolean isDigitRun(String token, int start, int end) {
+        return end > start && token.charAt(start) != '_' && token.charAt(end - 1) != '_';
+    }
+
+    /**
+     * 数字の並びを符号なし64bitの値にする
+     * 64bitを超えるときは例外
+     */
+    private long readMagnitude(String token, int start, int end, int radix) {
+        long magnitude = 0;
+
+        // 桁を1つずつ積み上げ、64bitを超える前に打ち切る
+        for (int index = start; index < end; index++) {
+            if (token.charAt(index) == '_') {
+                continue;
+            }
+
+            int digit = digitValue(token.charAt(index), radix);
+
+            // -1Lは符号なし64bitの最大値
+            if (Long.compareUnsigned(magnitude, Long.divideUnsigned(-1L - digit, radix)) > 0) {
+                throw malformed("整数が大きすぎる: " + token);
+            }
+
+            magnitude = (magnitude * radix) + digit;
+        }
+
+        return magnitude;
+    }
+
+    /** 絶対値と符号から、指定した型の整数タグを作る */
+    private NbtTag makeIntegral(long magnitude, boolean negative, boolean unsigned, TagType type) {
+        int bits = 64;
+
+        if (type == TagType.BYTE) {
+            bits = 8;
+        } else if (type == TagType.SHORT) {
+            bits = 16;
+        } else if (type == TagType.INT) {
+            bits = 32;
+        }
+
+        long value;
+
+        if (unsigned) {
+            // 符号なしの値に-は付けられない
+            if (negative) {
+                throw malformed("符号なしの整数にマイナスは付けられない: " + Long.toUnsignedString(magnitude));
+            }
+
+            if (Long.compareUnsigned(magnitude, -1L >>> (64 - bits)) > 0) {
+                throw malformed("符号なし整数が範囲外: " + Long.toUnsignedString(magnitude));
+            }
+
+            // 同じビット列の符号付きの値へ読み替える
+            value = (magnitude << (64 - bits)) >> (64 - bits);
+        } else {
+            long limit = 1L << (bits - 1);
+            int order = Long.compareUnsigned(magnitude, limit);
+
+            // 負の側は1つ多く表せる
+            if (order > 0 || (!negative && order == 0)) {
+                throw malformed("整数が範囲外: " + Long.toUnsignedString(magnitude));
+            }
+
+            if (negative) {
+                value = -magnitude;
+            } else {
+                value = magnitude;
+            }
+        }
+
+        if (type == TagType.BYTE) {
+            return new NbtByte((byte) value);
+        }
+
+        if (type == TagType.SHORT) {
+            return new NbtShort((short) value);
+        }
+
+        if (type == TagType.INT) {
+            return new NbtInt((int) value);
+        }
+
+        return new NbtLong(value);
+    }
+
+    /**
+     * 小数の文法で読む
+     * {@code D.D? | .D | D指数 | D幅}（指数と幅は後ろに続けられる）
+     */
+    private NbtTag parseDecimal(String token, int start, boolean negative) {
+        int length = token.length();
+        int index = scanDigits(token, start, 10);
+        boolean hasWhole = index > start;
+        boolean valid = !hasWhole || isDigitRun(token, start, index);
+        boolean hasPoint = false;
+        boolean hasFraction = false;
+        boolean hasExponent = false;
+        char width = '\0';
+
+        // 小数点と小数部
+        if (index < length && token.charAt(index) == '.') {
+            hasPoint = true;
+            int fractionStart = index + 1;
+            index = scanDigits(token, fractionStart, 10);
+            hasFraction = index > fractionStart;
+            valid = valid && (!hasFraction || isDigitRun(token, fractionStart, index));
+        }
+
+        // 指数部
+        if (index < length && (token.charAt(index) == 'e' || token.charAt(index) == 'E')) {
+            hasExponent = true;
+            int exponentStart = index + 1;
+
+            // 指数の符号は数字の前に置ける
+            if (exponentStart < length && (token.charAt(exponentStart) == '+' || token.charAt(exponentStart) == '-')) {
+                exponentStart += 1;
+            }
+
+            index = scanDigits(token, exponentStart, 10);
+            valid = valid && isDigitRun(token, exponentStart, index);
+        }
+
+        int end = index;
+
+        // 型の接尾辞
+        if (index < length && "fFdD".indexOf(token.charAt(index)) >= 0) {
+            width = Character.toLowerCase(token.charAt(index));
+            index += 1;
+        }
+
+        boolean hasDigits = hasWhole || hasFraction;
+        boolean isDecimal = hasPoint || hasExponent || width != '\0';
+
+        if (!valid || !hasDigits || !isDecimal || index != length) {
+            throw malformed("数値として解釈できない: " + token);
+        }
+
+        String body = token.substring(start, end).replace("_", "");
+
+        // Floatは10進の値から直接binary32へ丸める
+        if (width == 'f') {
+            float single = Float.parseFloat(body);
+
+            if (Float.isInfinite(single)) {
+                throw malformed("小数が大きすぎる: " + token);
+            }
+
+            if (negative) {
+                single = -single;
+            }
+
+            return new NbtFloat(single);
+        }
+
+        double number = Double.parseDouble(body);
+
+        if (Double.isInfinite(number)) {
+            throw malformed("小数が大きすぎる: " + token);
+        }
+
+        if (negative) {
+            number = -number;
+        }
+
+        return new NbtDouble(number);
     }
 
     private static int digitValue(char c, int radix) {
@@ -746,9 +1018,33 @@ final class SnbtParser {
 
     private void skipWhitespace() {
         // 空白・改行・タブを読み飛ばす
-        while (position < text.length() && Character.isWhitespace(text.charAt(position))) {
+        while (position < text.length() && isWhitespace(text.charAt(position))) {
             position += 1;
         }
+    }
+
+    /**
+     * SNBTで空白とみなす文字か
+     * 全言語で同じ集合にするため、表を持つ
+     */
+    private static boolean isWhitespace(char c) {
+        // U+0009〜U+000DとU+001C〜U+0020
+        if (c <= ' ') {
+            return (c >= '\t' && c <= '\r') || c >= '\u001C';
+        }
+
+        // 大半の文字はここで空白でないと分かる
+        if (c < '\u1680') {
+            return false;
+        }
+
+        return c == '\u1680'
+                || (c >= '\u2000' && c <= '\u2006')
+                || (c >= '\u2008' && c <= '\u200A')
+                || c == '\u2028'
+                || c == '\u2029'
+                || c == '\u205F'
+                || c == '\u3000';
     }
 
     private char peek() {

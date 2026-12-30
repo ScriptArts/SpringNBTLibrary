@@ -27,6 +27,11 @@ public static class NbtIo
         {
             throw new SpringNbtException(ErrorCode.Io, $"ファイルを読めない: {path}", error);
         }
+        // 空のパスやNUL文字を含むパスは、ArgumentExceptionになる
+        catch (ArgumentException error)
+        {
+            throw new SpringNbtException(ErrorCode.Io, $"ファイルを読めない: {path}", error);
+        }
 
         return ReadBytes(raw, options);
     }
@@ -177,6 +182,11 @@ public static class NbtIo
         {
             throw new SpringNbtException(ErrorCode.Io, $"ファイルへ書けない: {path}", error);
         }
+        // 空のパスやNUL文字を含むパスは、ArgumentExceptionになる
+        catch (ArgumentException error)
+        {
+            throw new SpringNbtException(ErrorCode.Io, $"ファイルへ書けない: {path}", error);
+        }
     }
 
     /// <summary>NBTをバイト列へ書き出す</summary>
@@ -202,7 +212,7 @@ public static class NbtIo
             throw SpringNbtException.InvalidArgument("書き込みで Compression.Auto は指定できない");
         }
 
-        NbtBinaryWriter writer = new NbtBinaryWriter();
+        NbtBinaryWriter writer = new NbtBinaryWriter(effective.MaxDepth);
         byte[] plain = writer.WriteRoot(tag, effective.Format);
         return Compress(plain, effective.Compression);
     }
@@ -280,25 +290,19 @@ public static class NbtIo
             method = options.Compression;
         }
 
+        // 無圧縮の入力はそのまま使う
+        // 展開後のサイズ上限は圧縮されたデータにだけ当てる
         if (method == Compression.None)
         {
             return bytes;
         }
 
-        using MemoryStream source = new MemoryStream(bytes, writable: false);
-        using Stream decoder = CreateDecoder(source, method);
-        using MemoryStream destination = new MemoryStream();
-
-        try
+        if (method != Compression.Gzip && method != Compression.Zlib)
         {
-            CopyWithLimit(decoder, destination, options.MaxDecompressedSize);
-        }
-        catch (InvalidDataException error)
-        {
-            throw new SpringNbtException(ErrorCode.MalformedData, "圧縮データを展開できない", error);
+            throw SpringNbtException.InvalidArgument($"展開できない圧縮方式: {method}");
         }
 
-        return destination.ToArray();
+        return Decompression.Decompress(bytes, method == Compression.Gzip, options.MaxDecompressedSize);
     }
 
     /// <summary>指定された方式で圧縮する</summary>
@@ -320,21 +324,6 @@ public static class NbtIo
         return destination.ToArray();
     }
 
-    private static Stream CreateDecoder(Stream source, Compression method)
-    {
-        if (method == Compression.Gzip)
-        {
-            return new GZipStream(source, CompressionMode.Decompress, leaveOpen: true);
-        }
-
-        if (method == Compression.Zlib)
-        {
-            return new ZLibStream(source, CompressionMode.Decompress, leaveOpen: true);
-        }
-
-        throw SpringNbtException.InvalidArgument($"展開できない圧縮方式: {method}");
-    }
-
     private static Stream CreateEncoder(Stream destination, Compression method)
     {
         if (method == Compression.Gzip)
@@ -348,32 +337,5 @@ public static class NbtIo
         }
 
         throw SpringNbtException.InvalidArgument($"圧縮できない方式: {method}");
-    }
-
-    /// <summary>展開後のサイズ上限を見ながらコピーする</summary>
-    private static void CopyWithLimit(Stream source, Stream destination, long maxSize)
-    {
-        byte[] chunk = new byte[81920];
-        long total = 0;
-
-        // 展開しながら、上限を超えた時点で打ち切る
-        while (true)
-        {
-            int read = source.Read(chunk, 0, chunk.Length);
-
-            if (read <= 0)
-            {
-                return;
-            }
-
-            total += read;
-
-            if (maxSize >= 0 && total > maxSize)
-            {
-                throw SpringNbtException.LimitExceeded($"展開後のサイズが上限 {maxSize} バイトを超えた");
-            }
-
-            destination.Write(chunk, 0, read);
-        }
     }
 }

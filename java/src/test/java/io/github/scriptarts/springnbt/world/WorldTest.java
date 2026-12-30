@@ -225,6 +225,37 @@ class WorldTest {
     @Nested
     class BlockStateTest {
 
+        @ParameterizedTest
+        @ValueSource(strings = {
+            "", "x[a=b,]", "x[,]", "x[a=b,,]", "x[,a=b]", "[]", "[a=b]", "minecraft:", ":x", "x:[a=b]",
+        })
+        void 空の指定や空の名前はINVALID_ARGUMENT(String text) {
+            SpringNbtException error = assertThrows(SpringNbtException.class, () -> BlockState.parse(text));
+            assertEquals(ErrorCode.INVALID_ARGUMENT, error.code());
+        }
+
+        @Test
+        void 空白は決まった文字だけを取り除く() {
+            assertEquals("minecraft:x", BlockState.parse("x[]").toString());
+            assertEquals("minecraft:x[a=b]", BlockState.parse("x[ a = b\u3000]").toString());
+            assertEquals("minecraft:x[a=b]", BlockState.parse("x[\u001Ca=\u2028b]").toString());
+            assertEquals("minecraft:x[a=b\u00A0]", BlockState.parse("x[a=b\u00A0]").toString());
+            assertEquals("minecraft:x[a=\u0085b\uFEFF]", BlockState.parse("x[a=\u0085b\uFEFF]").toString());
+        }
+
+        @Test
+        void プロパティはUTF16の順に並ぶ() {
+            // U+1F600はサロゲートペアなので、UTF-16の順ではU+FFFFより前になる
+            BlockState state = BlockState.parse("a[\uFFFF=2,\uD83D\uDE00=1]");
+            assertEquals("minecraft:a[\uD83D\uDE00=1,\uFFFF=2]", state.toString());
+
+            List<String> expected = List.of("\uD83D\uDE00", "\uFFFF");
+            NbtCompound current = (NbtCompound) state.toNbtForDataVersion(5023);
+            assertEquals(expected, List.copyOf(current.getCompound("properties").keys()));
+            NbtCompound old = (NbtCompound) state.toNbtForDataVersion(4903);
+            assertEquals(expected, List.copyOf(old.getCompound("Properties").keys()));
+        }
+
         @Test
         void 名前空間を省略するとminecraftが補われる() {
             BlockState state = BlockState.parse("stone");
@@ -2422,6 +2453,7 @@ class WorldTest {
                 SpringNbtException error = assertThrows(SpringNbtException.class,
                         () -> world.level().spawnDimension());
                 assertEquals(ErrorCode.UNSUPPORTED_FEATURE, error.code());
+                assertEquals("Data.spawnの無いlevel.dat（1.21.8まで）には、スポーン地点の次元が無い", error.getMessage());
             }
         }
 
@@ -2460,7 +2492,7 @@ class WorldTest {
                     "spawn", spawn,
                     "difficulty_settings", settings));
 
-            Files.createDirectories(work.resolve("dimensions/minecraft/overworld"));
+            Files.createDirectories(work.resolve("dimensions/minecraft/overworld/region"));
             Files.createDirectories(work.resolve("dimensions/minecraft/the_end"));
             writeDat(work.resolve("players/data/u.dat"), Map.of("Health", new NbtInt(3)));
             writeDat(work.resolve("data/minecraft/weather.dat"), Map.of("Value", new NbtInt(4)));

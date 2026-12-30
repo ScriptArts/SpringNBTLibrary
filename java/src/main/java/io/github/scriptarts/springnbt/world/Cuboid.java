@@ -1,5 +1,7 @@
 package io.github.scriptarts.springnbt.world;
 
+import io.github.scriptarts.springnbt.ErrorCode;
+import io.github.scriptarts.springnbt.SpringNbtException;
 import java.util.Iterator;
 import java.util.NoSuchElementException;
 import java.util.Objects;
@@ -116,8 +118,8 @@ public final class Cuboid {
      *
      * @return 長さ
      */
-    public int sizeX() {
-        return maxX - minX + 1;
+    public long sizeX() {
+        return (long) maxX - minX + 1;
     }
 
     /**
@@ -125,8 +127,8 @@ public final class Cuboid {
      *
      * @return 長さ
      */
-    public int sizeY() {
-        return maxY - minY + 1;
+    public long sizeY() {
+        return (long) maxY - minY + 1;
     }
 
     /**
@@ -134,17 +136,23 @@ public final class Cuboid {
      *
      * @return 長さ
      */
-    public int sizeZ() {
-        return maxZ - minZ + 1;
+    public long sizeZ() {
+        return (long) maxZ - minZ + 1;
     }
 
     /**
      * 含まれるブロックの個数
      *
      * @return 個数
+     * @throws SpringNbtException 個数が64bit整数に収まらない場合（INVALID_ARGUMENT）
      */
     public long volume() {
-        return (long) sizeX() * sizeY() * sizeZ();
+        try {
+            return Math.multiplyExact(Math.multiplyExact(sizeX(), sizeY()), sizeZ());
+        } catch (ArithmeticException error) {
+            throw new SpringNbtException(
+                    ErrorCode.INVALID_ARGUMENT, "体積が64bit整数に収まらない: " + this, error);
+        }
     }
 
     /**
@@ -171,7 +179,7 @@ public final class Cuboid {
             private int x = minX;
             private int y = minY;
             private int z = minZ;
-            private boolean done = volume() == 0;
+            private boolean done;
 
             @Override
             public boolean hasNext() {
@@ -185,24 +193,38 @@ public final class Cuboid {
                 }
 
                 BlockPos current = new BlockPos(x, y, z);
-                x++;
+                advance();
+                return current;
+            }
 
+            /**
+             * 次の座標へ進む
+             * 上限で足すと桁あふれするので、足す前に比べる
+             */
+            private void advance() {
                 // Xがいちばん内側で動くので、同じチャンクの並びを続けて扱える
-                if (x > maxX) {
-                    x = minX;
-                    z++;
-
-                    if (z > maxZ) {
-                        z = minZ;
-                        y++;
-
-                        if (y > maxY) {
-                            done = true;
-                        }
-                    }
+                if (x < maxX) {
+                    x++;
+                    return;
                 }
 
-                return current;
+                x = minX;
+
+                // 行の端まで来たらZを進める
+                if (z < maxZ) {
+                    z++;
+                    return;
+                }
+
+                z = minZ;
+
+                // 面の端まで来たらYを進める
+                if (y < maxY) {
+                    y++;
+                    return;
+                }
+
+                done = true;
             }
         };
     }

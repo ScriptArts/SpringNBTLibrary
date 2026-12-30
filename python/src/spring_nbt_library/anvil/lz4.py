@@ -29,25 +29,36 @@ METHOD_COMPRESSED = 0x20
 #: マッチの最小長
 MIN_MATCH = 4
 
+#: 圧縮後の1バイトから作れるバイト数の上限
+_MAX_EXPANSION = 255
 
-def decompress_lz4(payload: bytes) -> bytes:
+#: 展開後の長さの上限を計算するときに足す余裕
+_EXPANSION_SLACK = 16
+
+
+def decompress_lz4(payload: bytes, max_size: int = -1) -> bytes:
     """LZ4Blockの連結を展開する
+    max_sizeが0以上なら、展開した合計がそれを超える時点でLIMIT_EXCEEDED
 
-    :raises SpringNbtError: 形式に反する入力の場合（MALFORMED_DATA）
+    :raises SpringNbtError: 形式に反する入力の場合（MALFORMED_DATA）、上限を超える場合（LIMIT_EXCEEDED）
     """
     blocks = []
     position = 0
+    total = 0
 
     # 入力を使い切るまでブロックを読み続ける
     while position < len(payload):
-        data, position = _decompress_block(payload, position)
+        data, position = _decompress_block(payload, position, max_size, total)
+        total += len(data)
         blocks.append(data)
 
     return b"".join(blocks)
 
 
-def _decompress_block(payload: bytes, position: int):
-    """ブロックを1つ展開し、中身と次のブロックの開始位置を返す"""
+def _decompress_block(payload: bytes, position: int, max_size: int, total: int):
+    """ブロックを1つ展開し、中身と次のブロックの開始位置を返す
+    totalは、これより前のブロックを展開した合計
+    """
     if position + HEADER_LENGTH > len(payload):
         raise SpringNbtError.malformed(
             "LZ4: ブロックヘッダが足りない（%d バイト）" % (len(payload) - position))
@@ -66,22 +77,28 @@ def _decompress_block(payload: bytes, position: int):
     if body + compressed_length > len(payload):
         raise SpringNbtError.malformed("LZ4: ブロック本体が入力からはみ出している")
 
-    if method == METHOD_STORED:
-        # 無圧縮なら2つの長さは一致していなければならない
-        if compressed_length != original_length:
-            raise SpringNbtError.malformed(
-                "LZ4: 無圧縮ブロックの長さが食い違う（%d と %d）"
-                % (compressed_length, original_length))
+    # ブロックは宣言どおりの長さになるので、展開する前に上限と比べられる
+    # 圧縮方式と長さの食い違いより先に調べる
+    if max_size >= 0 and total + original_length > max_size:
+        raise SpringNbtError.limit_exceeded("展開後のサイズが上限 %d バイトを超えた" % max_size)
 
+    # 知らない圧縮方式は展開できない
+    if method not in (METHOD_STORED, METHOD_COMPRESSED):
+        raise SpringNbtError.malformed("LZ4: 未知の圧縮方式 0x%02X" % method)
+
+    # 無圧縮なら2つの長さは一致していなければならない
+    if method == METHOD_STORED and compressed_length != original_length:
+        raise SpringNbtError.malformed(
+            "LZ4: 無圧縮ブロックの長さが食い違う（%d と %d）"
+            % (compressed_length, original_length))
+
+    # 無圧縮のブロックは本体をそのまま返す
+    if method == METHOD_STORED:
         return payload[body:body + compressed_length], body + compressed_length
 
     # 圧縮されているなら素のLZ4ブロックとして展開する
-    if method == METHOD_COMPRESSED:
-        data = _decompress_raw_block(
-            payload[body:body + compressed_length], original_length)
-        return data, body + compressed_length
-
-    raise SpringNbtError.malformed("LZ4: 未知の圧縮方式 0x%02X" % method)
+    data = _decompress_raw_block(payload[body:body + compressed_length], original_length)
+    return data, body + compressed_length
 
 
 def _validate_lengths(compressed_length: int, original_length: int) -> None:
@@ -93,12 +110,16 @@ def _validate_lengths(compressed_length: int, original_length: int) -> None:
     if (compressed_length == 0) != (original_length == 0):
         raise SpringNbtError.malformed("LZ4: ブロックの長さが片方だけ 0")
 
+    # 圧縮後の長さから作れる量を超える宣言は、展開する前に弾く
+    if original_length > (compressed_length * _MAX_EXPANSION) + _EXPANSION_SLACK:
+        raise SpringNbtError.malformed("LZ4: 展開後の長さが大きすぎる: %d" % original_length)
+
 
 def _decompress_raw_block(source: bytes, original_length: int) -> bytes:
     """素のLZ4ブロックを展開する"""
-    output = bytearray(original_length)
+    # 宣言された長さを先に確保せず、展開しながら伸ばす
+    output = bytearray()
     position = 0
-    written = 0
 
     # シーケンスを順に読む
     while position < len(source):
@@ -112,8 +133,8 @@ def _decompress_raw_block(source: bytes, original_length: int) -> bytes:
             extra, position = _read_length(source, position)
             literal_length += extra
 
-        written, position = _copy_literals(
-            source, position, output, written, literal_length)
+        position = _copy_literals(
+            source, position, output, original_length, literal_length)
 
         # リテラルを出し切って入力が尽きたら、そこで終わり
         if position >= len(source):
@@ -125,7 +146,7 @@ def _decompress_raw_block(source: bytes, original_length: int) -> bytes:
         offset = source[position] | (source[position + 1] << 8)
         position += 2
 
-        if offset == 0 or offset > written:
+        if offset == 0 or offset > len(output):
             raise SpringNbtError.malformed("LZ4: マッチのオフセットが不正: %d" % offset)
 
         match_length = (token & 0x0F) + MIN_MATCH
@@ -135,11 +156,11 @@ def _decompress_raw_block(source: bytes, original_length: int) -> bytes:
             extra, position = _read_length(source, position)
             match_length += extra
 
-        written = _copy_match(output, written, offset, match_length)
+        _copy_match(output, original_length, offset, match_length)
 
-    if written != original_length:
+    if len(output) != original_length:
         raise SpringNbtError.malformed(
-            "LZ4: 展開後の長さが合わない（%d と %d）" % (written, original_length))
+            "LZ4: 展開後の長さが合わない（%d と %d）" % (len(output), original_length))
 
     return bytes(output)
 
@@ -162,27 +183,30 @@ def _read_length(source: bytes, position: int):
 
 
 def _copy_literals(source: bytes, position: int, output: bytearray,
-                   written: int, length: int):
-    """リテラルをそのまま出力へ写す"""
+                   original_length: int, length: int) -> int:
+    """リテラルをそのまま出力へ写し、次の読み取り位置を返す"""
     if position + length > len(source):
         raise SpringNbtError.malformed("LZ4: リテラルが入力からはみ出している")
 
-    if written + length > len(output):
+    if len(output) + length > original_length:
         raise SpringNbtError.malformed("LZ4: 展開後の長さを超えた")
 
-    output[written:written + length] = source[position:position + length]
-    return written + length, position + length
+    output += source[position:position + length]
+    return position + length
 
 
-def _copy_match(output: bytearray, written: int, offset: int, length: int) -> int:
+def _copy_match(output: bytearray, original_length: int, offset: int, length: int) -> None:
     """出力済みのバイト列からマッチを写す"""
-    if written + length > len(output):
+    if len(output) + length > original_length:
         raise SpringNbtError.malformed("LZ4: 展開後の長さを超えた")
 
-    start = written - offset
+    start = len(output) - offset
 
-    # コピー元と先は重なりうるので1バイトずつ写す
+    # コピー元と先が重ならなければ、まとめて写せる
+    if offset >= length:
+        output += output[start:start + length]
+        return
+
+    # コピー元と先が重なるので1バイトずつ写す
     for index in range(length):
-        output[written + index] = output[start + index]
-
-    return written + length
+        output.append(output[start + index])

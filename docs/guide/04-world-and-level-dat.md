@@ -80,8 +80,8 @@ WorldOpenOptions options = new WorldOpenOptions { Writable = true };
 using MinecraftWorld world = MinecraftWorld.Open(worldPath, options);
 ```
 
-> 書き込みで開くと`session.lock`を確認します（C# / Java / Python(POSIX)のみ）。
-> TypeScriptとRustは確認しないので、Minecraftが起動していないことを呼び出し側で確かめてください。
+> 書き込みで開くときは、先にMinecraftを終了してください。起動中のワールドへ書き込むとデータがおかしくなります。
+> ライブラリは、Minecraftが起動中かを確かめません。
 
 ---
 
@@ -114,7 +114,9 @@ NbtCompound data = level.Data;
 - `SpawnPos`は`SpawnX` / `SpawnY` / `SpawnZ`を読みます
 - `Difficulty`は数値の`Difficulty`を読み、`"peaceful"` / `"easy"` / `"normal"` / `"hard"`に直して返します
 - `IsHardcore`は`hardcore`を読みます
-- `SpawnDimension`は、スポーン地点の次元を持つキーが無いので`UNSUPPORTED_FEATURE`になります
+- 1.21.8までの`level.dat`にはスポーン地点の次元を持つキーが無いので、`SpawnDimension`は`UNSUPPORTED_FEATURE`になります
+
+1.21.9から1.21.11の`level.dat`は、スポーン地点を`Data.spawn`にまとめて持ちます。`Data.spawn`があれば、`SpawnPos`と`SpawnDimension`はそこから読みます。
 
 ### 分離されたデータファイル
 
@@ -143,8 +145,13 @@ Dimension? overworld = world.Dimension("minecraft:overworld");
 
 名前空間を省くと`minecraft:`を補います。`world.Dimension("overworld")`でも構いません。
 存在しない次元（まだ生成されていない、など）は`null`になります。
+フォルダを読む権限が無くて調べられないときは、`null`ではなく`IO`のエラーになります。
 
 カスタム次元も同じように扱えます。データパックが作った`dimensions/mypack/mydim/`は`"mypack:mydim"`で開けます。
+次元のパスは`/`を含むこともあります。`dimensions/mypack/sub/dim/`は`"mypack:sub/dim"`です。
+`region` `entities` `poi` `data`のどれかのフォルダを直接持つフォルダを次元とみなします。
+
+閉じた次元は、`Dimension`を呼び直すと新しく開きます。
 
 ### 次元の中身
 
@@ -184,10 +191,23 @@ overworld.Flush();     // 変更したチャンクを書き戻す
 world.SaveLevel();     // level.datを書き戻す
 ```
 
+`Flush`は、チャンクを読んだ位置へ書き戻します。`Flush`がエラーになっても、書き出せなかった変更はメモリに残ります。原因を直してもう一度`Flush`を呼んでください。
+
+自分で作ったチャンクや、`RegionFolder`から直接読んだチャンクは`SaveChunk`で書き戻します。別の次元やワールドから読んだチャンクを渡すと、その内容を写せます。
+渡したチャンクはキャッシュに入りません。書いたあとでそのチャンクを変えたら、もう一度`SaveChunk`を呼んでください。
+
+`Chunk`で受け取ったチャンクを変えると、読んだ側のワールドの変更になります。別の次元やワールドへ`SaveChunk`しても、読んだ側の`Flush`で同じ変更が書き出されます。
+写し先だけを変えたいときは、変える前のチャンクを`SaveChunk`で写し、写し先の`SetBlock`などで変えてください。
+
+チャンクを写したあとで元の場所から消すときは、写し先を`Flush`してから消してください。写し先に書き出せなかったときに、チャンクが失われるのを防げます。
+
+同じ位置のキャッシュに未保存の変更があるときは`INVALID_ARGUMENT`になるので、先に`Flush`してください。
+
 `SaveLevel`は一時ファイルへ書き、内容をディスクへ確実に書き出してから置き換えます。
 書き込み中に落ちても`level.dat`が破損しないようにするためです。直前の内容は`level.dat_old`へ退避されます。
 
 `using`（Javaはtry-with-resources、Pythonは`with`）を抜けるときに`Close`が呼ばれ、書き込みモードなら自動で`Flush`されます。
+書き出せないファイルがあると`Close`はエラーになります。書き出せなかった変更はメモリに残るので、原因を直してもう一度`Close`を呼んでください。`Close`が成功する前にプログラムを終えると、その変更は失われます。
 
 ---
 

@@ -185,6 +185,33 @@ class TestBlockState:
     """ブロック状態の文字列表現
     """
 
+    @pytest.mark.parametrize("source", [
+        "", "x[a=b,]", "x[,]", "x[a=b,,]", "x[,a=b]", "[]", "[a=b]", "minecraft:", ":x", "x:[a=b]",
+    ])
+    def test_empty_parts_are_invalid_argument(self, source):
+        with pytest.raises(SpringNbtError) as error:
+            BlockState.parse(source)
+
+        assert error.value.code == ErrorCode.INVALID_ARGUMENT
+
+    def test_only_listed_whitespace_is_trimmed(self):
+        assert str(BlockState.parse("x[]")) == "minecraft:x"
+        assert str(BlockState.parse("x[ a = b\u3000]")) == "minecraft:x[a=b]"
+        assert str(BlockState.parse("x[\u001Ca=\u2028b]")) == "minecraft:x[a=b]"
+        assert str(BlockState.parse("x[a=b\u00A0]")) == "minecraft:x[a=b\u00A0]"
+        assert str(BlockState.parse("x[a=\u0085b\uFEFF]")) == "minecraft:x[a=\u0085b\uFEFF]"
+
+    def test_properties_are_ordered_by_utf16_units(self):
+        # U+1F600はサロゲートペアなので、UTF-16の順ではU+FFFFより前になる
+        state = BlockState.parse("a[\uFFFF=2,\U0001F600=1]")
+        expected = ["\U0001F600", "\uFFFF"]
+        assert str(state) == "minecraft:a[\U0001F600=1,\uFFFF=2]"
+        assert list(state.properties) == expected
+        assert list(state.to_nbt_for_data_version(5023)["properties"].keys()) == expected
+        assert list(state.to_nbt_for_data_version(4903)["Properties"].keys()) == expected
+        assert list(BlockState("a", {"\uFFFF": "2", "\U0001F600": "1"}).properties) == expected
+        assert list(state.with_property("b", "3").properties) == ["b"] + expected
+
     def test_名前空間を省略するとminecraftが補われる(self):
         state = BlockState.parse("stone")
         assert state.name == "minecraft:stone"
@@ -2089,6 +2116,8 @@ class TestWorldLayout:
                 world.level.spawn_dimension
 
             assert error.value.code == ErrorCode.UNSUPPORTED_FEATURE
+            assert error.value.message \
+                == "Data.spawnの無いlevel.dat（1.21.8まで）には、スポーン地点の次元が無い"
 
     @pytest.mark.parametrize("number,name", [(0, "peaceful"), (1, "easy"), (2, "normal"), (3, "hard")])
     def test_L1の難易度は数値を名前に直す(self, tmp_path, number, name):
@@ -2122,7 +2151,7 @@ class TestWorldLayout:
         root.set("Data", data)
         write_file(str(tmp_path / "level.dat"), NamedTag("", root))
 
-        (tmp_path / "dimensions" / "minecraft" / "overworld").mkdir(parents=True)
+        (tmp_path / "dimensions" / "minecraft" / "overworld" / "region").mkdir(parents=True)
         (tmp_path / "dimensions" / "minecraft" / "the_end").mkdir(parents=True)
         write_dat(tmp_path / "players" / "data" / "u.dat", {"Health": NbtInt(3)})
         write_dat(tmp_path / "data" / "minecraft" / "weather.dat", {"Value": NbtInt(4)})

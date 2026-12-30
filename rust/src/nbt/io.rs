@@ -4,11 +4,11 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::path::Path;
 
-use flate2::read::{GzDecoder, ZlibDecoder};
 use flate2::write::{GzEncoder, ZlibEncoder};
 use flate2::Compression as FlateLevel;
 
 use crate::error::{Error, ErrorCode, Result};
+use crate::nbt::inflate;
 use crate::nbt::mutf8;
 use crate::nbt::tag::{NbtCompound, NbtList, NbtString, NbtTag, TagType};
 
@@ -66,6 +66,7 @@ pub struct NbtReadOptions {
     /// 既定は512
     pub max_depth: i32,
     /// 展開後の総バイト数の上限
+    /// 圧縮されたデータを展開するときだけ調べる
     /// 負値なら無制限
     pub max_decompressed_size: i64,
 }
@@ -89,18 +90,26 @@ pub struct NbtWriteOptions {
     /// 圧縮方式
     /// 既定はGZip
     pub compression: Compression,
+    /// ネストの深さ上限
+    /// これより深いデータは書き出さない
+    /// 既定は512
+    pub max_depth: i32,
 }
 
 impl Default for NbtWriteOptions {
     fn default() -> Self {
-        NbtWriteOptions { format: NbtFormat::Java, compression: Compression::Gzip }
+        NbtWriteOptions {
+            format: NbtFormat::Java,
+            compression: Compression::Gzip,
+            max_depth: 512,
+        }
     }
 }
 
 impl NbtWriteOptions {
     /// 無圧縮で書き出すオプション
     pub fn uncompressed() -> NbtWriteOptions {
-        NbtWriteOptions { format: NbtFormat::Java, compression: Compression::None }
+        NbtWriteOptions { compression: Compression::None, ..NbtWriteOptions::default() }
     }
 }
 
@@ -207,6 +216,25 @@ impl<'a> Reader<'a> {
             ));
         }
 
+        // 再帰するのはListとCompoundだけ
+        // debugビルドは関数の中のすべての局所変数の分だけスタックを使うので、型ごとの処理は別の関数に分ける
+        match tag_type {
+            TagType::List => self.read_list_tag(depth),
+            TagType::Compound => self.read_compound_tag(depth),
+            other => self.read_flat_payload(other),
+        }
+    }
+
+    fn read_compound_tag(&mut self, depth: i32) -> Result<NbtTag> {
+        Ok(NbtTag::Compound(self.read_compound_payload(depth)?))
+    }
+
+    fn read_list_tag(&mut self, depth: i32) -> Result<NbtTag> {
+        Ok(NbtTag::List(self.read_list_payload(depth)?))
+    }
+
+    /// 入れ子を持たない型のペイロードを読む
+    fn read_flat_payload(&mut self, tag_type: TagType) -> Result<NbtTag> {
         match tag_type {
             TagType::Byte => Ok(NbtTag::Byte(self.read_byte()? as i8)),
             TagType::Short => Ok(NbtTag::Short(self.read_unsigned(2)? as i16)),
@@ -228,8 +256,6 @@ impl<'a> Reader<'a> {
                 Ok(NbtTag::ByteArray(values))
             }
             TagType::String => Ok(NbtTag::String(self.read_string()?)),
-            TagType::List => Ok(NbtTag::List(self.read_list_payload(depth)?)),
-            TagType::Compound => Ok(NbtTag::Compound(self.read_compound_payload(depth)?)),
             TagType::IntArray => {
                 let count = self.read_length()?;
                 self.ensure_available(count as u64 * 4)?;
@@ -254,7 +280,8 @@ impl<'a> Reader<'a> {
 
                 Ok(NbtTag::LongArray(values))
             }
-            TagType::End => Err(Error::new(
+            // ListとCompoundは呼び出し元で読むので、ここへ来るのはTAG_Endだけ
+            TagType::End | TagType::List | TagType::Compound => Err(Error::new(
                 ErrorCode::MalformedData,
                 "TAG_End のペイロードを読もうとした",
             )),
@@ -265,29 +292,36 @@ impl<'a> Reader<'a> {
         let mut compound = NbtCompound::new();
 
         // TAG_Endが現れるまで名前付きタグを読み続ける
-        loop {
-            let tag_type = TagType::from_id(self.read_byte()?)?;
-
-            if tag_type == TagType::End {
-                return Ok(compound);
-            }
-
-            let name = match self.read_string()?.as_str() {
-                Some(text) => text.to_string(),
-                None => {
-                    return Err(Error::new(
-                        ErrorCode::MalformedData,
-                        "Compound のキーが UTF-8 に写せない（孤立サロゲートを含む）",
-                    ))
-                }
-            };
-
+        while let Some((tag_type, name)) = self.read_entry_header()? {
             let value = self.read_payload(tag_type, depth + 1)?;
             compound.set(name, value);
         }
+
+        Ok(compound)
     }
 
-    fn read_list_payload(&mut self, depth: i32) -> Result<NbtList> {
+    /// Compoundの次の要素の型と名前を読む
+    /// TAG_Endなら`None`
+    fn read_entry_header(&mut self) -> Result<Option<(TagType, String)>> {
+        let tag_type = TagType::from_id(self.read_byte()?)?;
+
+        // TAG_EndはCompoundの終わり
+        if tag_type == TagType::End {
+            return Ok(None);
+        }
+
+        // キーはRustの文字列として持つので、UTF-8に写せない名前は壊れたデータとする
+        match self.read_string()?.as_str() {
+            Some(name) => Ok(Some((tag_type, name.to_string()))),
+            None => Err(Error::new(
+                ErrorCode::MalformedData,
+                "Compound のキーが UTF-8 に写せない（孤立サロゲートを含む）",
+            )),
+        }
+    }
+
+    /// Listの要素型と個数を読み、個数が入力に収まるかを確かめる
+    fn read_list_header(&mut self) -> Result<(TagType, usize)> {
         let element_type = TagType::from_id(self.read_byte()?)?;
         let count = self.read_length()?;
 
@@ -300,12 +334,16 @@ impl<'a> Reader<'a> {
                 ));
             }
 
-            return Ok(NbtList::with_element_type(TagType::End));
+            return Ok((element_type, 0));
         }
 
         // 1要素の最小バイト数から、宣言された個数が入力に収まるかを先に検査する
         self.ensure_available(count as u64 * minimum_payload_size(element_type))?;
+        Ok((element_type, count))
+    }
 
+    fn read_list_payload(&mut self, depth: i32) -> Result<NbtList> {
+        let (element_type, count) = self.read_list_header()?;
         let mut list = NbtList::with_element_type(element_type);
 
         // 宣言された個数だけペイロードを読む
@@ -407,11 +445,12 @@ fn minimum_payload_size(tag_type: TagType) -> u64 {
 /// Compoundは挿入順のまま、浮動小数点はビットパターンのまま書き出す
 struct Writer {
     buffer: Vec<u8>,
+    max_depth: i32,
 }
 
 impl Writer {
-    fn new() -> Writer {
-        Writer { buffer: Vec::new() }
+    fn new(max_depth: i32) -> Writer {
+        Writer { buffer: Vec::new(), max_depth }
     }
 
     fn write_root(mut self, named: &NamedTag, format: NbtFormat) -> Result<Vec<u8>> {
@@ -422,11 +461,19 @@ impl Writer {
             self.write_string(&NbtString::new(named.name.clone()))?;
         }
 
-        self.write_compound_payload(&named.tag)?;
+        self.write_compound_payload(&named.tag, 1)?;
         Ok(self.buffer)
     }
 
-    fn write_payload(&mut self, tag: &NbtTag) -> Result<()> {
+    fn write_payload(&mut self, tag: &NbtTag, depth: i32) -> Result<()> {
+        // 読み込みと同じ数え方で、深さの上限を超えるタグは書き出さない
+        if depth > self.max_depth {
+            return Err(Error::limit_exceeded(format!(
+                "ネストが深すぎる (上限 {})",
+                self.max_depth
+            )));
+        }
+
         match tag {
             NbtTag::Byte(value) => self.buffer.push(*value as u8),
             NbtTag::Short(value) => self.write_unsigned(*value as u16 as u64, 2),
@@ -444,8 +491,8 @@ impl Writer {
                 }
             }
             NbtTag::String(value) => self.write_string(value)?,
-            NbtTag::List(value) => self.write_list_payload(value)?,
-            NbtTag::Compound(value) => self.write_compound_payload(value)?,
+            NbtTag::List(value) => self.write_list_payload(value, depth)?,
+            NbtTag::Compound(value) => self.write_compound_payload(value, depth)?,
             NbtTag::IntArray(values) => {
                 self.write_unsigned(values.len() as u64, 4);
 
@@ -467,25 +514,25 @@ impl Writer {
         Ok(())
     }
 
-    fn write_compound_payload(&mut self, compound: &NbtCompound) -> Result<()> {
+    fn write_compound_payload(&mut self, compound: &NbtCompound, depth: i32) -> Result<()> {
         // 挿入順のまま「タグID + 名前 + ペイロード」を並べる
         for (key, value) in compound.iter() {
             self.buffer.push(value.tag_type().id());
             self.write_string(&NbtString::new(key.clone()))?;
-            self.write_payload(value)?;
+            self.write_payload(value, depth + 1)?;
         }
 
         self.buffer.push(TagType::End.id());
         Ok(())
     }
 
-    fn write_list_payload(&mut self, list: &NbtList) -> Result<()> {
+    fn write_list_payload(&mut self, list: &NbtList, depth: i32) -> Result<()> {
         self.buffer.push(list.element_type().id());
         self.write_unsigned(list.len() as u64, 4);
 
         // 要素型は共通なので、ペイロードだけを並べる
         for item in list.iter() {
-            self.write_payload(item)?;
+            self.write_payload(item, depth + 1)?;
         }
 
         Ok(())
@@ -563,61 +610,12 @@ fn decompress(bytes: &[u8], options: &NbtReadOptions) -> Result<Vec<u8>> {
         options.compression
     };
 
-    if method == Compression::None {
-        return Ok(bytes.to_vec());
-    }
-
-    let mut plain = Vec::new();
-
+    // 展開後のサイズ上限は圧縮されたデータにだけ当てる
     match method {
-        Compression::Gzip => {
-            let mut decoder = GzDecoder::new(bytes);
-            read_with_limit(&mut decoder, &mut plain, options.max_decompressed_size)?;
-        }
-        Compression::Zlib => {
-            let mut decoder = ZlibDecoder::new(bytes);
-            read_with_limit(&mut decoder, &mut plain, options.max_decompressed_size)?;
-        }
-        _ => {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                format!("展開できない圧縮方式: {method:?}"),
-            ))
-        }
-    }
-
-    Ok(plain)
-}
-
-/// 展開後のサイズ上限を見ながら読み出す
-fn read_with_limit(source: &mut impl Read, destination: &mut Vec<u8>, max_size: i64) -> Result<()> {
-    let mut chunk = [0u8; 81920];
-
-    // 展開しながら、上限を超えた時点で打ち切る
-    loop {
-        let read = match source.read(&mut chunk) {
-            Ok(read) => read,
-            Err(error) => {
-                return Err(Error::with_source(
-                    ErrorCode::MalformedData,
-                    "圧縮データを展開できない",
-                    error,
-                ))
-            }
-        };
-
-        if read == 0 {
-            return Ok(());
-        }
-
-        if max_size >= 0 && (destination.len() + read) as i64 > max_size {
-            return Err(Error::new(
-                ErrorCode::LimitExceeded,
-                format!("展開後のサイズが上限 {max_size} バイトを超えた"),
-            ));
-        }
-
-        destination.extend_from_slice(&chunk[..read]);
+        Compression::None => Ok(bytes.to_vec()),
+        Compression::Gzip => inflate::gunzip(bytes, options.max_decompressed_size),
+        Compression::Zlib => inflate::unzlib(bytes, options.max_decompressed_size),
+        Compression::Auto => Err(Error::invalid_argument("展開できない圧縮方式: Auto")),
     }
 }
 
@@ -745,7 +743,7 @@ pub fn write_bytes(named: &NamedTag, options: &NbtWriteOptions) -> Result<Vec<u8
         ));
     }
 
-    let plain = Writer::new().write_root(named, options.format)?;
+    let plain = Writer::new(options.max_depth).write_root(named, options.format)?;
     compress(plain, options.compression)
 }
 

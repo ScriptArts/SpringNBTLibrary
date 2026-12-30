@@ -34,6 +34,7 @@ public static class ErrorCodeExtensions
     /// <summary>
     /// 適合性テストで言語間比較に使う識別子を返す
     /// </summary>
+    /// <exception cref="SpringNbtException">定義に無い値の場合（<see cref="ErrorCode.InvalidArgument"/>）</exception>
     public static string AsString(this ErrorCode code)
     {
         switch (code)
@@ -53,7 +54,7 @@ public static class ErrorCodeExtensions
             case ErrorCode.UnsupportedDataVersion:
                 return "UNSUPPORTED_DATA_VERSION";
             default:
-                throw new ArgumentOutOfRangeException(nameof(code), code, "未知の ErrorCode");
+                throw SpringNbtException.InvalidArgument($"未知の ErrorCode: {(int)code}");
         }
     }
 }

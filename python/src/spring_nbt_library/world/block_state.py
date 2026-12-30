@@ -12,8 +12,10 @@ from __future__ import annotations
 from typing import Dict, Mapping, Optional
 
 from .. import TARGET_DATA_VERSION
+from .._integers import describe
 from ..errors import SpringNbtError
-from ..nbt import NbtCompound, NbtString, NbtTag
+from ..nbt import NbtCompound, NbtString, NbtTag, mutf8
+from ..nbt._whitespace import WHITESPACE
 from ._chunk_format import OLDEST_FORMAT_DATA_VERSION, PALETTE_ID_FORMAT_DATA_VERSION
 from .paletted_container import _unwrap_list_element
 
@@ -31,7 +33,7 @@ class BlockState:
 
         if properties is not None:
             # 名前の昇順で取り込む
-            for key in sorted(properties):
+            for key in _sorted_keys(properties):
                 self._properties[key] = properties[key]
 
     @property
@@ -63,14 +65,14 @@ class BlockState:
 
         # 角括弧が無ければプロパティ無しのブロック名
         if bracket < 0:
-            if len(text) == 0:
-                raise SpringNbtError.invalid_argument("ブロック名が空")
-
+            _check_name(text)
             return BlockState(text)
 
         if not text.endswith("]"):
             raise SpringNbtError.invalid_argument("角括弧が閉じられていない: %s" % text)
 
+        name = text[:bracket]
+        _check_name(name)
         body = text[bracket + 1:-1]
         properties = {}
 
@@ -82,7 +84,7 @@ class BlockState:
                 if equals < 0:
                     raise SpringNbtError.invalid_argument("プロパティに '=' が無い: %s" % pair)
 
-                key = pair[:equals].strip()
+                key = pair[:equals].strip(WHITESPACE)
 
                 if len(key) == 0:
                     raise SpringNbtError.invalid_argument("プロパティ名が空: %s" % pair)
@@ -91,9 +93,9 @@ class BlockState:
                 if key in properties:
                     raise SpringNbtError.invalid_argument("プロパティ名が重複している: %s" % key)
 
-                properties[key] = pair[equals + 1:].strip()
+                properties[key] = pair[equals + 1:].strip(WHITESPACE)
 
-        return BlockState(text[:bracket], properties)
+        return BlockState(name, properties)
 
     @staticmethod
     def from_nbt(nbt: NbtTag) -> "BlockState":
@@ -164,7 +166,7 @@ class BlockState:
 
         # 名前の昇順で並ぶ
         for key, value in self._properties.items():
-            properties_tag.set(key, NbtString(value))
+            properties_tag.set(_writable_name(key), NbtString(value))
 
         result.set("properties", properties_tag)
         return result
@@ -182,7 +184,7 @@ class BlockState:
 
         # 名前の昇順で並ぶ
         for key, value in self._properties.items():
-            properties_tag.set(key, NbtString(value))
+            properties_tag.set(_writable_name(key), NbtString(value))
 
         result.set("Properties", properties_tag)
         return result
@@ -209,6 +211,44 @@ class BlockState:
         return "BlockState(%r)" % str(self)
 
 
+def _sorted_keys(properties: Mapping[str, str]) -> list:
+    """プロパティ名を、他の言語と同じUTF-16のコード単位の順に並べる"""
+    keys = sorted(properties)
+
+    # ASCIIだけなら、コードポイントの順と一致する
+    # ブロックを読むたびに通るので、まとめて調べて速くする
+    if "".join(keys).isascii():
+        return keys
+
+    return sorted(keys, key=_utf16_order)
+
+
+def _utf16_order(key: str) -> bytes:
+    return key.encode("utf-16-be", "surrogatepass")
+
+
+def _writable_name(key: str) -> str:
+    """プロパティ名がNBTに書き出せる長さかを確かめて返す
+    Compoundは値を置くときにキーの長さを調べないので、ここで調べる
+
+    :raises SpringNbtError: MUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）
+    """
+    # 通してしまうと、書き出すときに失敗して、そのチャンクを保存できなくなる
+    if mutf8.byte_length(key) > mutf8.MAX_BYTE_LENGTH:
+        raise SpringNbtError.invalid_argument(
+            "プロパティ名が長すぎる: MUTF-8で%dバイトを超える" % mutf8.MAX_BYTE_LENGTH)
+
+    return key
+
+
+def _check_name(name: str) -> None:
+    """解析する文字列のブロック名で、名前空間とパスのどちらも空でないことを確かめる"""
+    colon = name.find(":")
+
+    if len(name) == 0 or colon == 0 or (colon >= 0 and colon == len(name) - 1):
+        raise SpringNbtError.invalid_argument("ブロック名が不正: '%s'" % name)
+
+
 def _normalize(name: str) -> str:
     """名前空間が省略されていたら``minecraft:``を補う"""
     if ":" in name:
@@ -221,7 +261,8 @@ def _check_data_version(data_version: int) -> None:
     """指定されたDataVersionが、読み書きできる下限以上であることを確かめる"""
     if data_version < OLDEST_FORMAT_DATA_VERSION:
         raise SpringNbtError.invalid_argument(
-            "DataVersionは%d以上でなければならない: %d" % (OLDEST_FORMAT_DATA_VERSION, data_version))
+            "DataVersionは%d以上でなければならない: %s"
+            % (OLDEST_FORMAT_DATA_VERSION, describe(data_version)))
 
 
 def _from_palette_id(nbt: NbtTag) -> BlockState:

@@ -114,6 +114,16 @@ root.SetByteArray("flags", new sbyte[] { 1, 0, 1 });
 `NbtCompound`は挿入順を保持します。
 これは飾りではありません。触っていないデータを書き戻したときに、バイト単位で元と一致させるために必要です。
 
+### 深すぎるデータは書き出さない
+
+入れ子が512段を超えるデータは、書き出すと`LIMIT_EXCEEDED`になります。
+読み込みの上限を超えるデータを、気づかないまま作らないためです。
+上限を上げて読んだデータは、書き出しの上限も上げて書き戻します。
+
+```csharp
+NbtIo.WriteFile("out.nbt", named, new NbtWriteOptions { MaxDepth = 1024 });
+```
+
 ### リストは要素型が1つ
 
 `TAG_List`は全要素が同じ型でなければなりません。
@@ -142,6 +152,16 @@ list.Add(new NbtString("x"));   // 例外
 NbtIo.WriteFile("out.nbt", named,
     new NbtWriteOptions { Compression = Compression.Gzip });
 ```
+
+### 圧縮データの読み方
+
+途中で切れたgzipやzlib、チェックサムが合わないデータは`MALFORMED_DATA`になります。
+
+gzipが2つ以上続くファイルは、展開した結果をつないで読みます。
+圧縮データの後ろに余分なバイトがあっても無視します。Minecraftが使うJavaの挙動に合わせるためです。
+リージョン内のチャンクも同じ決まりで展開します。
+
+詳しくは[spec/10 4.1](../spec/10-nbt-binary.md#41-展開)。
 
 ### Java形式とNetwork形式
 

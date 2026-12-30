@@ -9,11 +9,21 @@ public sealed class NbtByteArray : NbtTag
     public NbtByteArray(sbyte[] value)
     {
         ArgumentNullException.ThrowIfNull(value);
-        Value = value;
+        this.value = value;
     }
 
+    private sbyte[] value;
+
     /// <summary>保持している配列</summary>
-    public sbyte[] Value { get; set; }
+    public sbyte[] Value
+    {
+        get => value;
+        set
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            this.value = value;
+        }
+    }
 
     /// <inheritdoc/>
     public override TagType Type => TagType.ByteArray;
@@ -43,11 +53,21 @@ public sealed class NbtIntArray : NbtTag
     public NbtIntArray(int[] value)
     {
         ArgumentNullException.ThrowIfNull(value);
-        Value = value;
+        this.value = value;
     }
 
+    private int[] value;
+
     /// <summary>保持している配列</summary>
-    public int[] Value { get; set; }
+    public int[] Value
+    {
+        get => value;
+        set
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            this.value = value;
+        }
+    }
 
     /// <inheritdoc/>
     public override TagType Type => TagType.IntArray;
@@ -77,11 +97,21 @@ public sealed class NbtLongArray : NbtTag
     public NbtLongArray(long[] value)
     {
         ArgumentNullException.ThrowIfNull(value);
-        Value = value;
+        this.value = value;
     }
 
+    private long[] value;
+
     /// <summary>保持している配列</summary>
-    public long[] Value { get; set; }
+    public long[] Value
+    {
+        get => value;
+        set
+        {
+            ArgumentNullException.ThrowIfNull(value);
+            this.value = value;
+        }
+    }
 
     /// <inheritdoc/>
     public override TagType Type => TagType.LongArray;

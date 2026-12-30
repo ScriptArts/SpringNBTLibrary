@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::anvil::files::is_directory;
 use crate::error::{Error, ErrorCode, Result};
 use crate::nbt::tag::NbtCompound;
 
@@ -22,6 +23,10 @@ const L1_STANDARD_DIMENSIONS: [(&str, &str); 3] = [
     ("minecraft:the_end", "DIM1"),
 ];
 
+/// 次元のフォルダの中身にあたるフォルダ
+/// どれかを直接持つフォルダを次元とする
+const DIMENSION_CONTENTS: [&str; 4] = ["region", "entities", "poi", "data"];
+
 /// L1の`Difficulty`の数値に対応する名前
 const L1_DIFFICULTIES: [&str; 4] = ["peaceful", "easy", "normal", "hard"];
 
@@ -29,6 +34,138 @@ const L1_DIFFICULTIES: [&str; 4] = ["peaceful", "easy", "normal", "hard"];
 fn is_l1_standard(dimension_id: &str) -> bool {
     // 標準の次元のIDと一致するものがあれば真
     L1_STANDARD_DIMENSIONS.iter().any(|(standard_id, _)| *standard_id == dimension_id)
+}
+
+/// 1つのフォルダの名前になる文字列か
+/// 空は名前にならず、`.`と`..`は今のフォルダと上の階層を指す
+fn is_folder_name(part: &str) -> bool {
+    !matches!(part, "" | "." | "..")
+}
+
+/// `target`が`chain`のどれかと同じか、その上の階層か
+fn leads_up(target: &Path, chain: &[PathBuf]) -> bool {
+    chain.iter().any(|passed| passed.starts_with(target))
+}
+
+/// 次元の中身にあたるフォルダを直接持つか
+fn holds_dimension(directory: &Path) -> Result<bool> {
+    for name in DIMENSION_CONTENTS {
+        // 1つでもあれば次元
+        if is_directory(&directory.join(name))? {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+/// 直下のフォルダの名前を返す
+fn child_directories(directory: &Path) -> Result<Vec<String>> {
+    let mut children = Vec::new();
+
+    // フォルダだけを集める
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+
+        // ファイルは次元の候補にならない
+        if is_directory(&entry.path())? {
+            children.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+
+    Ok(children)
+}
+
+/// 直下にその名前のものがあるか
+fn lists_name(directory: &Path, name: &str) -> Result<bool> {
+    for entry in std::fs::read_dir(directory)? {
+        // 同じ書き方の名前があれば真
+        if entry?.file_name() == name {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
+}
+
+/// `dimensions/`の下を`names`の順にたどり、着いたフォルダのパスを返す
+///
+/// 列挙でたどらないものがあれば`None`
+fn walk_dimension(world_directory: &Path, names: &[&str]) -> Result<Option<PathBuf>> {
+    let mut current = world_directory.join("dimensions");
+
+    // dimensions/が無ければ、たどれる次元は無い
+    if !is_directory(&current)? {
+        return Ok(None);
+    }
+
+    let mut chain =
+        vec![std::fs::canonicalize(world_directory)?, std::fs::canonicalize(&current)?];
+
+    // 名前を1つずつ下る
+    for name in names {
+        // 大文字小文字を区別しないファイルシステムでも、一覧にある書き方だけを認める
+        if !lists_name(&current, name)? {
+            return Ok(None);
+        }
+
+        current.push(name);
+
+        // 次元のパスはフォルダだけでできている
+        if !is_directory(&current)? {
+            return Ok(None);
+        }
+
+        let real = std::fs::canonicalize(&current)?;
+
+        // 列挙と同じく、上の階層を指すリンクは通らない
+        if leads_up(&real, &chain) {
+            return Ok(None);
+        }
+
+        chain.push(real);
+    }
+
+    Ok(Some(current))
+}
+
+/// `directory`の下をたどり、次元のパスを`found`へ足す
+///
+/// `chain`は、ワールドのフォルダと、ここまでに通ってきたフォルダの実体のパス
+fn collect_dimensions(
+    directory: &Path,
+    prefix: &str,
+    chain: &mut Vec<PathBuf>,
+    found: &mut Vec<String>,
+) -> Result<()> {
+    // 直下のフォルダを順に調べる
+    for name in child_directories(directory)? {
+        // 次元の中身のフォルダへは降りない
+        if DIMENSION_CONTENTS.contains(&name.as_str()) {
+            continue;
+        }
+
+        let child = directory.join(&name);
+        let real = std::fs::canonicalize(&child)?;
+
+        // 上の階層を指すリンクをたどると、終わらなくなるか、ワールドの外まで調べることになる
+        if leads_up(&real, chain) {
+            continue;
+        }
+
+        let relative = format!("{prefix}{name}");
+
+        // 次元の中にさらに次元があることもあるので、下もたどる
+        if holds_dimension(&child)? {
+            found.push(relative.clone());
+        }
+
+        chain.push(real);
+        collect_dimensions(&child, &format!("{relative}/"), chain, found)?;
+        chain.pop();
+    }
+
+    Ok(())
 }
 
 /// ワールドの構成の世代1つ分
@@ -122,15 +259,44 @@ impl WorldLayout {
     }
 
     /// 次元が存在するか
-    pub(crate) fn has_dimension(&self, world_directory: &Path, dimension_id: &str) -> bool {
-        let directory = self.dimension_directory(world_directory, dimension_id);
+    /// [`WorldLayout::dimension_ids`]が返すIDだけを、存在するものとする
+    pub(crate) fn has_dimension(&self, world_directory: &Path, dimension_id: &str) -> Result<bool> {
+        // L1の標準の次元は、専用の場所で判断する
+        if self.legacy && is_l1_standard(dimension_id) {
+            let directory = self.dimension_directory(world_directory, dimension_id);
 
-        // L1のオーバーワールドはワールド直下なので、region/の有無で判断する
-        if self.legacy && dimension_id == L1_STANDARD_DIMENSIONS[0].0 {
-            return directory.join("region").is_dir();
+            // オーバーワールドはワールド直下なので、region/の有無で判断する
+            if dimension_id == L1_STANDARD_DIMENSIONS[0].0 {
+                return is_directory(&directory.join("region"));
+            }
+
+            return is_directory(&directory);
         }
 
-        directory.is_dir()
+        let (namespace, path) = dimension_id.split_once(':').unwrap_or(("", dimension_id));
+        let parts: Vec<&str> = path.split('/').collect();
+
+        // フォルダの名前にならない部分があれば、フォルダを調べずに無いものとする
+        // 名前空間はフォルダ1つ分なので、/を含むものも同じ
+        if namespace.contains('/')
+            || !is_folder_name(namespace)
+            || !parts.iter().all(|part| is_folder_name(part))
+        {
+            return Ok(false);
+        }
+
+        // 次元の中身のフォルダは次元のパスにならない
+        if parts.iter().any(|part| DIMENSION_CONTENTS.contains(part)) {
+            return Ok(false);
+        }
+
+        let names: Vec<&str> = std::iter::once(namespace).chain(parts).collect();
+
+        // 列挙と同じたどり方で着けた場所だけを調べる
+        match walk_dimension(world_directory, &names)? {
+            Some(directory) => holds_dimension(&directory),
+            None => Ok(false),
+        }
     }
 
     /// 存在する次元のIDを返す
@@ -142,7 +308,7 @@ impl WorldLayout {
         if self.legacy {
             for (standard_id, _) in L1_STANDARD_DIMENSIONS {
                 // 存在する標準の次元だけを数える
-                if self.has_dimension(world_directory, standard_id) {
+                if self.has_dimension(world_directory, standard_id)? {
                     found.push(standard_id.to_string());
                 }
             }
@@ -151,23 +317,37 @@ impl WorldLayout {
         let mut extra: Vec<String> = Vec::new();
         let root = world_directory.join("dimensions");
 
-        if root.is_dir() {
-            // dimensions/<名前空間>/<パス>/の2段を辿る
-            for namespace in std::fs::read_dir(&root)?.flatten() {
-                if !namespace.path().is_dir() {
+        // dimensions/が無いワールドには、標準でない次元が無い
+        if is_directory(&root)? {
+            // ワールドのフォルダやその上を指すリンクもたどらないよう、ワールドの実体から比べる
+            let above = [std::fs::canonicalize(world_directory)?, std::fs::canonicalize(&root)?];
+
+            // dimensions/<名前空間>/の下を、次元のパスの深さまでたどる
+            for namespace_name in child_directories(&root)? {
+                // コロンを含む名前は、次元のIDにすると別の名前空間として読まれる
+                if namespace_name.contains(':') {
                     continue;
                 }
 
-                let namespace_name = namespace.file_name().to_string_lossy().into_owned();
+                let namespace_dir = root.join(&namespace_name);
+                let real = std::fs::canonicalize(&namespace_dir)?;
 
-                // 2段目が次元のパス
-                for entry in std::fs::read_dir(namespace.path())?.flatten() {
-                    let dimension_id =
-                        format!("{namespace_name}:{}", entry.file_name().to_string_lossy());
+                // 名前空間のフォルダが上の階層を指すリンクなら、たどらない
+                if leads_up(&real, &above) {
+                    continue;
+                }
 
-                    // ディレクトリだけを次元として数える
+                let mut chain = above.to_vec();
+                chain.push(real);
+                let mut paths = Vec::new();
+                collect_dimensions(&namespace_dir, "", &mut chain, &mut paths)?;
+
+                // 見つけたパスに名前空間を付ける
+                for path in paths {
+                    let dimension_id = format!("{namespace_name}:{path}");
+
                     // L1では標準の次元をdimensions/の下からは探さない
-                    if entry.path().is_dir() && !(self.legacy && is_l1_standard(&dimension_id)) {
+                    if !(self.legacy && is_l1_standard(&dimension_id)) {
                         extra.push(dimension_id);
                     }
                 }
@@ -207,8 +387,9 @@ impl WorldLayout {
 
     /// スポーン地点の`[x, y, z]`
     pub(crate) fn spawn_pos(&self, data: &NbtCompound) -> Result<Vec<i32>> {
-        // L1は3つの整数に分かれて入っている
-        if self.legacy {
+        // 1.21.8までは3つの整数に分かれて入っている
+        // 1.21.9からはspawnにまとまっているので、あればそちらを読む
+        if self.legacy && !data.contains_key("spawn") {
             return Ok(vec![
                 data.get_int("SpawnX")?,
                 data.get_int("SpawnY")?,
@@ -223,11 +404,11 @@ impl WorldLayout {
     ///
     /// この世代の`level.dat`に無い場合は`UnsupportedFeature`
     pub(crate) fn spawn_dimension<'a>(&self, data: &'a NbtCompound) -> Result<&'a str> {
-        // L1にはスポーン地点の次元を持つキーが無い
-        if self.legacy {
+        // 1.21.8までのlevel.datには、スポーン地点の次元を持つキーが無い
+        if self.legacy && !data.contains_key("spawn") {
             return Err(Error::new(
                 ErrorCode::UnsupportedFeature,
-                "26.1より前のlevel.datにはスポーン地点の次元が無い",
+                "Data.spawnの無いlevel.dat（1.21.8まで）には、スポーン地点の次元が無い",
             ));
         }
 

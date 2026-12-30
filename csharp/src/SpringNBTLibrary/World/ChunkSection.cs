@@ -63,6 +63,7 @@ public sealed class ChunkSection
     public static ChunkSection FromNbt(NbtCompound nbt, ChunkReadOptions options)
     {
         ArgumentNullException.ThrowIfNull(nbt);
+        ArgumentNullException.ThrowIfNull(options);
         return FromContainers(nbt, options, Chunk.BiomesPerSection);
     }
 
@@ -76,7 +77,7 @@ public sealed class ChunkSection
         // 光源専用のセクションはblock_statesを持たない
         if (blockStates is not null)
         {
-            section.BlockStates = PalettedContainer.FromNbt(
+            section.BlockStates = PalettedContainer.FromChunkNbt(
                 blockStates, Chunk.BlocksPerSection, 4, options.LenientBitStorage);
             section.containerKeys["block_states"] = blockStates.Keys.ToList();
         }
@@ -86,7 +87,7 @@ public sealed class ChunkSection
         // 光源だけを持つセクションにはバイオームが無い
         if (biomes is not null)
         {
-            section.Biomes = PalettedContainer.FromNbt(
+            section.Biomes = PalettedContainer.FromChunkNbt(
                 biomes, biomeCount, 1, options.LenientBitStorage);
             section.containerKeys["biomes"] = biomes.Keys.ToList();
         }
@@ -139,8 +140,12 @@ public sealed class ChunkSection
     }
 
     /// <summary>NBTへ書き戻す
-    /// 解釈していないキーはそのまま残る</summary>
-    public NbtCompound ToNbt()
+    /// 解釈していないキーはそのまま残る
+    /// 戻り値は元のNBTと何も共有しない複製</summary>
+    public NbtCompound ToNbt() => (NbtCompound)BuildNbt().Copy();
+
+    /// <summary>解釈した部分を元のNBTへ書き戻し、そのNBTを返す</summary>
+    internal NbtCompound BuildNbt()
     {
         // 1.17までの形式は、セクションの直下のPaletteとBlockStatesへ書き戻す
         if (BlockStates is not null && blockStorage == BlockStorage.SectionPalette)
@@ -164,14 +169,14 @@ public sealed class ChunkSection
         // 持たないキーは元のまま残す
         if (BlockStates is not null)
         {
-            WriteContainer(raw, "block_states", BlockStates.ToNbt(), ReadKeys("block_states"));
+            WriteContainer(raw, "block_states", BlockStates.ToNbtShared(), ReadKeys("block_states"));
         }
 
         // 解釈したコンテナだけを書き戻す
         // 持たないキーは元のまま残す
         if (Biomes is not null)
         {
-            WriteContainer(raw, "biomes", Biomes.ToNbt(), ReadKeys("biomes"));
+            WriteContainer(raw, "biomes", Biomes.ToNbtShared(), ReadKeys("biomes"));
         }
 
         return raw;
@@ -268,6 +273,37 @@ public sealed class ChunkSection
         if (Biomes is not null)
         {
             Biomes.Compact();
+        }
+    }
+
+    /// <summary>持っているコンテナのどれかが書き換えられたか</summary>
+    internal bool IsModified
+    {
+        get
+        {
+            // ブロックのコンテナの印を見る
+            if (BlockStates is not null && BlockStates.IsModified)
+            {
+                return true;
+            }
+
+            return Biomes is not null && Biomes.IsModified;
+        }
+    }
+
+    /// <summary>コンテナの変更の印を下ろす</summary>
+    internal void ClearModified()
+    {
+        // 持っているコンテナだけが印を持つ
+        if (BlockStates is not null)
+        {
+            BlockStates.ClearModified();
+        }
+
+        // 持っているコンテナだけが印を持つ
+        if (Biomes is not null)
+        {
+            Biomes.ClearModified();
         }
     }
 }

@@ -4,7 +4,6 @@ package io.github.scriptarts.springnbt.world;
 public final class WorldOpenOptions {
 
     private boolean writable;
-    private boolean ignoreSessionLock;
     private ChunkReadOptions chunkRead = ChunkReadOptions.defaults();
     private ChunkWriteOptions chunkWrite = ChunkWriteOptions.defaults();
     private Integer formatDataVersion;
@@ -22,6 +21,9 @@ public final class WorldOpenOptions {
      * 読み書きで開くか
      * 既定は読み取り専用
      *
+     * <p>Minecraftが起動中かは確かめない
+     * 起動中のワールドへ書き込むとデータがおかしくなるので、Minecraftを終了してから開くこと
+     *
      * @return 読み書きならtrue
      */
     public boolean writable() {
@@ -36,30 +38,6 @@ public final class WorldOpenOptions {
      */
     public WorldOpenOptions setWritable(boolean value) {
         this.writable = value;
-        return this;
-    }
-
-    /**
-     * {@code session.lock}の確認を飛ばすか
-     *
-     * <p>Minecraftが起動中のワールドへ書き込むとデータがおかしくなる
-     * 既定では書き込みモードで開くときに必ず確認する
-     * これを立てるのは自己責任
-     *
-     * @return 飛ばすならtrue
-     */
-    public boolean ignoreSessionLock() {
-        return ignoreSessionLock;
-    }
-
-    /**
-     * {@code session.lock}の確認を飛ばすかを設定する
-     *
-     * @param value 飛ばすならtrue
-     * @return このオブジェクト
-     */
-    public WorldOpenOptions setIgnoreSessionLock(boolean value) {
-        this.ignoreSessionLock = value;
         return this;
     }
 

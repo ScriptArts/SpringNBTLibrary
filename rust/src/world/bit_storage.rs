@@ -9,6 +9,80 @@
 
 use crate::error::{Error, ErrorCode, Result};
 
+/// 扱えるビット幅の上限
+/// 32ビット幅の値は、C#やJavaのintに収まらない
+const MAX_BITS: usize = 31;
+
+/// 扱える要素数の上限
+/// C#やJavaのintに収まる範囲にそろえる
+const MAX_ENTRY_COUNT: usize = i32::MAX as usize;
+
+/// ビット幅が扱える範囲にあるか確かめる
+pub(crate) fn check_bits(bits_per_entry: usize) -> Result<()> {
+    // 範囲外の幅では添字を詰められない
+    if !(1..=MAX_BITS).contains(&bits_per_entry) {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!("ビット幅が範囲外: {bits_per_entry}"),
+        ));
+    }
+
+    Ok(())
+}
+
+/// 要素数が扱える範囲にあるか確かめる
+pub(crate) fn check_entry_count(entry_count: usize) -> Result<()> {
+    // 上限を超える個数は、確保する前に断る
+    if entry_count > MAX_ENTRY_COUNT {
+        return Err(Error::new(
+            ErrorCode::InvalidArgument,
+            format!("要素数が範囲外: {entry_count} (0..{MAX_ENTRY_COUNT})"),
+        ));
+    }
+
+    Ok(())
+}
+
+/// ゼロで埋めた配列を作る
+/// 確保できない大きさは、異常終了する代わりに引数の誤りとして返す
+fn zeroed(length: usize) -> Result<Vec<i64>> {
+    // テストで確保の失敗を指示されていれば、確保できない長さに差し替える
+    #[cfg(test)]
+    let length = allocation::requested(length);
+    let mut data = Vec::new();
+
+    data.try_reserve_exact(length).map_err(|error| {
+        Error::with_source(
+            ErrorCode::InvalidArgument,
+            format!("long {length}個の配列を確保できない"),
+            error,
+        )
+    })?;
+    data.resize(length, 0);
+    Ok(data)
+}
+
+/// 大きなメモリを実際には使わずに、配列の確保の失敗を確かめるための差し替え口
+#[cfg(test)]
+pub(crate) mod allocation {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// このスレッドの確保を失敗させるか
+        pub(crate) static FAILS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// 失敗を指示されていれば、確保できない長さを返す
+    pub(super) fn requested(length: usize) -> usize {
+        // 指示があれば、確保できない長さを要求させる
+        if FAILS.with(Cell::get) {
+            return usize::MAX;
+        }
+
+        length
+    }
+}
+
 /// packedな添字の並び
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BitStorage {
@@ -36,6 +110,9 @@ impl BitStorage {
     }
 
     /// すべてゼロで初期化した記憶域を作る
+    ///
+    /// ビット幅が1〜31の外、要素数が2147483647を超える、必要なメモリを確保できない場合は
+    /// [`ErrorCode::InvalidArgument`]
     pub fn create(bits_per_entry: usize, entry_count: usize) -> Result<BitStorage> {
         Self::create_with(bits_per_entry, entry_count, false)
     }
@@ -46,25 +123,22 @@ impl BitStorage {
         entry_count: usize,
         spanning: bool,
     ) -> Result<BitStorage> {
-        if bits_per_entry < 1 || bits_per_entry > 32 {
-            return Err(Error::new(
-                ErrorCode::InvalidArgument,
-                format!("ビット幅が範囲外: {bits_per_entry}"),
-            ));
-        }
+        check_bits(bits_per_entry)?;
+        check_entry_count(entry_count)?;
+        let data = zeroed(Self::long_count_with(bits_per_entry, entry_count, spanning))?;
 
-        Ok(BitStorage {
-            data: vec![0; Self::long_count_with(bits_per_entry, entry_count, spanning)],
-            bits_per_entry,
-            entry_count,
-            spanning,
-        })
+        Ok(BitStorage { data, bits_per_entry, entry_count, spanning })
     }
 
     /// 既存の`i64`配列から作る
     ///
     /// `lenient`が`true`なら、配列長が期待値と違う場合に配列長からビット幅を逆算して読む
     /// 第三者ツールが書いたデータの救済用
+    /// 長さに合う幅が2つ以上あっても、どれで読んでも中身が同じなら、小さいほうの幅で読む
+    ///
+    /// ビット幅が1〜31の外か、要素数が2147483647を超えるなら[`ErrorCode::InvalidArgument`]、
+    /// 配列長が期待値と一致しない場合と、`lenient`でも長さに合う幅が無いか幅によって中身が変わる場合は
+    /// [`ErrorCode::MalformedData`]
     pub fn from_longs(
         data: Vec<i64>,
         bits_per_entry: usize,
@@ -82,6 +156,8 @@ impl BitStorage {
         lenient: bool,
         spanning: bool,
     ) -> Result<BitStorage> {
+        check_bits(bits_per_entry)?;
+        check_entry_count(entry_count)?;
         let expected = Self::long_count_with(bits_per_entry, entry_count, spanning);
 
         if data.len() == expected {
@@ -99,25 +175,45 @@ impl BitStorage {
         }
 
         // 配列長からビット幅を逆算する
-        // 合致する幅が無ければ諦める
-        for candidate in 1..=32usize {
-            if Self::long_count_with(candidate, entry_count, spanning) == data.len() {
-                return Ok(BitStorage { data, bits_per_entry: candidate, entry_count, spanning });
-            }
+        let mut found: Vec<BitStorage> = Self::widths_for_length(data.len(), entry_count, spanning)
+            .into_iter()
+            .map(|width| BitStorage {
+                data: data.clone(),
+                bits_per_entry: width,
+                entry_count,
+                spanning,
+            })
+            .collect();
+
+        // 幅によって中身が変わると値を取り違えうるので、読まない
+        if !same_content(&found) {
+            return Err(Error::new(
+                ErrorCode::MalformedData,
+                format!(
+                    "dataの長さ{}に合うビット幅が無いか、幅によって中身が変わる（候補{}個、エントリ数{entry_count}）",
+                    data.len(),
+                    found.len()
+                ),
+            ));
         }
 
-        Err(Error::new(
-            ErrorCode::MalformedData,
-            format!(
-                "data の長さ {} long に合うビット幅が無い（エントリ数 {entry_count}）",
-                data.len()
-            ),
-        ))
+        Ok(found.swap_remove(0))
+    }
+
+    /// `i64`の個数が`length`になるビット幅を小さい順に返す
+    pub(crate) fn widths_for_length(length: usize, entry_count: usize, spanning: bool) -> Vec<usize> {
+        (1..=MAX_BITS)
+            .filter(|&bits| Self::long_count_with(bits, entry_count, spanning) == length)
+            .collect()
     }
 
     /// 必要な`i64`の個数を求める
-    pub fn long_count(bits_per_entry: usize, entry_count: usize) -> usize {
-        Self::long_count_with(bits_per_entry, entry_count, false)
+    ///
+    /// ビット幅が1〜31の外か、要素数が2147483647を超えるなら[`ErrorCode::InvalidArgument`]
+    pub fn long_count(bits_per_entry: usize, entry_count: usize) -> Result<usize> {
+        check_bits(bits_per_entry)?;
+        check_entry_count(entry_count)?;
+        Ok(Self::long_count_with(bits_per_entry, entry_count, false))
     }
 
     /// 詰め方を指定して、必要な`i64`の個数を求める
@@ -237,7 +333,7 @@ impl BitStorage {
         if index >= self.entry_count {
             return Err(Error::new(
                 ErrorCode::InvalidArgument,
-                format!("添字が範囲外: {index} (0..{})", self.entry_count - 1),
+                format!("添字が範囲外: {index} (エントリ数{})", self.entry_count),
             ));
         }
 
@@ -245,9 +341,29 @@ impl BitStorage {
     }
 }
 
+/// 記憶域が1つ以上あり、どれを読んでもすべての添字が同じ値になるか
+pub(crate) fn same_content(storages: &[BitStorage]) -> bool {
+    // 記憶域が1つも無ければ偽にする
+    let Some((first, others)) = storages.split_first() else {
+        return false;
+    };
+
+    // 2つ目からを、1つ目と比べる
+    others.iter().all(|other| {
+        (0..first.entry_count).all(|index| other.get(index).ok() == first.get(index).ok())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 確保できない長さの配列はinvalid_argument() {
+        // 容量の上限を超える長さは、メモリを確保する前に失敗する
+        let code = zeroed(usize::MAX).err().map(|error| error.code());
+        assert_eq!(Some(ErrorCode::InvalidArgument), code);
+    }
 
     #[test]
     fn またぐ詰め方で_long数が合う() {

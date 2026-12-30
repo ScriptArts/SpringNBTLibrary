@@ -11,8 +11,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::error::{Error, ErrorCode, Result};
+use crate::nbt::snbt::is_whitespace;
 use crate::nbt::tag::{NbtCompound, NbtString, NbtTag};
 
+use super::chunk::check_state_lengths;
 use super::chunk_format::{OLDEST_FORMAT_DATA_VERSION, PALETTE_ID_FORMAT_DATA_VERSION};
 use super::paletted_container::unwrap_list_element;
 
@@ -68,6 +70,8 @@ impl BlockState {
 
     /// プロパティ
     /// 名前の昇順
+    ///
+    /// このマップはコードポイントの順で、U+E000以上の文字を含む名前があるときだけ、文字列表現やNBTの順（UTF-16の順）と違う
     pub fn properties(&self) -> &BTreeMap<String, String> {
         &self.properties
     }
@@ -90,10 +94,7 @@ impl BlockState {
         let bracket = match text.find('[') {
             Some(position) => position,
             None => {
-                if text.is_empty() {
-                    return Err(Error::new(ErrorCode::InvalidArgument, "ブロック名が空"));
-                }
-
+                check_name(text)?;
                 return Ok(BlockState::of(text));
             }
         };
@@ -105,6 +106,8 @@ impl BlockState {
             ));
         }
 
+        let name = &text[..bracket];
+        check_name(name)?;
         let body = &text[bracket + 1..text.len() - 1];
         let mut properties = BTreeMap::new();
 
@@ -121,7 +124,7 @@ impl BlockState {
                     }
                 };
 
-                let key = pair[..equals].trim();
+                let key = pair[..equals].trim_matches(is_whitespace);
 
                 if key.is_empty() {
                     return Err(Error::new(
@@ -138,11 +141,12 @@ impl BlockState {
                     ));
                 }
 
-                properties.insert(key.to_string(), pair[equals + 1..].trim().to_string());
+                let value = pair[equals + 1..].trim_matches(is_whitespace);
+                properties.insert(key.to_string(), value.to_string());
             }
         }
 
-        Ok(BlockState::new(&text[..bracket], properties))
+        Ok(BlockState::new(name, properties))
     }
 
     /// パレット要素のNBTから作る
@@ -190,9 +194,11 @@ impl BlockState {
     /// いずれもMinecraftと同じ振る舞い
     ///
     /// `data_version`は書き込み先のチャンクのDataVersionで、1519以上でなければならない
-    /// 1519未満の場合はエラー（`InvalidArgument`）
+    /// 1519未満の場合と、ブロック名かプロパティの名前か値がMUTF-8で65535バイトを超える場合はエラー（`InvalidArgument`）
     pub fn to_nbt_for_data_version(&self, data_version: i32) -> Result<NbtTag> {
         check_data_version(data_version)?;
+        // NBTに書けない長さの文字列は、タグを作る前に断る
+        check_state_lengths(self)?;
 
         // 26.3より前は、Name / Propertiesの形式で書く
         if data_version < PALETTE_ID_FORMAT_DATA_VERSION {
@@ -200,6 +206,18 @@ impl BlockState {
         }
 
         Ok(self.to_palette_id())
+    }
+
+    /// プロパティを、他の言語と同じUTF-16のコード単位の順に並べて返す
+    fn ordered_properties(&self) -> Vec<(&String, &String)> {
+        let mut entries: Vec<(&String, &String)> = self.properties.iter().collect();
+
+        // BTreeMapはコードポイントの順なので、順が変わりうる文字がある場合だけ並べ直す
+        if entries.iter().any(|(key, _)| key.chars().any(|c| c >= '\u{E000}')) {
+            entries.sort_by(|left, right| left.0.encode_utf16().cmp(right.0.encode_utf16()));
+        }
+
+        entries
     }
 
     /// 26.3以降の`id` / `properties`の形式へ変換する
@@ -214,7 +232,7 @@ impl BlockState {
         let mut properties_tag = NbtCompound::new();
 
         // 名前の昇順で並ぶ
-        for (key, value) in &self.properties {
+        for (key, value) in self.ordered_properties() {
             properties_tag.set(key.clone(), NbtTag::String(NbtString::new(value.clone())));
         }
 
@@ -235,7 +253,7 @@ impl BlockState {
         let mut properties_tag = NbtCompound::new();
 
         // 名前の昇順で並ぶ
-        for (key, value) in &self.properties {
+        for (key, value) in self.ordered_properties() {
             properties_tag.set(key.clone(), NbtTag::String(NbtString::new(value.clone())));
         }
 
@@ -257,7 +275,7 @@ impl fmt::Display for BlockState {
         let mut first = true;
 
         // 名前の昇順で並べるので、同じ状態なら必ず同じ文字列になる
-        for (key, value) in &self.properties {
+        for (key, value) in self.ordered_properties() {
             // 2つ目以降の前に区切りのカンマを置く
             if !first {
                 f.write_str(",")?;
@@ -269,6 +287,15 @@ impl fmt::Display for BlockState {
 
         f.write_str("]")
     }
+}
+
+/// 解析する文字列のブロック名で、名前空間とパスのどちらも空でないことを確かめる
+fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.starts_with(':') || name.find(':') == Some(name.len() - 1) {
+        return Err(Error::new(ErrorCode::InvalidArgument, format!("ブロック名が不正: '{name}'")));
+    }
+
+    Ok(())
 }
 
 /// 名前空間が省略されていたら`minecraft:`を補う

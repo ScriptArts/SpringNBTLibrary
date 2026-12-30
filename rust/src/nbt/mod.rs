@@ -3,6 +3,7 @@
 //! このレイヤはMinecraftのバージョンに一切依存しない
 
 pub mod canonical;
+pub(crate) mod inflate;
 pub mod io;
 pub mod mutf8;
 pub mod snbt;

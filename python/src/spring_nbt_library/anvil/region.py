@@ -5,6 +5,9 @@
 実データのリージョンは数MB程度で、この方が「触っていないチャンクのバイト配置をそのまま保つ」ことを保証しやすい
 開いて何も変えずに:meth:`RegionFile.flush`すると、バイト単位で元と同じファイルになる
 ただし空のファイルは、8KiBのヘッダだけのファイルになる
+
+書き込みと削除は:meth:`RegionFile.flush`までメモリに置く
+書き出すファイルは一時ファイルに書いてから置き換えるので、途中で失敗しても元のファイルが残る
 """
 
 from __future__ import annotations
@@ -18,10 +21,22 @@ import time
 import zlib
 from typing import Dict, List, Optional
 
+from .._integers import I32_MAX, I32_MIN, describe, to_i32
 from ..errors import ErrorCode, SpringNbtError
 from ..nbt import Compression, NamedTag, NbtCompound, NbtReadOptions, NbtWriteOptions
+from ..nbt import _inflate
 from ..nbt import read_bytes as read_nbt_bytes
 from ..nbt import write_bytes as write_nbt_bytes
+from ._files import (
+    create_directories,
+    ensure_removable,
+    ensure_replaceable,
+    ensure_temporary_creatable,
+    regular_file_exists,
+    remove_if_exists,
+    replace_files,
+    resolve_link,
+)
 from .lz4 import decompress_lz4
 
 __all__ = [
@@ -50,7 +65,12 @@ _MAX_SECTORS = 255
 #: 超えると外部ファイルへ退避する
 _MAX_INLINE_PAYLOAD = (_MAX_SECTORS * SECTOR_SIZE) - 5
 
-_REGION_NAME = re.compile(r"^r\.(-?\d+)\.(-?\d+)\.mca$")
+#: チャンク1つを展開した大きさの上限（1GiB）
+_MAX_CHUNK_SIZE = 1 << 30
+
+#: ``r.X.Z.mca``の形
+#: 座標は10桁までの数字
+_REGION_NAME = re.compile(r"r\.(-?[0-9]{1,10})\.(-?[0-9]{1,10})\.mca")
 
 
 class ChunkCompression(enum.Enum):
@@ -99,7 +119,7 @@ class ChunkCompression(enum.Enum):
             if candidate.value == value:
                 return candidate
 
-        raise SpringNbtError.malformed("未知の圧縮方式ID: %d" % value)
+        raise SpringNbtError.malformed("未知の圧縮方式ID: %s" % describe(value))
 
 
 _COMPRESSION_LABELS = {
@@ -131,8 +151,11 @@ class RegionPos:
     __slots__ = ("x", "z")
 
     def __init__(self, x: int, z: int) -> None:
-        self.x = x
-        self.z = z
+        """
+        :raises SpringNbtError: i32に収まる整数でない値の場合（INVALID_ARGUMENT）
+        """
+        self.x = to_i32(x, "region_x")
+        self.z = to_i32(z, "region_z")
 
     def file_name(self) -> str:
         """このリージョンのファイル名（``r.X.Z.mca``）"""
@@ -142,13 +165,28 @@ class RegionPos:
     def from_file_name(file_name: str) -> Optional["RegionPos"]:
         """``r.X.Z.mca``形式のファイル名から座標を得る
         解釈できなければNone
+
+        読んだ座標から:meth:`file_name`で作り直した名前が、入力と同じものだけを受け付ける
         """
-        matched = _REGION_NAME.match(file_name)
+        matched = _REGION_NAME.fullmatch(file_name)
 
         if matched is None:
             return None
 
-        return RegionPos(int(matched.group(1)), int(matched.group(2)))
+        x = int(matched.group(1))
+        z = int(matched.group(2))
+
+        # i32に収まらない座標の名前は、リージョンの名前とみなさない
+        if not I32_MIN <= x <= I32_MAX or not I32_MIN <= z <= I32_MAX:
+            return None
+
+        position = RegionPos(x, z)
+
+        # 007や-0のような別の書き方は受け付けない
+        if position.file_name() != file_name:
+            return None
+
+        return position
 
     def __eq__(self, other) -> bool:
         if not isinstance(other, RegionPos):
@@ -169,8 +207,11 @@ class ChunkPos:
     __slots__ = ("x", "z")
 
     def __init__(self, x: int, z: int) -> None:
-        self.x = x
-        self.z = z
+        """
+        :raises SpringNbtError: i32に収まる整数でない値の場合（INVALID_ARGUMENT）
+        """
+        self.x = to_i32(x, "chunk_x")
+        self.z = to_i32(z, "chunk_z")
 
     def region(self) -> RegionPos:
         """このチャンクを含むリージョンの座標
@@ -245,9 +286,14 @@ class RegionFile:
         self._timestamps = [0] * _CHUNK_COUNT
         self._dirty = False
         self._closed = False
+        # 最後の書き出しが失敗したか
+        self._write_failed = False
         # 開いたときにファイルがまだ無かったか
         # 無ければ、変更が無くても書き出すときに作る
         self._missing_on_disk = False
+        # まだ書き出していない.mccの変更
+        # 添字ごとに、書く内容か、削除を表すNoneを持つ
+        self._external: Dict[int, Optional[bytes]] = {}
         self._parse_header()
 
     # -- 生成 ---------------------------------------------------------------
@@ -259,6 +305,7 @@ class RegionFile:
         :param path: ``r.X.Z.mca``という名前のファイル
         座標はファイル名から読み取る
         :param mode: 読み取り専用か読み書きか
+        :raises SpringNbtError: ファイルを読めない場合と、通常のファイルでない場合（IO）
         """
         position = RegionPos.from_file_name(os.path.basename(path))
 
@@ -266,7 +313,8 @@ class RegionFile:
             raise SpringNbtError.invalid_argument(
                 "リージョンファイル名として解釈できない: %s" % os.path.basename(path))
 
-        exists = os.path.exists(path)
+        # FIFOなどは開くと止まるので、開く前に種類を調べる
+        exists = regular_file_exists(path)
 
         # 既にあるファイルは読み込み、無ければ空のヘッダだけを組み立てる
         if exists:
@@ -408,9 +456,18 @@ class RegionFile:
         return self._sector_counts[self._index_of(chunk_x, chunk_z)] > 0
 
     def chunk_positions(self) -> List[ChunkPos]:
-        """存在するチャンクの座標を、ロケーションテーブルの並び順で返す"""
+        """存在するチャンクの座標を、ロケーションテーブルの並び順で返す
+        座標がi32に収まらないチャンクは含めない
+        """
         self._ensure_open()
         result = []
+        base_x = self.region_x * 32
+        base_z = self.region_z * 32
+
+        # ファイル名のリージョン座標の絶対値が大きいと、チャンク座標がi32の範囲を超える
+        # i32の範囲の境目はリージョンの境目と一致するので、リージョンの最初のチャンクだけを調べる
+        if not I32_MIN <= base_x <= I32_MAX or not I32_MIN <= base_z <= I32_MAX:
+            return result
 
         # 添字の昇順に走査する（local_zが外、local_xが内）
         for index in range(_CHUNK_COUNT):
@@ -419,8 +476,7 @@ class RegionFile:
 
             local_x = index % 32
             local_z = index // 32
-            result.append(ChunkPos((self.region_x * 32) + local_x,
-                                   (self.region_z * 32) + local_z))
+            result.append(ChunkPos(base_x + local_x, base_z + local_z))
 
         return result
 
@@ -432,10 +488,19 @@ class RegionFile:
         return self._timestamps[self._index_of(chunk_x, chunk_z)]
 
     def set_timestamp(self, chunk_x: int, chunk_z: int, value: int) -> None:
-        """チャンクの最終更新時刻を設定する"""
+        """チャンクの最終更新時刻を設定する
+
+        :raises SpringNbtError: i32に収まる整数でない場合（INVALID_ARGUMENT）
+        """
         self._ensure_open()
         self._ensure_writable()
-        self._timestamps[self._index_of(chunk_x, chunk_z)] = value
+        index = self._index_of(chunk_x, chunk_z)
+
+        # 整数でない値やi32に収まらない値は、書き出す前のここで弾く
+        if not isinstance(value, int) or isinstance(value, bool) or not I32_MIN <= value <= I32_MAX:
+            raise SpringNbtError.invalid_argument("タイムスタンプがi32の整数でない: %s" % describe(value))
+
+        self._timestamps[index] = value
         self._dirty = True
 
     def read_chunk_raw(self, chunk_x: int, chunk_z: int) -> Optional[RawChunk]:
@@ -443,11 +508,17 @@ class RegionFile:
         存在しなければNone
         """
         self._ensure_open()
-        index = self._index_of(chunk_x, chunk_z)
+        return self._read_raw(self._index_of(chunk_x, chunk_z))
 
+    def _read_raw(self, index: int) -> Optional[RawChunk]:
+        """ロケーションテーブルの添字でチャンクを取り出す（内部用）
+        チャンク座標がi32に収まらないリージョンでも読めるよう、座標は受け取らない
+        """
         if self._sector_counts[index] == 0:
             return None
 
+        chunk_x = (self.region_x * 32) + (index % 32)
+        chunk_z = (self.region_z * 32) + (index // 32)
         start = self._offsets[index] * SECTOR_SIZE
         length = struct.unpack_from(">i", self._data, start)[0]
         scheme_byte = self._data[start + 4]
@@ -464,6 +535,12 @@ class RegionFile:
         compression = ChunkCompression.from_id(scheme_byte & 0x7F)
 
         if external:
+            # まだ書き出していない内容があれば、ディスクの.mccより先に使う
+            pending = self._external.get(index)
+
+            if pending is not None:
+                return RawChunk(compression, pending, True)
+
             # 最上位ビットが立っている場合、本体はc.X.Z.mccにある
             return RawChunk(compression, self._read_external_file(chunk_x, chunk_z), True)
 
@@ -472,13 +549,15 @@ class RegionFile:
     def read_chunk(self, chunk_x: int, chunk_z: int) -> Optional[NbtCompound]:
         """チャンクをNBTとして読む
         存在しなければNone
+
+        :raises SpringNbtError: 展開した大きさが1GiBを超える場合（LIMIT_EXCEEDED）
         """
         raw = self.read_chunk_raw(chunk_x, chunk_z)
 
         if raw is None:
             return None
 
-        plain = _decompress_chunk(raw)
+        plain = _decompress_chunk(raw, _MAX_CHUNK_SIZE)
         return read_nbt_bytes(plain, NbtReadOptions(compression=Compression.NONE)).tag
 
     # -- 書き込み -----------------------------------------------------------
@@ -501,11 +580,9 @@ class RegionFile:
 
         if use_external:
             # 255セクタ（約1MiB）に収まらないチャンクは外部ファイルへ退避し、リージョンには目印だけ残す
-            self._write_external_file(chunk_x, chunk_z, raw.data)
             payload = b""
             scheme_byte = raw.compression.id() | 0x80
         else:
-            self._delete_external_file(chunk_x, chunk_z)
             payload = raw.data
             scheme_byte = raw.compression.id()
 
@@ -526,6 +603,13 @@ class RegionFile:
         self._data[position + 4] = scheme_byte
         self._data[position + 5:position + 5 + len(payload)] = payload
 
+        # .mccは書き出すまで触らない
+        # 内部に収まる場合は、残っている.mccを書き出すときに消す
+        if use_external:
+            self._external[index] = bytes(raw.data)
+        else:
+            self._external[index] = None
+
         self._offsets[index] = start
         self._sector_counts[index] = needed
         self._timestamps[index] = int(time.time())
@@ -543,7 +627,7 @@ class RegionFile:
         if self._sector_counts[index] == 0:
             return False
 
-        self._delete_external_file(chunk_x, chunk_z)
+        self._external[index] = None
         self._offsets[index] = 0
         self._sector_counts[index] = 0
         self._timestamps[index] = 0
@@ -620,13 +704,7 @@ class RegionFile:
 
         # 先に全チャンクを取り出してから、新しい配置で書き直す
         for index in range(_CHUNK_COUNT):
-            if self._sector_counts[index] == 0:
-                continue
-
-            local_x = index % 32
-            local_z = index // 32
-            raw = self.read_chunk_raw((self.region_x * 32) + local_x,
-                                      (self.region_z * 32) + local_z)
+            raw = self._read_raw(index)
 
             # 存在するチャンクだけを集める
             if raw is not None:
@@ -672,9 +750,28 @@ class RegionFile:
 
     # -- 出力 ---------------------------------------------------------------
 
+    def _ensure_target_replaceable(self) -> None:
+        """書き出すときの置き換えができるかを確かめる（内部用）
+
+        :raises SpringNbtError: ファイルが書き込み禁止か通常のファイルでない場合と、
+            そのフォルダに一時ファイルを作れない場合（IO）
+        """
+        try:
+            target = resolve_link(self._path)
+            ensure_replaceable(target)
+            ensure_temporary_creatable(target)
+        except OSError as error:
+            raise SpringNbtError(ErrorCode.IO, "ファイルへ書けない: %s" % self._path) from error
+
     def flush(self) -> None:
         """変更をファイルへ書き出す
         開いてから変更が無く、ファイルが既にあれば何もしない
+
+        新しい内容は一時ファイルに書いて同期してから、``.mcc``、``.mca``の順に置き換える
+        置いたフォルダを同期したあとで、要らない``.mcc``を消す
+
+        :raises SpringNbtError: 書き出せない場合（IO）
+            変更はメモリに残るので、もう一度呼べば書き出せる
         """
         self._ensure_open()
 
@@ -687,17 +784,50 @@ class RegionFile:
             return
 
         self._write_header()
+        # どこで失敗しても印が残るように先に立て、書き出せたら下ろす
+        self._write_failed = True
         # 読み書きで開いたフォルダがまだ無ければ、書き出す前に作る
         self._ensure_directory()
 
         try:
-            with open(self._path, "wb") as handle:
-                handle.write(self._data)
+            self._save()
         except OSError as error:
             raise SpringNbtError(ErrorCode.IO, "ファイルへ書けない: %s" % self._path) from error
 
+        self._write_failed = False
+        self._external.clear()
         self._dirty = False
         self._missing_on_disk = False
+
+    def _save(self) -> None:
+        """.mccと.mcaを置き換えてから、要らない.mccを消す"""
+        writes = []
+        removals = []
+
+        # 何かを変える前に、置き換えるファイルと消すファイルをすべて調べる
+        for index, data in sorted(self._external.items()):
+            external = self._external_path((self.region_x * 32) + (index % 32),
+                                           (self.region_z * 32) + (index // 32))
+
+            # 削除する.mccは場所を調べて覚えておく
+            if data is None:
+                ensure_removable(external)
+                removals.append(external)
+                continue
+
+            target = resolve_link(external)
+            ensure_replaceable(target)
+            writes.append((target, data))
+
+        region_target = resolve_link(self._path)
+        ensure_replaceable(region_target)
+        # .mccを先に置き換え、.mcaを最後にする
+        writes.append((region_target, self._data))
+        replace_files(writes)
+
+        # 新しい.mcaから参照されなくなった.mccを消す
+        for external in removals:
+            remove_if_exists(external)
 
     def to_bytes(self) -> bytes:
         """現在の内容をバイト列として組み立てる
@@ -718,6 +848,12 @@ class RegionFile:
 
         self._closed = True
 
+    def _has_any_chunk(self) -> bool:
+        """チャンクが1つでもあるか
+        閉じたあとでも調べられる
+        """
+        return any(self._sector_counts)
+
     # -- 外部ファイル (.mcc) ------------------------------------------------
 
     def _external_path(self, chunk_x: int, chunk_z: int) -> str:
@@ -726,13 +862,15 @@ class RegionFile:
     def _read_external_file(self, chunk_x: int, chunk_z: int) -> bytes:
         external = self._external_path(chunk_x, chunk_z)
 
-        if not os.path.exists(external):
-            raise SpringNbtError(
-                ErrorCode.MALFORMED_DATA, "外部チャンクファイルが無い: %s" % external)
-
         try:
+            # 通常のファイルでなければ、開かずにIOにする
+            regular_file_exists(external)
+
             with open(external, "rb") as handle:
                 return handle.read()
+        except FileNotFoundError as error:
+            raise SpringNbtError(
+                ErrorCode.MALFORMED_DATA, "外部チャンクファイルが無い: %s" % external) from error
         except OSError as error:
             raise SpringNbtError(
                 ErrorCode.IO, "外部チャンクファイルを読めない: %s" % external) from error
@@ -742,59 +880,27 @@ class RegionFile:
         読むだけの操作で空のディレクトリができないよう、書き出す直前にだけ呼ぶ
         """
         try:
-            os.makedirs(self._directory, exist_ok=True)
+            create_directories(self._directory)
         except OSError as error:
             raise SpringNbtError(ErrorCode.IO, "ディレクトリを作れない: %s" % self._directory) from error
 
-    def _write_external_file(self, chunk_x: int, chunk_z: int, payload: bytes) -> None:
-        external = self._external_path(chunk_x, chunk_z)
-        # 読み書きで開いたフォルダがまだ無ければ、書き出す前に作る
-        self._ensure_directory()
 
-        try:
-            with open(external, "wb") as handle:
-                handle.write(payload)
-        except OSError as error:
-            raise SpringNbtError(
-                ErrorCode.IO, "外部チャンクファイルへ書けない: %s" % external) from error
-
-    def _delete_external_file(self, chunk_x: int, chunk_z: int) -> None:
-        external = self._external_path(chunk_x, chunk_z)
-
-        # 縮んで内部へ戻ったチャンクの残骸を消す
-        if os.path.exists(external):
-            try:
-                os.remove(external)
-            except OSError as error:
-                raise SpringNbtError(
-                    ErrorCode.IO, "外部チャンクファイルを削除できない: %s" % external) from error
-
-
-def _decompress_chunk(raw: RawChunk) -> bytes:
-    """圧縮済みペイロードを展開する"""
+def _decompress_chunk(raw: RawChunk, max_size: int) -> bytes:
+    """圧縮済みペイロードを展開する
+    展開した大きさがmax_sizeバイトを超えるなら、展開を打ち切ってLIMIT_EXCEEDEDにする
+    """
     if raw.compression == ChunkCompression.NONE:
         return raw.data
 
-    # GZipなら展開して返す
+    # gzipとzlibはNBTの読み込みと同じ決まりで展開する
     if raw.compression == ChunkCompression.GZIP:
-        try:
-            return gzip.decompress(raw.data)
-        except (OSError, EOFError, zlib.error) as error:
-            # GZipでないデータ、途中で切れたデータ、中身の壊れたデータのどれも、仕様に反するデータとして扱う
-            raise SpringNbtError(
-                ErrorCode.MALFORMED_DATA, "チャンクの圧縮データを展開できない") from error
+        return _inflate.gunzip(raw.data, max_size)
 
-    # Zlibなら展開して返す
     if raw.compression == ChunkCompression.ZLIB:
-        try:
-            return zlib.decompress(raw.data)
-        except zlib.error as error:
-            raise SpringNbtError(
-                ErrorCode.MALFORMED_DATA, "チャンクの圧縮データを展開できない") from error
+        return _inflate.unzlib(raw.data, max_size)
 
-    # LZ4は読み込みのみ対応
     if raw.compression == ChunkCompression.LZ4:
-        return decompress_lz4(raw.data)
+        return decompress_lz4(raw.data, max_size)
 
     raise SpringNbtError.unsupported_feature(
         "%s 圧縮のチャンクは扱えない。生バイトAPI (read_chunk_raw) を使うこと"

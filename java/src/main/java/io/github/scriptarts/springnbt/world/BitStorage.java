@@ -1,7 +1,11 @@
 package io.github.scriptarts.springnbt.world;
 
+import io.github.scriptarts.springnbt.ErrorCode;
 import io.github.scriptarts.springnbt.SpringNbtException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
+import java.util.function.IntFunction;
 
 /**
  * 添字を64bit整数の配列へ詰めた表現
@@ -14,6 +18,18 @@ import java.util.Objects;
  * 内部の入口からだけ使う
  */
 public final class BitStorage {
+
+    /**
+     * 扱えるビット幅の上限
+     * 32ビット幅の値はintに収まらない
+     */
+    private static final int MAX_BITS = 31;
+
+    /**
+     * 詰めた値の配列の確保
+     * テストで確保の失敗を起こすときに差し替える
+     */
+    static IntFunction<long[]> allocator = long[]::new;
 
     private final long[] data;
     private final int bitsPerEntry;
@@ -61,6 +77,8 @@ public final class BitStorage {
      * @param bitsPerEntry ビット幅
      * @param entryCount   エントリ数
      * @return 記憶域
+     * @throws SpringNbtException ビット幅が1〜31の外か、エントリ数が負の場合と、
+     * メモリを確保できない場合（INVALID_ARGUMENT）
      */
     public static BitStorage create(int bitsPerEntry, int entryCount) {
         return create(bitsPerEntry, entryCount, false);
@@ -75,11 +93,22 @@ public final class BitStorage {
      * @return 記憶域
      */
     static BitStorage create(int bitsPerEntry, int entryCount, boolean spanning) {
-        if (bitsPerEntry < 1 || bitsPerEntry > 32) {
-            throw SpringNbtException.invalidArgument("ビット幅が範囲外: " + bitsPerEntry);
-        }
+        checkBits(bitsPerEntry);
+        long[] data = allocate(longCount(bitsPerEntry, entryCount, spanning));
+        return new BitStorage(data, bitsPerEntry, entryCount, spanning);
+    }
 
-        return new BitStorage(new long[longCount(bitsPerEntry, entryCount, spanning)], bitsPerEntry, entryCount, spanning);
+    /**
+     * 詰めた値の配列を確保する
+     * 確保できない大きさは、引数の誤りとして知らせる
+     */
+    private static long[] allocate(int length) {
+        try {
+            return allocator.apply(length);
+        } catch (OutOfMemoryError error) {
+            throw new SpringNbtException(ErrorCode.INVALID_ARGUMENT,
+                    "エントリ数が大きすぎて、longを" + length + "個確保できない", error);
+        }
     }
 
     /**
@@ -90,8 +119,10 @@ public final class BitStorage {
      * @param entryCount   エントリ数
      * @param lenient      trueなら、配列長が期待値と違う場合に配列長からビット幅を逆算して読む
      * 第三者ツールが書いたデータの救済用
+     * 合う幅が2つ以上あっても、どれで読んでも値が同じなら、いちばん小さい幅で読む
      * @return 記憶域
-     * @throws SpringNbtException 配列長が期待値と一致しない場合
+     * @throws SpringNbtException ビット幅が1〜31の外か、エントリ数が負の場合（INVALID_ARGUMENT）、
+     * 配列長が期待値と一致しない場合と、lenientでも長さに合う幅が無いか幅によって中身が変わる場合（MALFORMED_DATA）
      */
     public static BitStorage fromLongs(long[] data, int bitsPerEntry, int entryCount, boolean lenient) {
         return fromLongs(data, bitsPerEntry, entryCount, lenient, false);
@@ -111,6 +142,7 @@ public final class BitStorage {
     static BitStorage fromLongs(
             long[] data, int bitsPerEntry, int entryCount, boolean lenient, boolean spanning) {
         Objects.requireNonNull(data, "data");
+        checkBits(bitsPerEntry);
         int expected = longCount(bitsPerEntry, entryCount, spanning);
 
         if (data.length == expected) {
@@ -123,15 +155,74 @@ public final class BitStorage {
         }
 
         // 配列長からビット幅を逆算する
-        // 合致する幅が無ければ諦める
-        for (int candidate = 1; candidate <= 32; candidate++) {
-            if (longCount(candidate, entryCount, spanning) == data.length) {
-                return new BitStorage(data, candidate, entryCount, spanning);
+        List<BitStorage> candidates = new ArrayList<>();
+
+        // 長さに合う幅のそれぞれで読めるようにする
+        for (int width : widthsForLength(data.length, entryCount, spanning)) {
+            candidates.add(new BitStorage(data, width, entryCount, spanning));
+        }
+
+        // 幅によって値が変わるなら、取り違えうるので読まない
+        if (!hasSameValues(candidates)) {
+            throw SpringNbtException.malformed("dataの長さ" + data.length
+                    + "に合うビット幅が無いか、幅によって中身が変わる（候補" + candidates.size() + "個、エントリ数" + entryCount + "）");
+        }
+
+        return candidates.get(0);
+    }
+
+    /** 1つ以上の記憶域があり、すべての添字の値が同じか */
+    static boolean hasSameValues(List<BitStorage> candidates) {
+        // 読める幅が1つも無い
+        if (candidates.isEmpty()) {
+            return false;
+        }
+
+        BitStorage first = candidates.get(0);
+
+        // 2つ目からを、1つ目と添字ごとに比べる
+        for (BitStorage other : candidates.subList(1, candidates.size())) {
+            // 1つでも値が違えば、同じではない
+            for (int index = 0; index < first.entryCount; index++) {
+                // 幅によって値が違う
+                if (other.get(index) != first.get(index)) {
+                    return false;
+                }
             }
         }
 
-        throw SpringNbtException.malformed("data の長さ " + data.length
-                + " long に合うビット幅が無い（エントリ数 " + entryCount + "）");
+        return true;
+    }
+
+    /** longの個数がlengthになるビット幅を小さい順に返す */
+    static List<Integer> widthsForLength(int length, int entryCount, boolean spanning) {
+        List<Integer> widths = new ArrayList<>();
+
+        // 扱える幅をすべて調べる
+        for (int bits = 1; bits <= MAX_BITS; bits++) {
+            // 長さが合う幅だけを集める
+            if (longCount(bits, entryCount, spanning) == length) {
+                widths.add(bits);
+            }
+        }
+
+        return widths;
+    }
+
+    /** ビット幅が扱える範囲にあるか確かめる */
+    static void checkBits(int bitsPerEntry) {
+        // 範囲外の幅では添字を詰められない
+        if (bitsPerEntry < 1 || bitsPerEntry > MAX_BITS) {
+            throw SpringNbtException.invalidArgument("ビット幅が範囲外: " + bitsPerEntry);
+        }
+    }
+
+    /** エントリ数が負でないか確かめる */
+    static void checkEntryCount(int entryCount) {
+        // 負の個数の記憶域は作れない
+        if (entryCount < 0) {
+            throw SpringNbtException.invalidArgument("エントリ数が負: " + entryCount);
+        }
     }
 
     /**
@@ -140,6 +231,7 @@ public final class BitStorage {
      * @param bitsPerEntry ビット幅
      * @param entryCount   エントリ数
      * @return 個数
+     * @throws SpringNbtException ビット幅が1〜31の外か、エントリ数が負の場合（INVALID_ARGUMENT）
      */
     public static int longCount(int bitsPerEntry, int entryCount) {
         return longCount(bitsPerEntry, entryCount, false);
@@ -154,13 +246,17 @@ public final class BitStorage {
      * @return 個数
      */
     static int longCount(int bitsPerEntry, int entryCount, boolean spanning) {
+        checkBits(bitsPerEntry);
+        checkEntryCount(entryCount);
+
         // またぐ詰め方なら、全ビットを隙間なく並べた長さになる
         if (spanning) {
             return (int) (((long) entryCount * bitsPerEntry + 63) / 64);
         }
 
-        int valuesPerLong = 64 / bitsPerEntry;
-        return (entryCount + valuesPerLong - 1) / valuesPerLong;
+        // エントリ数がintの最大値に近くても桁あふれしないよう、longで計算する
+        long valuesPerLong = 64 / bitsPerEntry;
+        return (int) ((entryCount + valuesPerLong - 1) / valuesPerLong);
     }
 
     /**
@@ -251,11 +347,20 @@ public final class BitStorage {
         return data;
     }
 
+    /** 配列を複製した、同じ中身の記憶域を返す */
+    BitStorage copy() {
+        long[] copied = allocate(data.length);
+        System.arraycopy(data, 0, copied, 0, data.length);
+        return new BitStorage(copied, bitsPerEntry, entryCount, spanning);
+    }
+
     /**
      * 別のビット幅へ詰め直した新しい記憶域を返す
      *
      * @param newBitsPerEntry 新しいビット幅
      * @return 記憶域
+     * @throws SpringNbtException ビット幅が1〜31の外か、値が新しい幅に収まらない場合と、
+     * メモリを確保できない場合（INVALID_ARGUMENT）
      */
     public BitStorage resize(int newBitsPerEntry) {
         BitStorage result = create(newBitsPerEntry, entryCount, spanning);

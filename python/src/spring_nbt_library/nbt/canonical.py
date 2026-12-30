@@ -11,6 +11,8 @@ from __future__ import annotations
 import math
 import struct
 
+from ._float32 import parse_float32, to_float64
+
 __all__ = ["from_float", "from_double"]
 
 #: 固定小数点表記を使う10進指数の下限
@@ -36,19 +38,29 @@ def _special(value: float):
 
 
 def from_float(value: float) -> str:
-    """binary32を正準10進表記へ変換する"""
+    """binary32を正準10進表記へ変換する
+    binary32で表せない大きさの値は、符号付きの無限大にする
+    """
+    value = to_float64(value)
     special = _special(value)
 
     if special is not None:
         return special
 
-    target = struct.pack(">f", value)
+    try:
+        target = struct.pack(">f", abs(value))
+    except OverflowError:
+        # 無限大へ丸まる値だけがここへ来る
+        return _special(math.copysign(math.inf, value))
 
     # 有効数字を1桁ずつ増やし、読み戻したときにビットが一致する最短の表記を探す
+    # %eは正確な値を偶数丸めする
     for precision in range(1, 10):
         candidate = "%.*e" % (precision - 1, value)
+        parsed = parse_float32(candidate.lstrip("-"))
 
-        if struct.pack(">f", float(candidate)) == target:
+        # binary32の範囲を超える候補は無限大になるので、次の桁へ進む
+        if math.isfinite(parsed) and struct.pack(">f", parsed) == target:
             return _format(candidate)
 
     # 9桁あればbinary32は必ず往復するので、ここへは来ない
@@ -57,6 +69,7 @@ def from_float(value: float) -> str:
 
 def from_double(value: float) -> str:
     """binary64を正準10進表記へ変換する"""
+    value = to_float64(value)
     special = _special(value)
 
     if special is not None:

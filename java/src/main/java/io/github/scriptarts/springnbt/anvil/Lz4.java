@@ -3,6 +3,7 @@ package io.github.scriptarts.springnbt.anvil;
 import io.github.scriptarts.springnbt.SpringNbtException;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 
 /**
  * 圧縮方式ID 4（LZ4）のチャンクを展開する
@@ -29,6 +30,18 @@ final class Lz4 {
     /** マッチの最小長 */
     private static final int MIN_MATCH = 4;
 
+    /** 圧縮後の1バイトから作れるバイト数の上限 */
+    private static final int MAX_EXPANSION = 255;
+
+    /** 展開後の長さの上限を計算するときに足す余裕 */
+    private static final int EXPANSION_SLACK = 16;
+
+    /**
+     * 展開先を最初に確保する大きさの目安
+     * 圧縮後の長さに対する倍率で、足りなければ伸ばす
+     */
+    private static final int INITIAL_EXPANSION = 8;
+
     private Lz4() {
         // ユーティリティクラス
     }
@@ -37,22 +50,25 @@ final class Lz4 {
      * LZ4Blockの連結を展開する
      *
      * @param payload 圧縮済みペイロード
+     * @param maxSize 展開した合計の上限
      * @return 展開後のバイト列
+     * @throws SpringNbtException 壊れている、または上限を超えた場合
      */
-    static byte[] decompress(byte[] payload) {
+    static byte[] decompress(byte[] payload, long maxSize) {
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         int position = 0;
 
         // 入力を使い切るまでブロックを読み続ける
         while (position < payload.length) {
-            position = decompressBlock(payload, position, output);
+            position = decompressBlock(payload, position, output, maxSize);
         }
 
         return output.toByteArray();
     }
 
     /** ブロックを1つ展開し、次のブロックの開始位置を返す */
-    private static int decompressBlock(byte[] payload, int position, ByteArrayOutputStream output) {
+    private static int decompressBlock(
+            byte[] payload, int position, ByteArrayOutputStream output, long maxSize) {
         if (position + HEADER_LENGTH > payload.length) {
             throw SpringNbtException.malformed(
                     "LZ4: ブロックヘッダが足りない（" + (payload.length - position) + " バイト）");
@@ -72,8 +88,14 @@ final class Lz4 {
 
         validateLengths(compressedLength, originalLength);
 
-        if (body + compressedLength > payload.length) {
+        // 足すと桁あふれする値があるので、右辺から引いて比べる
+        if (compressedLength > payload.length - body) {
             throw SpringNbtException.malformed("LZ4: ブロック本体が入力からはみ出している");
+        }
+
+        // 合計が上限を超えるブロックは、展開先を確保する前に打ち切る
+        if (originalLength > maxSize - output.size()) {
+            throw SpringNbtException.limitExceeded("展開後のサイズが上限 " + maxSize + " バイトを超えた");
         }
 
         if (method == METHOD_STORED) {
@@ -106,29 +128,67 @@ final class Lz4 {
         if ((compressedLength == 0) != (originalLength == 0)) {
             throw SpringNbtException.malformed("LZ4: ブロックの長さが片方だけ 0");
         }
+
+        // 圧縮後の長さから作れる量を超える宣言は、展開する前に弾く
+        if (originalLength > ((long) compressedLength * MAX_EXPANSION) + EXPANSION_SLACK) {
+            throw SpringNbtException.malformed("LZ4: 展開後の長さが大きすぎる: " + originalLength);
+        }
+    }
+
+    /**
+     * 展開先
+     * 宣言された長さを先に確保せず、書き込みに合わせて伸ばす
+     */
+    private static final class Output {
+        private byte[] bytes;
+        private int written;
+        private final int limit;
+
+        Output(int limit, int compressedLength) {
+            // 宣言された長さではなく、実際にある入力の長さから見積もる
+            this.bytes = new byte[(int) Math.min(limit, (long) compressedLength * INITIAL_EXPANSION)];
+            this.limit = limit;
+        }
+
+        /** これから書く分が入るように伸ばす */
+        private void reserve(long length) {
+            if (length > limit - written) {
+                throw SpringNbtException.malformed("LZ4: 展開後の長さを超えた");
+            }
+
+            int needed = written + (int) length;
+
+            if (needed <= bytes.length) {
+                return;
+            }
+
+            // 何度も伸ばさないよう、少なくとも倍にする
+            // 宣言された長さは超えない
+            long size = Math.min(limit, Math.max(needed, bytes.length * 2L));
+            bytes = Arrays.copyOf(bytes, (int) size);
+        }
     }
 
     /** 素のLZ4ブロックを展開する */
     private static byte[] decompressRawBlock(byte[] source, int start, int length,
                                              int originalLength) {
-        byte[] output = new byte[originalLength];
+        Output output = new Output(originalLength, length);
         int end = start + length;
         int[] input = {start};
-        int written = 0;
 
         // シーケンスを順に読む
         while (input[0] < end) {
             int token = source[input[0]] & 0xFF;
             input[0]++;
 
-            int literalLength = token >> 4;
+            long literalLength = token >> 4;
 
             // 15なら追加バイトで長さが続く
             if (literalLength == 15) {
                 literalLength += readLength(source, input, end);
             }
 
-            written = copyLiterals(source, input, end, output, written, literalLength);
+            copyLiterals(source, input, end, output, literalLength);
 
             // リテラルを出し切って入力が尽きたら、そこで終わり
             if (input[0] >= end) {
@@ -142,31 +202,37 @@ final class Lz4 {
             int offset = (source[input[0]] & 0xFF) | ((source[input[0] + 1] & 0xFF) << 8);
             input[0] += 2;
 
-            if (offset == 0 || offset > written) {
+            if (offset == 0 || offset > output.written) {
                 throw SpringNbtException.malformed("LZ4: マッチのオフセットが不正: " + offset);
             }
 
-            int matchLength = (token & 0x0F) + MIN_MATCH;
+            long matchLength = (token & 0x0F) + MIN_MATCH;
 
             // 下位4ビットが15なら追加バイトで長さが続く
             if ((token & 0x0F) == 15) {
                 matchLength += readLength(source, input, end);
             }
 
-            written = copyMatch(output, written, offset, matchLength);
+            copyMatch(output, offset, matchLength);
         }
 
-        if (written != originalLength) {
+        if (output.written != originalLength) {
             throw SpringNbtException.malformed(
-                    "LZ4: 展開後の長さが合わない（" + written + " と " + originalLength + "）");
+                    "LZ4: 展開後の長さが合わない（" + output.written + " と " + originalLength + "）");
         }
 
-        return output;
+        // ちょうどの大きさで確保できていれば、写し直さない
+        if (output.bytes.length == output.written) {
+            return output.bytes;
+        }
+
+        return Arrays.copyOf(output.bytes, output.written);
     }
 
     /** 255が続く形式の追加長さを読む */
-    private static int readLength(byte[] source, int[] input, int end) {
-        int total = 0;
+    private static long readLength(byte[] source, int[] input, int end) {
+        // 合計はi32を超えることがあるので、64ビットで数える
+        long total = 0;
 
         // 255未満のバイトが出るまで足し続ける
         while (true) {
@@ -184,36 +250,37 @@ final class Lz4 {
         }
     }
 
-    /** リテラルをそのまま出力へ写し、書き込み済みの長さを返す */
-    private static int copyLiterals(byte[] source, int[] input, int end,
-                                    byte[] output, int written, int length) {
-        if (input[0] + length > end) {
+    /** リテラルをそのまま出力へ写す */
+    private static void copyLiterals(byte[] source, int[] input, int end, Output output, long length) {
+        if (length > end - input[0]) {
             throw SpringNbtException.malformed("LZ4: リテラルが入力からはみ出している");
         }
 
-        if (written + length > output.length) {
-            throw SpringNbtException.malformed("LZ4: 展開後の長さを超えた");
-        }
-
-        System.arraycopy(source, input[0], output, written, length);
-        input[0] += length;
-        return written + length;
+        output.reserve(length);
+        System.arraycopy(source, input[0], output.bytes, output.written, (int) length);
+        input[0] += (int) length;
+        output.written += (int) length;
     }
 
-    /** 出力済みのバイト列からマッチを写し、書き込み済みの長さを返す */
-    private static int copyMatch(byte[] output, int written, int offset, int length) {
-        if (written + length > output.length) {
-            throw SpringNbtException.malformed("LZ4: 展開後の長さを超えた");
+    /** 出力済みのバイト列からマッチを写す */
+    private static void copyMatch(Output output, int offset, long length) {
+        output.reserve(length);
+        byte[] bytes = output.bytes;
+        int to = output.written;
+        int from = to - offset;
+        int count = (int) length;
+        output.written += count;
+
+        // コピー元と先が重ならなければ、まとめて写せる
+        if (offset >= count) {
+            System.arraycopy(bytes, from, bytes, to, count);
+            return;
         }
 
-        int from = written - offset;
-
-        // コピー元と先は重なりうるので1バイトずつ写す
-        for (int index = 0; index < length; index++) {
-            output[written + index] = output[from + index];
+        // コピー元と先が重なるので1バイトずつ写す
+        for (int index = 0; index < count; index++) {
+            bytes[to + index] = bytes[from + index];
         }
-
-        return written + length;
     }
 
     /**

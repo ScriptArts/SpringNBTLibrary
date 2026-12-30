@@ -16,6 +16,15 @@ namespace SpringNBTLibrary.World;
 /// </remarks>
 public sealed class BitStorage
 {
+    /// <summary>扱えるビット幅の上限
+    /// 32ビット幅の値はintに収まらない</summary>
+    private const int MaxBits = 31;
+
+    /// <summary>テストで配列の確保を差し替えて、確保できない場合を確かめる
+    /// 呼んだスレッドにだけ効く</summary>
+    [ThreadStatic]
+    internal static Func<int, long[]>? AllocatorForTests;
+
     private readonly long[] data;
 
     private BitStorage(long[] data, int bitsPerEntry, int entryCount, bool spanning)
@@ -41,6 +50,9 @@ public sealed class BitStorage
     public int ValuesPerLong => 64 / BitsPerEntry;
 
     /// <summary>すべてゼロで初期化した記憶域を作る</summary>
+    /// <exception cref="SpringNbtException">
+    /// ビット幅が1〜31の外の場合と、要素数が負の場合と、メモリを確保できない場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// </exception>
     public static BitStorage Create(int bitsPerEntry, int entryCount)
     {
         return Create(bitsPerEntry, entryCount, false);
@@ -49,12 +61,29 @@ public sealed class BitStorage
     /// <summary>詰め方を指定して、すべてゼロで初期化した記憶域を作る</summary>
     internal static BitStorage Create(int bitsPerEntry, int entryCount, bool spanning)
     {
-        if (bitsPerEntry < 1 || bitsPerEntry > 32)
-        {
-            throw SpringNbtException.InvalidArgument($"ビット幅が範囲外: {bitsPerEntry}");
-        }
+        CheckBits(bitsPerEntry);
+        return new BitStorage(Allocate(LongCount(bitsPerEntry, entryCount, spanning)), bitsPerEntry, entryCount, spanning);
+    }
 
-        return new BitStorage(new long[LongCount(bitsPerEntry, entryCount, spanning)], bitsPerEntry, entryCount, spanning);
+    /// <summary>64bit値の配列を確保する</summary>
+    /// <exception cref="SpringNbtException">メモリを確保できない場合（<see cref="ErrorCode.InvalidArgument"/>）</exception>
+    private static long[] Allocate(int length)
+    {
+        try
+        {
+            // テストで差し替えている場合はそちらで確保する
+            if (AllocatorForTests is not null)
+            {
+                return AllocatorForTests(length);
+            }
+
+            return new long[length];
+        }
+        catch (OutOfMemoryException error)
+        {
+            throw new SpringNbtException(
+                ErrorCode.InvalidArgument, $"要素数が多すぎて、{length}個のlongを確保できない", error);
+        }
     }
 
     /// <summary>
@@ -66,9 +95,12 @@ public sealed class BitStorage
     /// <param name="lenient">
     /// trueなら、配列長が期待値と違う場合に配列長からビット幅を逆算して読む
     /// 第三者ツールが書いたデータの救済用
+    /// 長さに合う幅が2つ以上あっても、どれで読んでも中身が同じなら、小さいほうの幅で読む
     /// </param>
     /// <exception cref="SpringNbtException">
-    /// 配列長が期待値と一致しない場合（<see cref="ErrorCode.MalformedData"/>）
+    /// ビット幅が1〜31の外の場合と、要素数が負の場合（<see cref="ErrorCode.InvalidArgument"/>）、
+    /// 配列長が期待値と一致しない場合と、<paramref name="lenient"/>でも長さに合う幅が無いか幅によって中身が変わる場合
+    /// （<see cref="ErrorCode.MalformedData"/>）
     /// </exception>
     public static BitStorage FromLongs(long[] data, int bitsPerEntry, int entryCount, bool lenient = false)
     {
@@ -79,6 +111,7 @@ public sealed class BitStorage
     internal static BitStorage FromLongs(long[] data, int bitsPerEntry, int entryCount, bool lenient, bool spanning)
     {
         ArgumentNullException.ThrowIfNull(data);
+        CheckBits(bitsPerEntry);
         int expected = LongCount(bitsPerEntry, entryCount, spanning);
 
         if (data.Length == expected)
@@ -93,20 +126,74 @@ public sealed class BitStorage
         }
 
         // 配列長からビット幅を逆算する
-        // 合致する幅が無ければ諦める
-        for (int candidate = 1; candidate <= 32; candidate++)
+        List<BitStorage> found = WidthsForLength(data.Length, entryCount, spanning)
+            .Select(width => new BitStorage(data, width, entryCount, spanning))
+            .ToList();
+
+        // 幅によって中身が変わると値を取り違えうるので、読まない
+        if (found.Count == 0 || !HaveSameContent(found))
         {
-            if (LongCount(candidate, entryCount, spanning) == data.Length)
+            throw SpringNbtException.Malformed(
+                $"dataの長さ{data.Length}に合うビット幅が無いか、幅によって中身が変わる（候補{found.Count}個、エントリ数{entryCount}）");
+        }
+
+        return found[0];
+    }
+
+    /// <summary>どの記憶域を読んでも、すべての添字が同じ値になるか
+    /// エントリ数は同じであること</summary>
+    internal static bool HaveSameContent(IReadOnlyList<BitStorage> storages)
+    {
+        BitStorage first = storages[0];
+
+        // 2つ目からを、1つ目と添字ごとに比べる
+        return storages.Skip(1).All(other =>
+            Enumerable.Range(0, first.EntryCount).All(index => other.Get(index) == first.Get(index)));
+    }
+
+    /// <summary>64bit値の個数が<paramref name="length"/>になるビット幅を小さい順に返す</summary>
+    internal static List<int> WidthsForLength(int length, int entryCount, bool spanning)
+    {
+        List<int> widths = new List<int>();
+
+        // 扱える幅をすべて調べる
+        for (int bits = 1; bits <= MaxBits; bits++)
+        {
+            // 長さが合う幅だけを集める
+            if (LongCount(bits, entryCount, spanning) == length)
             {
-                return new BitStorage(data, candidate, entryCount, spanning);
+                widths.Add(bits);
             }
         }
 
-        throw SpringNbtException.Malformed(
-            $"data の長さ {data.Length} long に合うビット幅が無い（エントリ数 {entryCount}）");
+        return widths;
+    }
+
+    /// <summary>ビット幅が扱える範囲にあるか確かめる</summary>
+    internal static void CheckBits(int bitsPerEntry)
+    {
+        // 範囲外の幅では添字を詰められない
+        if (bitsPerEntry < 1 || bitsPerEntry > MaxBits)
+        {
+            throw SpringNbtException.InvalidArgument($"ビット幅が範囲外: {bitsPerEntry}");
+        }
+    }
+
+    /// <summary>要素数が負でないか確かめる
+    /// 上限はintの最大値なので、型で決まる</summary>
+    internal static void CheckEntryCount(int entryCount)
+    {
+        // 負の要素数は、配列の長さにできない
+        if (entryCount < 0)
+        {
+            throw SpringNbtException.InvalidArgument($"要素数が負: {entryCount}");
+        }
     }
 
     /// <summary>必要な<c>i64</c>の個数を求める</summary>
+    /// <exception cref="SpringNbtException">
+    /// ビット幅が1〜31の外の場合と、要素数が負の場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// </exception>
     public static int LongCount(int bitsPerEntry, int entryCount)
     {
         return LongCount(bitsPerEntry, entryCount, false);
@@ -115,14 +202,19 @@ public sealed class BitStorage
     /// <summary>詰め方を指定して、必要な<c>i64</c>の個数を求める</summary>
     internal static int LongCount(int bitsPerEntry, int entryCount, bool spanning)
     {
+        CheckBits(bitsPerEntry);
+        CheckEntryCount(entryCount);
+
+        // 要素数がintの上限に近くてもあふれないように、longで計算する
+        // 個数は要素数を超えないので、結果はintに収まる
         // またぐ詰め方なら、全ビットを隙間なく並べた長さになる
         if (spanning)
         {
             return (int)(((long)entryCount * bitsPerEntry + 63) / 64);
         }
 
-        int valuesPerLong = 64 / bitsPerEntry;
-        return (entryCount + valuesPerLong - 1) / valuesPerLong;
+        long valuesPerLong = 64 / bitsPerEntry;
+        return (int)((entryCount + valuesPerLong - 1) / valuesPerLong);
     }
 
     /// <summary>添字の値を取り出す</summary>
@@ -210,6 +302,14 @@ public sealed class BitStorage
     /// <summary>packedな配列を返す
     /// 内部の配列をそのまま返す（コピーしない）</summary>
     public long[] ToLongs() => data;
+
+    /// <summary>配列を複製した、同じ中身の記憶域を返す</summary>
+    internal BitStorage Copy()
+    {
+        long[] copied = Allocate(data.Length);
+        data.CopyTo(copied, 0);
+        return new BitStorage(copied, BitsPerEntry, EntryCount, Spanning);
+    }
 
     /// <summary>
     /// 別のビット幅へ詰め直した新しい記憶域を返す

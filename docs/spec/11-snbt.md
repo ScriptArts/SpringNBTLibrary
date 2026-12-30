@@ -2,7 +2,7 @@
 
 NBTのテキスト表現。コマンドやデバッグ出力で使われる形式で、本ライブラリはパースと出力の両方に対応する。
 
-**1.21.5で導入された拡張構文**を含む。記述はJava版26.2で確認した。
+**1.21.5で導入された拡張構文**を含む。記述はJava版26.4.1で確認した。
 
 前提: [10 NBTバイナリ形式](10-nbt-binary.md)
 
@@ -11,85 +11,131 @@ NBTのテキスト表現。コマンドやデバッグ出力で使われる形�
 ## 1. 文法
 
 ```ebnf
-value       = compound | list | array | string | number | boolean | function ;
+value         = compound | list | array | quoted_string | unquoted ;
 
-compound    = "{" [ pair { "," pair } [ "," ] ] "}" ;
-pair        = key ":" value ;
-key         = bare_string | quoted_string ;
+compound      = "{" [ pair { "," pair } [ "," ] ] "}" ;
+pair          = key ":" value ;
+key           = bare_string | quoted_string ;
 
-list        = "[" [ value { "," value } [ "," ] ] "]" ;
-array       = "[" ("B" | "I" | "L") ";" [ value { "," value } [ "," ] ] "]" ;
+list          = "[" [ value { "," value } [ "," ] ] "]" ;
+array         = "[" ("B" | "I" | "L") ";" [ unquoted { "," unquoted } [ "," ] ] "]" ;
 
-number      = [ sign ] ( int_literal | float_literal ) [ suffix ] ;
-int_literal = dec_digits | "0x" hex_digits | "0b" bin_digits ;
-float_literal = dec_digits "." [ dec_digits ] [ exponent ]
-              | "." dec_digits [ exponent ]
-              | dec_digits exponent ;
-exponent    = ("e" | "E") [ sign ] dec_digits ;
-suffix      = [ "u" | "s" ] ( "b" | "B" | "s" | "S" | "l" | "L" | "f" | "F" | "d" | "D" ) ;
+unquoted      = function | boolean | special | number | word ;
+function      = ("bool" | "uuid") "(" value [ "," ] ")" ;
+boolean       = "true" | "false" ;                   (* 大文字と小文字を区別しない *)
+special       = [ sign ] ( "Infinity" | "NaN" ) [ float_suffix ] ;
 
-boolean     = "true" | "false" ;
-function    = ("bool" | "uuid") "(" value ")" ;
+number        = [ sign ] ( integer [ int_suffix ] | decimal ) ;
+integer       = "0" | 0以外で始まる dec | "0x" hex | "0b" bin ;
+int_suffix    = [ "u" | "s" ] ( "b" | "s" | "i" | "l" ) ;       (* 大文字でもよい *)
+decimal       = dec "." [ dec ] [ exponent ] [ float_suffix ]
+              | "." dec [ exponent ] [ float_suffix ]
+              | dec exponent [ float_suffix ]
+              | dec float_suffix ;
+exponent      = ("e" | "E") [ sign ] dec ;
+float_suffix  = "f" | "F" | "d" | "D" ;
+sign          = "+" | "-" ;
 
-string      = bare_string | quoted_string ;
-bare_string = ( "a".."z" | "A".."Z" | "0".."9" | "_" | "-" | "." | "+" )+ ;
+bare_string   = ( "a".."z" | "A".."Z" | "0".."9" | "_" | "-" | "." | "+" )+ ;
+word          = 数字、"+"、"-"、"."で始まらない bare_string ;
 quoted_string = '"' { char | escape } '"' | "'" { char | escape } "'" ;
 ```
 
-数値リテラルの区切り文字`_`は桁の間に置ける（`123_456` = `123456`）。
+- `dec`、`hex`、`bin`は10進、16進、2進の数字と区切りの`_`の並び。`_`は先頭と末尾に置けない（`123_456` = `123456`）
+- `0x`と`0b`の`x`と`b`は大文字でもよい
+- 型付き配列は`[`と型の文字の間、型の文字と`;`の間に空白を置ける
+- 関数の引数は数値か文字列で、`compound`や`list`は渡せない
+
+### 1.1 空白
+
+値、区切り、括弧の前後では、次の文字を空白として読み飛ばす。引用符の無い値の途中には置けない。
+
+```
+U+0009〜U+000D  U+001C〜U+0020  U+1680  U+2000〜U+2006  U+2008〜U+200A
+U+2028  U+2029  U+205F  U+3000
+```
+
+`U+0085`、`U+00A0`、`U+2007`、`U+202F`、`U+FEFF`は空白ではない。
+言語の標準の判定は対象の文字が言語ごとに違うため、この表で判定する。
+`BlockState.parse`も同じ表を使う（→ [30 2.1.1](30-chunk-format.md#211-ブロック状態の文字列表現)）。
 
 ---
 
 ## 2. 型の決定
 
+引用符の無い値は、`[A-Za-z0-9_.+-]`の並びを切り出してから、次の順に型を決める。
+
+1. `bool`か`uuid`の後ろに`(`が続けば関数
+2. `true` / `false`なら`Byte`の1 / 0。ASCIIの大文字と小文字は区別しない
+3. `[+-]?(Infinity|NaN)[fFdD]?`に全体が一致すれば特殊値。綴りの大文字と小文字は区別する
+4. 先頭が数字、`+`、`-`、`.`なら数値。数値の文法に全体が一致しなければ`MALFORMED_DATA`
+5. それ以外は`String`
+
+4の決まりがあるため、`1ff`、`1_`、`0x_10`、`1.20.1`は文字列にならずエラーになる。`_1`、`_0x10`、`nand`、`infd`は文字列になる。
+Compoundのキーにはこの決まりを当てず、並びをそのままキーにする。
+
 | 記法 | NBT型 |
 |---|---|
 | `1b` `1B` | `Byte` |
 | `1s` `1S` | `Short` |
-| `1` | `Int` |
+| `1` `1i` `1I` | `Int` |
 | `1l` `1L` | `Long` |
-| `1.0f` `1.0F` | `Float` |
-| `1.0` `1.0d` `1.0D` | `Double` |
+| `1.0f` `1f` | `Float` |
+| `1.0` `1.0d` `1d` `1e3` | `Double` |
 | `true` `false` | `Byte`（`1b` / `0b`） |
 | `[B; 1b, 2b]` | `ByteArray` |
 | `[I; 1, 2]` | `IntArray` |
 | `[L; 1L, 2L]` | `LongArray` |
 | `[1, 2]` | `List<Int>` |
 | `{}` | `Compound` |
-| その他 | `String` |
 
-接尾辞のない整数は`Int`、小数点や指数を含む数は`Double`。
-`Int`の範囲を超える接尾辞なし整数は`MALFORMED_DATA`（暗黙に`Long`へ格上げしない）。
+### 2.1 整数
 
-符号接尾辞`u` / `s`は幅接尾辞の前に置く（`10ub` = 符号なしとして解釈した後に`Byte`へ格納）。
-`u`付きの値が対象幅の符号なし最大値を超えたら`MALFORMED_DATA`。
+- 10進の整数は`0`を除いて0で始められない（`007`は`MALFORMED_DATA`）。小数は`007.5`と書ける
+- 接尾辞の無い整数は`Int`。`Int`の範囲を超えても`Long`へは格上げせず、`MALFORMED_DATA`にする
+- 符号の接尾辞`u` / `s`は幅の接尾辞の前に置く。`s`1文字だけなら`Short`の接尾辞
+- `u`も`s`も無いとき、10進は符号付き、16進と2進は符号なしとして範囲を調べる。`0xFFFFFFFF`は`-1`、`0b11111111b`は`-1b`
+- 符号なしの値は幅の符号なし最大値まで受け付けて、符号付きの値へ読み替える（`255ub` = `-1b`）
+- 符号なしの値に`-`を付けると`MALFORMED_DATA`（`-1ub`、`-0x1`）
+- 幅に収まらない値は`MALFORMED_DATA`
 
-### 2.1 16進リテラルの接尾辞
+#### 2.1.1 16進の接尾辞
 
 `0x`に続く`b` `B` `d` `D` `f` `F`は**16進数字として解釈する**。
-したがって**16進リテラルに使える幅接尾辞は`s` `S` `l` `L`だけ**とする。
+`s` `i` `l`と`u`は16進数字ではないので、接尾辞になる。
 
 ```
 0xFF    -> Int 255        (FF は 16進数字)
 0xFFb   -> Int 4091       (b も 16進数字。Byte 接尾辞ではない)
 0xFFl   -> Long 255
 0xFFs   -> Short 255
+0xFFub  -> Byte -1        (uの後ろのbは接尾辞)
+0x7Fsb  -> Byte 127
 ```
 
-これはMinecraftの実装が明示していない曖昧な点で、どちらに解釈しても文法上は成り立ってしまう。
-明示しないまま一方を選ぶと全言語で挙動がずれるため、ここで明示的に固定する。
-`Byte` / `Float` / `Double`を16進で書きたい場合は10進表記を使う。
+2進の数字は`0`と`1`だけなので、どの接尾辞も使える。
+ただし`0b`の後ろに2進の数字が無ければ、「10進の0に`Byte`の接尾辞」と読む（`0b`は真偽値のfalseとして広く使われているため）。
 
-2進リテラル（`0b`）の数字は`0`と`1`だけなので、この曖昧さは起きない。
-全ての幅接尾辞を使える。ただし`0b`単体は「10進の0に`Byte`接尾辞」と解釈する（`0b`は真偽値のfalseとして広く使われているため）。
+### 2.2 小数
 
-### 2.2 特殊な浮動小数点値
+- `Float`は10進の値から直接、最も近いbinary32へ偶数丸めする。binary64を経由すると2回の丸めで1ULPずれる値がある
+- 丸めた結果が無限大になる値は`MALFORMED_DATA`（`1e999`、`1e39f`）。0へ丸まる小さい値は0になる
+- `Infinity`と`NaN`は特殊値で、接尾辞が無ければ`Double`。`NaN`は符号に関わらず、ビット列を`Double`なら`0x7ff8000000000000`、`Float`なら`0x7fc00000`にする
 
-`Infinity` / `-Infinity` / `NaN`を受理する。幅接尾辞を付けられる。
-接尾辞が無ければ`Double`。
+### 2.3 型付き配列の要素
 
-`bool(x)`は`x`が0以外なら`1b`、0なら`0b`を返す。
-`uuid("...")`はUUIDを`IntArray`の4要素（上位から順）へ変換する。
+要素には整数、`true` / `false`、`bool()`を書ける。小数や文字列、`compound`、`list`は`MALFORMED_DATA`。
+
+- 型の接尾辞が無い整数は、配列の要素の型で読む。`[B;0xFF]`は`[B;-1b]`、`[L;5000000000]`は`Long`の配列になる
+- 型の接尾辞がある整数はその型で読み、配列の要素の範囲に収まるかを調べる（`[B;200ub]`は`-56`、`[B;128L]`はエラー）
+
+Minecraftが`[I; 1, 2]`のように接尾辞なしで書き出すため、要素の接尾辞は省略できる。
+
+### 2.4 関数
+
+- `bool(x)`は`x`がどの数値型でも受け取り、0以外なら`1b`、0なら`0b`を返す。`NaN`は`1b`
+- `uuid(x)`は文字列のUUIDを、`IntArray`の4要素（上位から順）へ変換する。`x`は16進数字の並び5つを`-`でつないだ36文字以下の文字列。各部分は短くても長くてもよく、下位の8、4、4、4、12桁を使う。1つの部分が`2^63`以上なら`MALFORMED_DATA`
+- 引数の後ろのカンマは許す（`bool(1,)`）
 
 ---
 
@@ -128,7 +174,10 @@ UTF-16を基本とする言語（C# / Java / TypeScript）では、補助文字�
 そのため素朴に「サロゲートならエスケープ」と実装すると、コードポイント単位の言語（Python / Rust）と出力が食い違う。
 判定は必ず「対になっているか」で行う。
 
-`\N{...}`はパースすると`UNSUPPORTED_FEATURE`を返し、出力でも使わない（実装間で名前表が揃わないため）。
+`\N{名前}`はパースすると`UNSUPPORTED_FEATURE`を返し、出力でも使わない（実装間で名前表が揃わないため）。
+名前は英数字、`-`、空白の1文字以上とし、この形になっていない`\N`は`MALFORMED_DATA`。
+
+MUTF-8で65535バイトを超える文字列とキーは、バイナリNBTに書けないため、パースした時点で`INVALID_ARGUMENT`にする。
 
 ---
 
@@ -161,10 +210,6 @@ Snbt.write_pretty(tag)    -> String    -- インデント 4、要素ごとに改
 - 特殊値は`Infinityd` / `-Infinityd` / `NaNd`（`Float`なら接尾辞`f`）
 - 型付き配列の要素は接尾辞付きで書く（`[B; 1b, 2b]` / `[L; 1L]`）。`IntArray`のみ接尾辞なし
 
-型付き配列のパースでは、要素が`Byte` / `Short` / `Int` / `Long`のいずれでも受理し、対象の幅に収まるか検査したうえで格納する。
-Minecraft自身が`[I; 1, 2]`のように接尾辞なしで書き出すため、厳格にすると実データを読めない。
-範囲外の値は`MALFORMED_DATA`。
-
 パースして出力し直した結果が入力と一致することは**保証しない**（空白や引用の揺れがあるため）。
 保証するのは、「SNBT → NBT → SNBT → NBT」でNBTが一致することである。
 
@@ -177,8 +222,9 @@ Minecraft自身が`[I; 1, 2]`のように接尾辞なしで書き出すため、
 ```
 canonical_decimal(値 v, f32 か f64 か):
   1. 有効数字 p を 1 から順に増やす（f32 は 9 まで、f64 は 17 まで）
-       s = v を「有効数字 p 桁の指数表記」で書式化したもの
+       s = vの正確な10進展開を、有効数字p桁へ偶数丸めした指数表記
        s を同じ幅の浮動小数点として読み戻し、ビットパターンが v と一致したら採用
+       （読み戻しは2.2の丸め。binary32の範囲を超えるsは不一致とする）
   2. 採用した s から、仮数の数字列 digits（末尾のゼロを除去）と
      10進指数 exp10 を取り出す（v = 0.digits × 10^(exp10+1) ではなく
      v = digits[0].digits[1..] × 10^exp10 と読む）
@@ -198,6 +244,8 @@ canonical_decimal(値 v, f32 か f64 か):
 - 負値は先頭に`-`を付ける。`-0.0`は`-0.0`と書く
 - 特殊値は`Infinity` / `-Infinity` / `NaN`
 
+言語の標準の書式には、10進の丸めが偶数丸めでないものがある。その場合は正確な10進展開を自前で求める。
+
 例は次のとおり。
 
 | 値 | f32の出力 | f64の出力 |
@@ -208,3 +256,33 @@ canonical_decimal(値 v, f32 か f64 か):
 | 2000 | `2000.0f` | `2000.0d` |
 | 0.015 | — | `0.015d` |
 | 1e20 | `1.0E20f` | `1.0E20d` |
+| 220486.125 | `220486.12f` | `220486.125d` |
+
+---
+
+## 6. 入れ子の深さ
+
+パースと出力は、深さが512を超えると`LIMIT_EXCEEDED`にする。数え方はバイナリの読み込みと同じで、ルートの値が1段目、`compound`と`list`の中の値は親の次の段になる。型付き配列の要素は数えない。
+関数の引数は値の段に数えず、関数の入れ子が512を超えた場合も`LIMIT_EXCEEDED`にする。
+
+深いタグを書き出してもスタックが尽きないように、書き出しにも同じ上限を当てる。Rustの`write` / `write_pretty`はこのエラーを返せるように、戻り値を`Result<String>`にしている。
+
+---
+
+## 7. Minecraftとの違い
+
+Minecraftの解析と結果が違うのは次の場合である。
+
+| 内容 | 本ライブラリ | Minecraft |
+|---|---|---|
+| `Infinity`、`NaN` | 特殊値の数値 | `-Infinity`などはエラー、符号の無いものは文字列 |
+| 型の混じった`list` | `MALFORMED_DATA` | 受け付ける |
+| `\N{名前}` | `UNSUPPORTED_FEATURE` | 受け付ける |
+| 値の途中の空白（`1 b`、`\ n`） | `MALFORMED_DATA` | 読み飛ばす |
+| 型付き配列の要素の型（`[B;1L]`、`[B;true]`） | 範囲に収まれば受け付ける | エラー |
+| `uuid()`の`+`や全角の数字 | `MALFORMED_DATA` | 受け付ける |
+| 65535バイトを超える文字列 | パースした時点で`INVALID_ARGUMENT` | パースは通る |
+| 空のキー`""` | 受け付ける（バイナリNBTに空のキーを持つデータがあるため） | エラー |
+| 孤立サロゲートを含むキー | `MALFORMED_DATA`（バイナリのキーと同じ扱い） | 受け付ける |
+| 512段を超える入れ子 | `LIMIT_EXCEEDED` | パースは通る |
+| `-0.0` | 符号を保つ | `0.0`にする |

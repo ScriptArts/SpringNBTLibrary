@@ -101,8 +101,7 @@ try (MinecraftWorld world = MinecraftWorld.open(worldPath, options)) {
 ```
 
 > **Minecraftを終了してから実行してください。**
-> 起動中のワールドへ書き込むとデータがおかしくなります。
-> 本ライブラリのJava版は`session.lock`を確認して防いでいます。
+> 起動中のワールドへ書き込むとデータがおかしくなります。ライブラリは、Minecraftが起動中かを確かめません。
 
 > ブロックを置き換えてもHeightmapsと光源は再計算されません。
 > `Chunk.clearHeightmaps()` / `invalidateLighting()`でゲーム側に再計算させてください。

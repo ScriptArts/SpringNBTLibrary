@@ -71,6 +71,8 @@ USAGE = """使い方:
   python -m spring_nbt_library.conformance region-rewrite <入力mcaパス> <出力mcaパス>
   python -m spring_nbt_library.conformance chunk-report   <入力チャンクnbt> <出力テキストパス>
   python -m spring_nbt_library.conformance chunk-edit     <入力チャンクnbt> <出力nbtパス>
+  python -m spring_nbt_library.conformance snbt-parse         <入力テキストパス> <出力テキストパス>
+  python -m spring_nbt_library.conformance block-state-parse  <入力テキストパス> <出力テキストパス>
   python -m spring_nbt_library.conformance version
   """
 
@@ -453,6 +455,42 @@ def _write_text_file(path: str, content: str) -> None:
         handle.write(content.encode("utf-8", "surrogatepass"))
 
 
+def _parse_lines(content: str, parse) -> str:
+    """1行に1件の入力（UTF-8の16進）を順に解析し、入力に続けて結果かエラーコードを書く"""
+    lines = content.split("\n")
+
+    # 末尾の改行の後ろは1件に数えない
+    if lines[-1] == "":
+        lines.pop()
+
+    result = []
+
+    # 1件ずつ解析し、失敗しても次へ進む
+    for line in lines:
+        text = bytes.fromhex(line).decode("utf-8")
+
+        try:
+            result.append("%s OK %s\n" % (line, parse(text)))
+        except SpringNbtError as error:
+            result.append("%s ERROR %s\n" % (line, error.code.as_string()))
+
+    return "".join(result)
+
+
+def _parse_snbt_line(text: str) -> str:
+    """SNBTを解析し、``{"": 値}``の無圧縮NBTの16進を返す"""
+    root = NbtCompound()
+    root.set("", snbt_module.parse(text))
+    # 値を1段包むので、深さの上限いっぱいの値も書けるように上限を上げておく
+    options = NbtWriteOptions(compression=Compression.NONE, max_depth=1024)
+    return write_bytes(NamedTag("", root), options).hex()
+
+
+def _parse_block_state_line(text: str) -> str:
+    """ブロック状態を解析し、文字列表現のUTF-8の16進を返す"""
+    return str(BlockState.parse(text)).encode("utf-8").hex()
+
+
 def main(argv=None) -> int:
     # 省略されたらコマンドライン引数を使う
     if argv is None:
@@ -474,7 +512,8 @@ def main(argv=None) -> int:
     # 知らないコマンドなら使い方を出して終わる
     if command not in ("decode", "encode", "snbt", "nbt-list",
                        "region-list", "region-rewrite",
-                       "chunk-report", "chunk-edit"):
+                       "chunk-report", "chunk-edit",
+                       "snbt-parse", "block-state-parse"):
         sys.stderr.write(USAGE + "\n")
         return 2
 
@@ -486,6 +525,20 @@ def main(argv=None) -> int:
     fmt = _parse_format(argv)
 
     try:
+        # 1行に1件の文字列を解析する
+        if command in ("snbt-parse", "block-state-parse"):
+            parse = _parse_snbt_line
+
+            # ブロック状態のときは解析する関数を差し替える
+            if command == "block-state-parse":
+                parse = _parse_block_state_line
+
+            with open(argv[1], "rb") as handle:
+                content = handle.read().decode("utf-8")
+
+            _write_text_file(argv[2], _parse_lines(content, parse))
+            return 0
+
         # チャンクの要約を書き出す
         if command == "chunk-report":
             _write_text_file(argv[2], chunk_describe(read_chunk_file(argv[1])))

@@ -6,12 +6,14 @@ import io.github.scriptarts.springnbt.anvil.RegionFile;
 import io.github.scriptarts.springnbt.anvil.RegionFileMode;
 import io.github.scriptarts.springnbt.nbt.Compression;
 import io.github.scriptarts.springnbt.nbt.NamedTag;
+import io.github.scriptarts.springnbt.nbt.NbtCompound;
 import io.github.scriptarts.springnbt.nbt.NbtFormat;
 import io.github.scriptarts.springnbt.nbt.NbtIo;
 import io.github.scriptarts.springnbt.nbt.NbtReadOptions;
 import io.github.scriptarts.springnbt.nbt.NbtReadResult;
 import io.github.scriptarts.springnbt.nbt.NbtWriteOptions;
 import io.github.scriptarts.springnbt.nbt.Snbt;
+import io.github.scriptarts.springnbt.world.BlockState;
 import io.github.scriptarts.springnbt.world.Chunk;
 import io.github.scriptarts.springnbt.world.ChunkReadOptions;
 import io.github.scriptarts.springnbt.world.VersionMismatchAction;
@@ -19,7 +21,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HexFormat;
 import java.util.List;
+import java.util.function.UnaryOperator;
 
 /**
  * 適合性検証ツール
@@ -59,6 +63,8 @@ public final class Conformance {
                 case "region-rewrite" -> runRegionRewrite(args);
                 case "chunk-report" -> runChunkReport(args);
                 case "chunk-edit" -> runChunkEdit(args);
+                case "snbt-parse" -> runLines(args, Conformance::parseSnbtLine);
+                case "block-state-parse" -> runLines(args, Conformance::parseBlockStateLine);
                 case "version" -> {
                     System.out.print(versionLine());
                     yield 0;
@@ -215,6 +221,58 @@ public final class Conformance {
         return 0;
     }
 
+    /** 1行に1件の入力（UTF-8の16進）を順に解析し、入力に続けて結果かエラーコードを書く */
+    private static int runLines(String[] args, UnaryOperator<String> parse) throws IOException {
+        if (args.length < 3) {
+            System.err.println(usage());
+            return 2;
+        }
+
+        String content = Files.readString(Path.of(args[1]), StandardCharsets.UTF_8);
+        String[] lines = content.split("\n", -1);
+        int count = lines.length;
+
+        // 末尾の改行の後ろは1件に数えない
+        if (lines[count - 1].isEmpty()) {
+            count -= 1;
+        }
+
+        StringBuilder builder = new StringBuilder();
+
+        // 1件ずつ解析し、失敗しても次へ進む
+        for (int index = 0; index < count; index++) {
+            String line = lines[index];
+            String text = new String(HexFormat.of().parseHex(line), StandardCharsets.UTF_8);
+
+            try {
+                // 解析に失敗したときに書きかけが残らないよう、結果を先に求める
+                String result = parse.apply(text);
+                builder.append(line).append(" OK ").append(result).append('\n');
+            } catch (SpringNbtException error) {
+                builder.append(line).append(" ERROR ").append(error.code().asString()).append('\n');
+            }
+        }
+
+        writeTextFile(args[2], builder.toString());
+        return 0;
+    }
+
+    /** SNBTを解析し、{@code {"": 値}}の無圧縮NBTの16進を返す */
+    private static String parseSnbtLine(String text) {
+        NbtCompound root = new NbtCompound();
+        root.set("", Snbt.parse(text));
+
+        // 値を1段包むので、深さの上限いっぱいの値も書けるように上限を上げておく
+        NbtWriteOptions write = NbtWriteOptions.defaults().setCompression(Compression.NONE).setMaxDepth(1024);
+        return HexFormat.of().formatHex(NbtIo.writeBytes(new NamedTag("", root), write));
+    }
+
+    /** ブロック状態を解析し、文字列表現のUTF-8の16進を返す */
+    private static String parseBlockStateLine(String text) {
+        byte[] bytes = BlockState.parse(text).toString().getBytes(StandardCharsets.UTF_8);
+        return HexFormat.of().formatHex(bytes);
+    }
+
     /** チャンクNBTのファイルを読む */
     private static Chunk readChunkFile(String path) {
         NamedTag named = NbtIo.readFile(Path.of(path), null);
@@ -291,6 +349,8 @@ public final class Conformance {
                   Conformance region-rewrite <入力mcaパス> <出力mcaパス>
                   Conformance chunk-report   <入力チャンクnbt> <出力テキストパス>
                   Conformance chunk-edit     <入力チャンクnbt> <出力nbtパス>
+                  Conformance snbt-parse         <入力テキストパス> <出力テキストパス>
+                  Conformance block-state-parse  <入力テキストパス> <出力テキストパス>
                   Conformance version""";
     }
 }

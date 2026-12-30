@@ -156,6 +156,7 @@ public static class Mutf8
     /// </summary>
     public static int ByteLength(string text)
     {
+        ArgumentNullException.ThrowIfNull(text);
         int length = 0;
 
         // 各コード単位が何バイトになるかを数える

@@ -12,18 +12,28 @@ concurrency:
 
 jobs:
   # 言語ごとの単体テスト。1つ落ちても他の結果を見たいのでfail-fastは切る
+  # ファイルの置き換えやロックの動きはOSで違うので、LinuxとWindowsの両方で動かす
   test:
-    name: ${{ matrix.language }}
-    runs-on: ubuntu-latest
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - language: csharp
-          - language: java
-          - language: typescript
-          - language: python
-          - language: rust
+          - { name: csharp, language: csharp, os: ubuntu-latest }
+          - { name: java, language: java, os: ubuntu-latest }
+          - { name: typescript, language: typescript, os: ubuntu-latest }
+          - { name: python, language: python, os: ubuntu-latest }
+          - { name: rust, language: rust, os: ubuntu-latest }
+          - { name: csharp (Windows), language: csharp, os: windows-latest }
+          - { name: java (Windows), language: java, os: windows-latest }
+          - { name: typescript (Windows), language: typescript, os: windows-latest }
+          - { name: python (Windows), language: python, os: windows-latest }
+          - { name: rust (Windows), language: rust, os: windows-latest }
+    # Windowsでも同じ書き方のコマンドを使う
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - uses: actions/checkout@v4

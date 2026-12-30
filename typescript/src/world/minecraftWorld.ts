@@ -5,25 +5,18 @@
  * それより前の構成も、`level.dat`のDataVersionで見分けて読み書きできる
  */
 
-import {
-  closeSync,
-  copyFileSync,
-  existsSync,
-  fsyncSync,
-  openSync,
-  readdirSync,
-  renameSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
-import { basename, join } from "node:path";
+import { chmodSync, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
 
-import { ChunkPos, RegionFileMode, RegionFolder } from "../anvil/index.js";
+import { FileWrite, replaceFiles, resolveLink, statEntry } from "../anvil/files.js";
+import { writableRegion } from "../anvil/regionFolder.js";
+import { ChunkPos, RegionFile, RegionFileMode, RegionFolder } from "../anvil/index.js";
 import { ErrorCode, SpringNbtError } from "../errors.js";
 import { NamedTag, NbtCompound, readFile, writeBytes } from "../nbt/index.js";
+import { checkCoordinates } from "./blockPos.js";
 import { Chunk, ChunkReadOptions, ChunkWriteOptions } from "./chunk.js";
 import { BlockState } from "./blockState.js";
-import { WorldLayout } from "./worldLayout.js";
+import { WorldLayout, isDirectory } from "./worldLayout.js";
 
 /** `LevelData`が決めた構成の世代 */
 const LEVEL_LAYOUTS = new WeakMap<LevelData, WorldLayout>();
@@ -33,23 +26,133 @@ function layoutOf(level: LevelData): WorldLayout {
   return LEVEL_LAYOUTS.get(level)!;
 }
 
+/**
+ * 通常のファイルか
+ * 権限が無くて調べられない場合はIOになる
+ */
+function isFile(path: string): boolean {
+  const info = statEntry(path);
+  return info !== undefined && info.isFile();
+}
+
+/**
+ * level.datとlevel.dat_oldで、実際に置き換えるファイルのパスを返す
+ *
+ * @throws {SpringNbtError} フォルダの場合（IO）
+ */
+function levelFileTarget(path: string): string {
+  const target = resolveLink(path);
+  const info = statEntry(target);
+
+  // 中身が空のフォルダでも置き換えない
+  if (info !== undefined && info.isDirectory()) {
+    throw new SpringNbtError(ErrorCode.Io, `ディレクトリは置き換えられない: ${target}`);
+  }
+
+  return target;
+}
+
+/**
+ * 書き込み禁止のファイルも置き換えられるようにして、処理を実行する
+ * Windowsは読み取り専用の属性があるファイルを置き換えられないので、属性を外し、終わったら付け直す
+ * ほかの環境では、ファイルの権限に関係なく名前の変更で置き換えられる
+ */
+function withReplaceable(paths: readonly string[], action: () => void): void {
+  const readOnly: string[] = [];
+
+  // Nodeでは、Windowsの読み取り専用の属性は書き込みの権限が無いことで表される
+  if (process.platform === "win32") {
+    // 属性を外したファイルは、あとで付け直すので覚えておく
+    for (const path of paths) {
+      const info = statEntry(path);
+
+      // 読み取り専用の属性があるファイルだけを対象にする
+      if (info !== undefined && (info.mode & 0o200) === 0) {
+        chmodSync(path, 0o666);
+        readOnly.push(path);
+      }
+    }
+  }
+
+  try {
+    action();
+  } finally {
+    // 置き換えた新しいファイルにも、置き換えられなかった元のファイルにも、属性を付け直す
+    for (const path of readOnly) {
+      try {
+        chmodSync(path, 0o444);
+      } catch {
+        // 属性を戻せなくても、保存の結果は変えない
+      }
+    }
+  }
+}
+
+/**
+ * 処理を実行し、ここまでで最初のライブラリのエラーを返す
+ * 失敗しても呼び出し元が残りの処理を続けられるよう、投げずに返す
+ */
+function attempt(firstError: SpringNbtError | undefined, action: () => void): SpringNbtError | undefined {
+  try {
+    action();
+  } catch (error) {
+    // ライブラリのエラー以外は、そのまま呼び出し元へ伝える
+    if (!(error instanceof SpringNbtError)) {
+      throw error;
+    }
+
+    // 呼び出し元へ知らせるのは最初のエラー
+    if (firstError === undefined) {
+      return error;
+    }
+  }
+
+  return firstError;
+}
+
+/** フォルダがあれば閉じ、呼び出し元が手放せるようにundefinedを返す */
+function closeFolder(folder: RegionFolder | undefined): undefined {
+  // 開いていないフォルダには何もしない
+  if (folder !== undefined) {
+    folder.close();
+  }
+
+  return undefined;
+}
+
+/**
+ * チャンクを書き戻す順
+ * 同じリージョンのチャンクが続くよう、リージョンのz、x、チャンクのz、xの昇順にする
+ */
+function compareWriteOrder(left: ChunkPos, right: ChunkPos): number {
+  // リージョンが違えば、チャンク座標の大小がそのままリージョンの大小になる
+  if (left.z >> 5 !== right.z >> 5) {
+    return left.z - right.z;
+  }
+
+  // リージョンのzが同じなら、リージョンのxの昇順にする
+  if (left.x >> 5 !== right.x >> 5) {
+    return left.x - right.x;
+  }
+
+  // 同じリージョンの中はチャンクのz、xの順
+  if (left.z !== right.z) {
+    return left.z - right.z;
+  }
+
+  return left.x - right.x;
+}
+
 /** ワールドを開くときの動作 */
 export interface WorldOpenOptions {
   /**
    * 読み書きで開くか
    * 既定は読み取り専用
+   *
+   * Minecraftが起動中かは確かめない
+   * 起動中のワールドへ書き込むとデータがおかしくなるので、Minecraftを終了してから開くこと
    */
   writable?: boolean;
-  /**
-   * `session.lock`の確認を飛ばすか
-   *
-   * Nodeには移植性のあるファイルロックの手段が無いため、TypeScript版はこの確認を行わない
-   * 他言語版とAPIを揃えるためにフィールドだけ用意してある
-   *
-   * Minecraftが起動中のワールドへ書き込むとデータがおかしくなるので、
-   * 起動していないことは呼び出し側で確かめること
-   */
-  ignoreSessionLock?: boolean;
   /** チャンク読み込みのオプション */
   chunkRead?: ChunkReadOptions;
   /** チャンク書き込みのオプション */
@@ -117,7 +220,7 @@ export class LevelData {
   /**
    * スポーン地点の次元ID
    *
-   * 26.1より前の`level.dat`には無いので、`UnsupportedFeature`になる
+   * `Data.spawn`が無い`level.dat`（1.21.8まで）でだけ`UnsupportedFeature`になる
    */
   get spawnDimension(): string {
     return this.#layout.spawnDimension(this.data);
@@ -164,6 +267,8 @@ export class Dimension {
   /** エンドの次元ID */
   static readonly THE_END = "minecraft:the_end";
 
+  // キーは読んだ位置
+  // xPosやzPosが食い違うチャンクも、読んだ位置へ書き戻す
   readonly #chunkCache = new Map<string, Chunk>();
   readonly #writable: boolean;
   readonly #chunkRead: ChunkReadOptions | undefined;
@@ -191,6 +296,26 @@ export class Dimension {
     this.#chunkRead = options.chunkRead;
     this.#chunkWrite = options.chunkWrite;
     this.#layout = layout;
+  }
+
+  /** キャッシュの`key`にあるのが`chunk`なら外し、外したかを返す */
+  #forget(key: string, chunk: Chunk): boolean {
+    // ほかのインスタンスはそのまま残す
+    if (this.#chunkCache.get(key) !== chunk) {
+      return false;
+    }
+
+    this.#chunkCache.delete(key);
+    return true;
+  }
+
+  /**
+   * 閉じたか
+   *
+   * @internal
+   */
+  get isClosed(): boolean {
+    return this.#closed;
   }
 
   /**
@@ -231,7 +356,8 @@ export class Dimension {
     this.#ensureOpen();
     const path = this.#layout.dataFilePath(this.directory, name);
 
-    if (!existsSync(path)) {
+    // 通常のファイルでなければ、無いものとする
+    if (!isFile(path)) {
       return undefined;
     }
 
@@ -255,6 +381,7 @@ export class Dimension {
    * 読み込んだチャンクはキャッシュされ、次回は同じインスタンスが返る
    */
   chunk(chunkX: number, chunkZ: number): Chunk | undefined {
+    checkCoordinates(chunkX, 0, chunkZ);
     this.#ensureOpen();
     const key = `${chunkX},${chunkZ}`;
     const cached = this.#chunkCache.get(key);
@@ -276,11 +403,27 @@ export class Dimension {
     }
 
     const chunk = Chunk.fromNbt(nbt, this.#chunkRead);
+    chunk.markRead(new ChunkPos(chunkX, chunkZ));
     this.#chunkCache.set(key, chunk);
     return chunk;
   }
 
-  /** チャンクを書き戻す */
+  /**
+   * チャンクを書き戻す
+   *
+   * `chunk()`が返したチャンクは読んだ位置へ書く
+   * 読んだあとにxPosかzPosを書き換えたチャンクと、ほかのチャンクは、xPosとzPosの位置へ書く
+   *
+   * この次元のキャッシュにあるチャンクを読んだ位置へ書くと、そのチャンクはキャッシュに残る
+   * ほかの場合は書いた位置のキャッシュを外すので、次の`chunk()`はリージョンから読み直す
+   * xPosやzPosを書き換えて移したチャンクは、元の位置のキャッシュからも外す
+   *
+   * 別の次元やワールドが読んだチャンクは、変更の印も読んだ位置も変えないので、読んだ次元の`flush()`で未保存の変更を書ける
+   * この次元のキャッシュから外れたチャンクも変えない
+   * それ以外のチャンクは、書いたあとに変更の印を下ろす
+   *
+   * @throws SpringNbtError 同じ位置のキャッシュに別のチャンクがあり、未保存の変更を持つ場合（INVALID_ARGUMENT）
+   */
   saveChunk(chunk: Chunk): void {
     this.#ensureOpen();
     this.#ensureWritable();
@@ -290,8 +433,42 @@ export class Dimension {
       throw SpringNbtError.invalidArgument(`region/ が無い次元には書き込めない: ${this.id}`);
     }
 
-    folder.writeChunk(chunk.x, chunk.z, chunk.toNbt(this.#chunkWrite));
-    chunk.isModified = false;
+    const position = chunk.saveTarget();
+    const key = `${position.x},${position.z}`;
+    const cached = this.#chunkCache.get(key);
+
+    // 別のチャンクに未保存の変更があれば、上書きで失わないようエラーにする
+    if (cached !== undefined && cached !== chunk && cached.isModified) {
+      throw SpringNbtError.invalidArgument(
+        `チャンク (${position.x}, ${position.z}) には未保存の変更がある。先にflushすること`,
+      );
+    }
+
+    folder.writeChunk(position.x, position.z, chunk.buildNbt(this.#chunkWrite));
+
+    // このキャッシュのチャンクを読んだ位置へ書いたなら、そのまま使い続ける
+    if (cached === chunk) {
+      chunk.isModified = false;
+      chunk.markRead(position);
+      return;
+    }
+
+    // 書いた位置の古いチャンクは外し、次のchunk()で読み直す
+    // 渡されたチャンクは別の次元で使い続けることがあるので、キャッシュに置かない
+    this.#chunkCache.delete(key);
+    const origin = chunk.readPosition;
+
+    // どの次元のchunk()も返していないチャンクは、変更の印だけを下ろす
+    if (origin === undefined) {
+      chunk.isModified = false;
+      return;
+    }
+
+    // xPosやzPosを書き換えて移したチャンクを元の位置のキャッシュに残すと、次のflushが元の位置へ書き戻す
+    if (this.#forget(`${origin.x},${origin.z}`, chunk)) {
+      chunk.isModified = false;
+      chunk.markRead(position);
+    }
   }
 
   /**
@@ -299,6 +476,7 @@ export class Dimension {
    * チャンクが無ければundefined
    */
   getBlock(x: number, y: number, z: number): BlockState | undefined {
+    checkCoordinates(x, y, z);
     const chunk = this.chunk(x >> 4, z >> 4);
 
     if (chunk === undefined) {
@@ -315,8 +493,12 @@ export class Dimension {
    *
    * 変更したチャンクには印が付き、`flush()`でまとめて書き戻される
    * 本ライブラリはチャンクを新規生成しないので、チャンクが存在しない座標はエラーになる
+   *
+   * @throws SpringNbtError ブロックかプロパティの名前、またはプロパティの値が、
+   * MUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）など
    */
   setBlock(x: number, y: number, z: number, state: BlockState | string): void {
+    checkCoordinates(x, y, z);
     this.#ensureWritable();
     const chunkX = x >> 4;
     const chunkZ = z >> 4;
@@ -336,6 +518,7 @@ export class Dimension {
    * 26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位
    */
   getBiome(x: number, y: number, z: number): string | undefined {
+    checkCoordinates(x, y, z);
     const chunk = this.chunk(x >> 4, z >> 4);
 
     if (chunk === undefined) {
@@ -348,8 +531,11 @@ export class Dimension {
   /**
    * 絶対座標でバイオームを設定する
    * 26.4以降の形式は1ブロックごと、26.3までの形式は4×4×4の単位
+   *
+   * @throws SpringNbtError バイオームの名前がMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）など
    */
   setBiome(x: number, y: number, z: number, biome: string): void {
+    checkCoordinates(x, y, z);
     this.#ensureWritable();
     const chunkX = x >> 4;
     const chunkZ = z >> 4;
@@ -364,7 +550,13 @@ export class Dimension {
     chunk.setBiome(x & 15, y, z & 15, biome);
   }
 
-  /** 変更したチャンクをすべて書き戻し、リージョンをディスクへ反映する */
+  /**
+   * 変更したチャンクをすべて書き戻し、リージョンをディスクへ反映する
+   *
+   * 1つのチャンクやフォルダで失敗しても残りを試し、最初のエラーを投げる
+   * リージョンを開けないか書き込めなければ、そのリージョンの残りのチャンクは飛ばす
+   * 書けなかったチャンクと飛ばしたチャンクの変更の印は残る
+   */
   flush(): void {
     this.#ensureOpen();
 
@@ -372,50 +564,113 @@ export class Dimension {
       return;
     }
 
-    // 印の立っているチャンクだけを書き戻す
-    for (const chunk of this.#chunkCache.values()) {
+    const targets: Array<{ position: ChunkPos; chunk: Chunk }> = [];
+
+    // 印の立っているチャンクだけを、読んだ位置と組にして集める
+    for (const [key, chunk] of this.#chunkCache) {
       if (chunk.isModified) {
-        this.regionFolder!.writeChunk(chunk.x, chunk.z, chunk.toNbt(this.#chunkWrite));
-        chunk.isModified = false;
+        const [chunkX, chunkZ] = key.split(",").map(Number);
+        targets.push({ position: new ChunkPos(chunkX!, chunkZ!), chunk });
       }
     }
 
-    this.#flushFolders();
+    // 順番がばらばらだと、開いておけるリージョンの数を超えたときに同じリージョンを何度も書き出す
+    targets.sort((left, right) => compareWriteOrder(left.position, right.position));
+    let firstError: SpringNbtError | undefined;
+    // 開けないか書き込めないと分かったリージョン
+    // 同じリージョンのチャンクは続けて並んでいるので、直前の1つだけを覚える
+    let blockedRegion: string | undefined;
+
+    // 失敗したチャンクがあっても、残りを読んだ位置へ書き戻す
+    for (const { position, chunk } of targets) {
+      const regionKey = position.region.key;
+
+      // 同じリージョンの残りは何度試しても書けない
+      if (regionKey === blockedRegion) {
+        continue;
+      }
+
+      firstError = attempt(firstError, () => {
+        // NBTにできないのはそのチャンクだけの失敗なので、リージョンを用意する前に作る
+        const nbt = chunk.buildNbt(this.#chunkWrite);
+        let file: RegionFile;
+
+        try {
+          file = writableRegion(this.regionFolder!, position.x, position.z);
+        } catch (error) {
+          blockedRegion = regionKey;
+          throw error;
+        }
+
+        file.writeChunk(position.x, position.z, nbt);
+        chunk.isModified = false;
+      });
+    }
+
+    firstError = this.#flushFolders(firstError);
+
+    // すべて試してから、最初のエラーを知らせる
+    if (firstError !== undefined) {
+      throw firstError;
+    }
   }
 
-  /** 変更を書き戻してから閉じる */
+  /**
+   * 変更を書き戻してから閉じる
+   *
+   * 書き戻しやフォルダを閉じる処理で失敗しても残りをすべて試し、最初のエラーを投げる
+   * 失敗した場合は次元を閉じた扱いにしないので、もう一度呼べばやり直せる
+   */
   close(): void {
     if (this.#closed) {
       return;
     }
 
+    let firstError: SpringNbtError | undefined;
+
+    // 書き込みで開いた次元は、閉じる前に書き戻す
     if (this.#writable) {
-      this.flush();
+      firstError = attempt(firstError, () => this.flush());
     }
 
-    this.#closeFolders();
+    firstError = this.#closeFolders(firstError);
+
+    // 失敗があれば、次元を閉じた扱いにせず最初のエラーを知らせる
+    if (firstError !== undefined) {
+      throw firstError;
+    }
+
     this.#chunkCache.clear();
     this.#closed = true;
   }
 
-  /** 開いているフォルダだけを書き出す */
-  #flushFolders(): void {
+  /** 開いているフォルダだけを書き出し、ここまでで最初のエラーを返す */
+  #flushFolders(firstError: SpringNbtError | undefined): SpringNbtError | undefined {
     // 開いているフォルダだけを書き出す
     for (const folder of [this.#regions, this.#entities, this.#poi]) {
       if (folder !== undefined) {
-        folder.flush();
+        firstError = attempt(firstError, () => folder.flush());
       }
     }
+
+    return firstError;
   }
 
-  /** 開いているフォルダだけを閉じる */
-  #closeFolders(): void {
-    // 開いているフォルダだけを閉じる
-    for (const folder of [this.#regions, this.#entities, this.#poi]) {
-      if (folder !== undefined) {
-        folder.close();
-      }
-    }
+  /**
+   * 開いているフォルダだけを閉じ、ここまでで最初のエラーを返す
+   * 閉じられたフォルダは手放して次に使うときに開き直し、失敗したフォルダは残す
+   */
+  #closeFolders(firstError: SpringNbtError | undefined): SpringNbtError | undefined {
+    firstError = attempt(firstError, () => {
+      this.#regions = closeFolder(this.#regions);
+    });
+    firstError = attempt(firstError, () => {
+      this.#entities = closeFolder(this.#entities);
+    });
+    firstError = attempt(firstError, () => {
+      this.#poi = closeFolder(this.#poi);
+    });
+    return firstError;
   }
 
   /**
@@ -432,7 +687,8 @@ export class Dimension {
     const path = join(this.directory, name);
 
     // 生成されていない次元にはディレクトリ自体が無い
-    if (!existsSync(path) && !this.#writable) {
+    // ディレクトリでないもの（通常のファイルなど）がある場合も、無いものとする
+    if (!isDirectory(path) && !this.#writable) {
       return undefined;
     }
 
@@ -482,7 +738,8 @@ export class MinecraftWorld {
   /**
    * ワールドを開く
    *
-   * @throws SpringNbtError `formatDataVersion`が1519未満の場合など
+   * @throws SpringNbtError `formatDataVersion`が1519未満の場合（INVALID_ARGUMENT）、
+   * ディレクトリか`level.dat`が無い場合と、`level.dat`が通常のファイルでない場合（IO）など
    */
   static open(directory: string, options: WorldOpenOptions = {}): MinecraftWorld {
     if (!existsSync(directory) || !statSync(directory).isDirectory()) {
@@ -491,13 +748,9 @@ export class MinecraftWorld {
 
     const levelPath = join(directory, "level.dat");
 
-    if (!existsSync(levelPath)) {
-      throw new SpringNbtError(ErrorCode.Io, `level.dat が無い: ${levelPath}`);
-    }
-
-    // 書き込むなら、Minecraftが起動中でないことを先に確かめる
-    if (options.writable === true && options.ignoreSessionLock !== true) {
-      checkSessionLock(directory);
+    // FIFOは開くと止まるので、通常のファイルだけを読む
+    if (!isFile(levelPath)) {
+      throw new SpringNbtError(ErrorCode.Io, `level.dat が無いか、通常のファイルでない: ${levelPath}`);
     }
 
     return new MinecraftWorld(directory, options, new LevelData(readFile(levelPath), options.formatDataVersion));
@@ -514,7 +767,8 @@ export class MinecraftWorld {
     this.#ensureOpen();
     const path = this.#layout.dataFilePath(this.directory, name);
 
-    if (!existsSync(path)) {
+    // 通常のファイルでなければ、無いものとする
+    if (!isFile(path)) {
       return undefined;
     }
 
@@ -539,7 +793,8 @@ export class MinecraftWorld {
     const normalized = normalizeDimensionId(dimensionId);
     const cached = this.#dimensions.get(normalized);
 
-    if (cached !== undefined) {
+    // 閉じられた次元は使えないので、開き直す
+    if (cached !== undefined && !cached.isClosed) {
       return cached;
     }
 
@@ -559,17 +814,25 @@ export class MinecraftWorld {
     this.#ensureOpen();
     const path = this.#layout.playerDirectory(this.directory);
 
-    if (!existsSync(path)) {
+    // フォルダが無いか、通常のファイルなどに置き換わっていれば、プレイヤーはいない
+    if (!isDirectory(path)) {
       return [];
     }
 
     const found: string[] = [];
+    let names: string[];
+
+    try {
+      names = readdirSync(path);
+    } catch (error) {
+      throw new SpringNbtError(ErrorCode.Io, `プレイヤーのフォルダを走査できない: ${path}`, { cause: error });
+    }
 
     // <uuid>.datの名前部分がUUIDにあたる
-    for (const name of readdirSync(path)) {
-      // .dat以外のファイルは対象外
-      if (name.endsWith(".dat")) {
-        found.push(basename(name, ".dat"));
+    for (const name of names) {
+      // 拡張子は小文字の.datだけを対象にし、同じ名前のフォルダなどは除く
+      if (name.endsWith(".dat") && isFile(join(path, name))) {
+        found.push(name.slice(0, -4));
       }
     }
 
@@ -585,7 +848,8 @@ export class MinecraftWorld {
     this.#ensureOpen();
     const path = join(this.#layout.playerDirectory(this.directory), `${uuid}.dat`);
 
-    if (!existsSync(path)) {
+    // 通常のファイルでなければ、無いものとする
+    if (!isFile(path)) {
       return undefined;
     }
 
@@ -595,8 +859,12 @@ export class MinecraftWorld {
   /**
    * `level.dat`を書き戻す
    *
-   * `level.dat`がおかしくなるとワールド全体が開けなくなるため、
-   * 一時ファイルへ書いて内容をディスクへ確実に書き出してから、既存の`level.dat`を`level.dat_old`へ退避し、最後に置き換える
+   * `level.dat`がおかしくなるとワールド全体が開けなくなるため、リージョンファイルと同じ手順で置き換える
+   * 今の`level.dat`の内容と新しい内容を一時ファイルに書いてから、`level.dat_old`、`level.dat`の順に名前を変える
+   * どちらも、書き込み禁止のファイルでも置き換える
+   * シンボリックリンクはリンクを残し、リンク先を置き換える
+   *
+   * @throws {SpringNbtError} 書き出せない場合と、`level.dat`か`level.dat_old`がフォルダの場合（IO）
    */
   saveLevel(): void {
     this.#ensureOpen();
@@ -606,42 +874,59 @@ export class MinecraftWorld {
     }
 
     const path = join(this.directory, "level.dat");
-    const temporary = `${path}.tmp`;
-    const backup = `${path}_old`;
-
     const encoded = writeBytes(this.level.toNamedTag());
 
     try {
-      // 一時ファイルへ書き、置き換える前に内容をディスクへ確実に書き出す
-      const descriptor = openSync(temporary, "w");
+      // 何かを変える前に、2つとも置き換えられる場所かを確かめる
+      const target = levelFileTarget(path);
+      const backup = levelFileTarget(`${path}_old`);
+      const writes: FileWrite[] = [{ path: target, data: encoded }];
 
-      try {
-        writeFileSync(descriptor, encoded);
-        fsyncSync(descriptor);
-      } finally {
-        closeSync(descriptor);
+      // 今のlevel.datがあれば、その内容を先にlevel.dat_oldへ置く
+      // 開いたあとでFIFOなどに変わっていると読む操作が止まるので、通常のファイルだけを読む
+      if (isFile(target)) {
+        const write: FileWrite = { path: backup, data: readFileSync(target) };
+
+        // level.dat_oldがまだ無ければ、level.datの所有者と権限を引き継ぐ
+        if (statEntry(backup) === undefined) {
+          write.attributesFrom = target;
+        }
+
+        writes.unshift(write);
       }
 
-      // 既存のlevel.datは、置き換える前にlevel.dat_oldへ退避する
-      if (existsSync(path)) {
-        copyFileSync(path, backup);
-      }
-
-      renameSync(temporary, path);
+      withReplaceable(writes.map((write) => write.path), () => replaceFiles(writes));
     } catch (error) {
+      // ライブラリのエラーは、分類を変えずにそのまま伝える
+      if (error instanceof SpringNbtError) {
+        throw error;
+      }
+
       throw new SpringNbtError(ErrorCode.Io, `level.dat を書けない: ${path}`, { cause: error });
     }
   }
 
-  /** 開いている次元をすべて閉じる */
+  /**
+   * 開いている次元をすべて閉じる
+   *
+   * 1つの次元で失敗しても残りをすべて閉じてから、最初のエラーを投げる
+   * 失敗した場合はワールドを閉じた扱いにしないので、もう一度呼べばやり直せる
+   */
   close(): void {
     if (this.#closed) {
       return;
     }
 
-    // 開いている次元をすべて閉じる
+    let firstError: SpringNbtError | undefined;
+
+    // 閉じ終わった次元のcloseは何もしないので、呼び直すと残りだけを閉じる
     for (const dimension of this.#dimensions.values()) {
-      dimension.close();
+      firstError = attempt(firstError, () => dimension.close());
+    }
+
+    // 失敗があれば、ワールドを閉じた扱いにせず最初のエラーを知らせる
+    if (firstError !== undefined) {
+      throw firstError;
     }
 
     this.#dimensions.clear();
@@ -653,19 +938,6 @@ export class MinecraftWorld {
       throw SpringNbtError.invalidArgument("既に閉じられたワールド");
     }
   }
-}
-
-/**
- * `session.lock`を確認する（TypeScript版では何もしない）
- *
- * Minecraftは起動中このファイルのロックを保持し続けるので、本来は「ロックを取れるか」で判定する
- * しかしNodeには移植性のあるファイルロックの手段が無く、ファイルの存在自体は起動していなくても残るため、
- * 存在確認だけでは何も判定できない
- *
- * 誤った判定を返すよりは何もしないほうが安全なので、確認せずに進める
- */
-function checkSessionLock(directory: string): void {
-  void directory;
 }
 
 /**

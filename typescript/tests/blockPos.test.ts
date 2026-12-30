@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { ChunkPos } from "../src/anvil/index.js";
+import { ErrorCode, SpringNbtError } from "../src/errors.js";
 import { BlockPos, Cuboid } from "../src/world/index.js";
 
 test("チャンク座標とチャンク内位置を求められる", () => {
@@ -22,6 +23,26 @@ test("各軸へずらせる", () => {
 
   assert.ok(moved.equals(new BlockPos(11, -18, 33)));
   assert.ok(!moved.equals(new BlockPos(11, -18, 34)));
+});
+
+test("ずらした座標がi32に収まらなければINVALID_ARGUMENT", () => {
+  const edges: [BlockPos, number, number, number][] = [
+    [new BlockPos(2147483647, 0, 0), 1, 0, 0],
+    [new BlockPos(0, -2147483648, 0), 0, -1, 0],
+    [new BlockPos(0, 0, 2147483647), 0, 0, 2147483647],
+  ];
+
+  // 丸めて別の座標にせず、どの軸でもエラーにする
+  for (const [position, dx, dy, dz] of edges) {
+    assert.throws(
+      () => position.offset(dx, dy, dz),
+      (error) => error instanceof SpringNbtError && error.code === ErrorCode.InvalidArgument,
+    );
+  }
+
+  // 端へちょうど届くずらし方はできる
+  const corner = new BlockPos(2147483646, -2147483647, 0).offset(1, -1, 2147483647);
+  assert.ok(corner.equals(new BlockPos(2147483647, -2147483648, 2147483647)));
 });
 
 test("両端の順序は問わない", () => {

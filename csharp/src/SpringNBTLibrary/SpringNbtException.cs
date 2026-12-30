@@ -26,7 +26,15 @@ public sealed class SpringNbtException : Exception
     /// <inheritdoc/>
     public override string ToString()
     {
-        return $"[{Code.AsString()}] {Message}";
+        string name = Code.ToString();
+
+        // 定義に無い分類で作った例外でも、文字列にできるようにする
+        if (Enum.IsDefined(Code))
+        {
+            name = Code.AsString();
+        }
+
+        return $"[{name}] {Message}";
     }
 
     /// <summary><see cref="ErrorCode.MalformedData"/>の例外を作る</summary>

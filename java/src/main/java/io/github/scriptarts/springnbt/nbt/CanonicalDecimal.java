@@ -1,6 +1,8 @@
 package io.github.scriptarts.springnbt.nbt;
 
-import java.util.Locale;
+import java.math.BigDecimal;
+import java.math.MathContext;
+import java.math.RoundingMode;
 
 /**
  * 浮動小数点の正準10進表記
@@ -37,17 +39,25 @@ final class CanonicalDecimal {
 
         int target = Float.floatToRawIntBits(value);
 
+        // 0は有効数字が無いので、符号だけを見て書く
+        if (value == 0.0f) {
+            return zero(target < 0);
+        }
+
+        BigDecimal exact = new BigDecimal(value);
+
         // 有効数字を1桁ずつ増やし、読み戻したときにビットが一致する最短の表記を探す
         for (int precision = 1; precision <= 9; precision++) {
-            String candidate = String.format(Locale.ROOT, "%." + (precision - 1) + "e", value);
+            BigDecimal candidate = exact.round(new MathContext(precision, RoundingMode.HALF_EVEN));
 
-            if (Float.floatToRawIntBits(Float.parseFloat(candidate)) == target) {
+            // binary32の範囲を超える候補は無限大になるので、次の桁へ進む
+            if (Float.floatToRawIntBits(Float.parseFloat(candidate.toString())) == target) {
                 return format(candidate);
             }
         }
 
         // 9桁あればbinary32は必ず往復するので、ここへは来ない
-        return format(String.format(Locale.ROOT, "%.8e", value));
+        return format(exact.round(new MathContext(9, RoundingMode.HALF_EVEN)));
     }
 
     /** binary64を正準10進表記へ変換する */
@@ -66,57 +76,43 @@ final class CanonicalDecimal {
 
         long target = Double.doubleToRawLongBits(value);
 
+        // 0は有効数字が無いので、符号だけを見て書く
+        if (value == 0.0) {
+            return zero(target < 0);
+        }
+
+        BigDecimal exact = new BigDecimal(value);
+
         // 有効数字を1桁ずつ増やし、読み戻したときにビットが一致する最短の表記を探す
         for (int precision = 1; precision <= 17; precision++) {
-            String candidate = String.format(Locale.ROOT, "%." + (precision - 1) + "e", value);
+            BigDecimal candidate = exact.round(new MathContext(precision, RoundingMode.HALF_EVEN));
 
-            if (Double.doubleToRawLongBits(Double.parseDouble(candidate)) == target) {
+            if (Double.doubleToRawLongBits(Double.parseDouble(candidate.toString())) == target) {
                 return format(candidate);
             }
         }
 
         // 17桁あればbinary64は必ず往復するので、ここへは来ない
-        return format(String.format(Locale.ROOT, "%.16e", value));
+        return format(exact.round(new MathContext(17, RoundingMode.HALF_EVEN)));
     }
 
-    /** 指数表記の文字列（例{@code "7.5e-01"}）から、仕様が定める正準表記を組み立てる */
-    private static String format(String exponential) {
-        boolean negative = false;
-        int index = 0;
-
-        // 先頭の符号を取り除き、数字の並びだけを読めるようにする
-        if (exponential.charAt(0) == '-' || exponential.charAt(0) == '+') {
-            negative = exponential.charAt(0) == '-';
-            index = 1;
+    private static String zero(boolean negative) {
+        if (negative) {
+            return "-0.0";
         }
 
-        StringBuilder digitsBuilder = new StringBuilder();
-
-        // 仮数部の数字だけを集める
-        while (index < exponential.length()
-                && exponential.charAt(index) != 'e' && exponential.charAt(index) != 'E') {
-            char c = exponential.charAt(index);
-
-            if (c >= '0' && c <= '9') {
-                digitsBuilder.append(c);
-            }
-
-            index += 1;
-        }
-
-        int exponent = Integer.parseInt(stripPlus(exponential.substring(index + 1)));
-        String digits = trimTrailingZeros(digitsBuilder.toString());
-
-        return compose(negative, digits, exponent);
+        return "0.0";
     }
 
-    /** {@code Integer.parseInt}は先頭の"+"を受け付けるが、環境差を避けるため明示的に外す */
-    private static String stripPlus(String text) {
-        if (text.startsWith("+")) {
-            return text.substring(1);
-        }
+    /** 0でない値を有効数字へ丸めた結果から、仕様が定める正準表記を組み立てる */
+    private static String format(BigDecimal rounded) {
+        String unscaled = rounded.unscaledValue().abs().toString();
 
-        return text;
+        // 先頭の数字の位が10進指数になる
+        int exponent = unscaled.length() - 1 - rounded.scale();
+        String digits = trimTrailingZeros(unscaled);
+
+        return compose(rounded.signum() < 0, digits, exponent);
     }
 
     /**

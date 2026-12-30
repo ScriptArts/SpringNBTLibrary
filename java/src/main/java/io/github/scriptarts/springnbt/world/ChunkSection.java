@@ -121,7 +121,7 @@ public final class ChunkSection {
 
         // 光源専用のセクションはblock_statesを持たない
         if (blockStatesTag != null) {
-            section.blockStates = PalettedContainer.fromNbt(
+            section.blockStates = PalettedContainer.fromChunkNbt(
                     blockStatesTag, Chunk.BLOCKS_PER_SECTION, 4, options.lenientBitStorage());
             section.containerKeys.put("block_states", new ArrayList<>(blockStatesTag.keys()));
         }
@@ -130,7 +130,7 @@ public final class ChunkSection {
 
         // 光源だけを持つセクションにはバイオームが無い
         if (biomesTag != null) {
-            section.biomes = PalettedContainer.fromNbt(
+            section.biomes = PalettedContainer.fromChunkNbt(
                     biomesTag, biomeCount, 1, options.lenientBitStorage());
             section.containerKeys.put("biomes", new ArrayList<>(biomesTag.keys()));
         }
@@ -186,10 +186,16 @@ public final class ChunkSection {
     /**
      * NBTへ書き戻す
      * 解釈していないキーはそのまま残る
+     * 戻り値は元のNBTと何も共有しない複製
      *
      * @return NBT
      */
     public NbtCompound toNbt() {
+        return (NbtCompound) buildNbt().copy();
+    }
+
+    /** 解釈した部分を元のNBTへ書き戻し、そのNBTを返す */
+    NbtCompound buildNbt() {
         // 1.17までの形式は、セクションの直下のPaletteとBlockStatesへ書き戻す
         if (blockStates != null && blockStorage == ChunkFormat.BlockStorage.SECTION_PALETTE) {
             PalettedContainer.Parts parts = blockStates.toParts();
@@ -209,13 +215,13 @@ public final class ChunkSection {
         // 解釈したコンテナだけを書き戻す
         // 持たないキーは元のまま残す
         if (blockStates != null) {
-            writeContainer(raw, "block_states", blockStates.toNbt(), containerKeys.get("block_states"));
+            writeContainer(raw, "block_states", blockStates.toNbtShared(), containerKeys.get("block_states"));
         }
 
         // 解釈したコンテナだけを書き戻す
         // 持たないキーは元のまま残す
         if (biomes != null) {
-            writeContainer(raw, "biomes", biomes.toNbt(), containerKeys.get("biomes"));
+            writeContainer(raw, "biomes", biomes.toNbtShared(), containerKeys.get("biomes"));
         }
 
         return raw;
@@ -288,6 +294,29 @@ public final class ChunkSection {
 
         if (biomes != null) {
             biomes.compact();
+        }
+    }
+
+    /** 持っているコンテナのどれかが書き換えられたか */
+    boolean isModified() {
+        // ブロックのコンテナの印を見る
+        if (blockStates != null && blockStates.isModified()) {
+            return true;
+        }
+
+        return biomes != null && biomes.isModified();
+    }
+
+    /** コンテナの変更の印を下ろす */
+    void clearModified() {
+        // 持っているコンテナだけが印を持つ
+        if (blockStates != null) {
+            blockStates.clearModified();
+        }
+
+        // 持っているコンテナだけが印を持つ
+        if (biomes != null) {
+            biomes.clearModified();
         }
     }
 }

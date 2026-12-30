@@ -31,9 +31,16 @@ public final class Mutf8 {
      * @param offset 開始位置
      * @param length 長さ
      * @return 復号した文字列
-     * @throws SpringNbtException バイト列がMUTF-8として不正な場合
+     * @throws SpringNbtException 開始位置と長さの指す範囲がバイト列に収まらない場合（INVALID_ARGUMENT）、
+     * バイト列がMUTF-8として不正な場合
      */
     public static String decode(byte[] data, int offset, int length) {
+        // 足すと桁あふれする値があるので、全体の長さから引いて比べる
+        if (offset < 0 || length < 0 || offset > data.length - length) {
+            throw SpringNbtException.invalidArgument("範囲がバイト列に収まらない: 開始位置" + offset
+                    + "、長さ" + length + "、バイト列" + data.length + "バイト");
+        }
+
         StringBuilder builder = new StringBuilder(length);
         int index = offset;
         int end = offset + length;

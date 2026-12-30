@@ -11,6 +11,8 @@
 import { TARGET_DATA_VERSION } from "../index.js";
 import { SpringNbtError } from "../errors.js";
 import { NbtCompound, NbtString, NbtTag, TagType, tagTypeAsString } from "../nbt/index.js";
+import { MAX_BYTE_LENGTH, byteLength } from "../nbt/mutf8.js";
+import { trimWhitespace } from "../nbt/whitespace.js";
 import { OLDEST_FORMAT_DATA_VERSION, PALETTE_ID_FORMAT_DATA_VERSION } from "./chunkFormat.js";
 
 /**
@@ -71,10 +73,7 @@ export class BlockState {
     const bracket = text.indexOf("[");
 
     if (bracket < 0) {
-      if (text.length === 0) {
-        throw SpringNbtError.invalidArgument("ブロック名が空");
-      }
-
+      checkName(text);
       return new BlockState(text);
     }
 
@@ -82,6 +81,8 @@ export class BlockState {
       throw SpringNbtError.invalidArgument(`角括弧が閉じられていない: ${text}`);
     }
 
+    const name = text.slice(0, bracket);
+    checkName(name);
     const body = text.slice(bracket + 1, -1);
     const entries: Array<[string, string]> = [];
     const seen = new Set<string>();
@@ -95,7 +96,7 @@ export class BlockState {
           throw SpringNbtError.invalidArgument(`プロパティに '=' が無い: ${pair}`);
         }
 
-        const key = pair.slice(0, equals).trim();
+        const key = trimWhitespace(pair.slice(0, equals));
 
         if (key.length === 0) {
           throw SpringNbtError.invalidArgument(`プロパティ名が空: ${pair}`);
@@ -107,11 +108,11 @@ export class BlockState {
         }
 
         seen.add(key);
-        entries.push([key, pair.slice(equals + 1).trim()]);
+        entries.push([key, trimWhitespace(pair.slice(equals + 1))]);
       }
     }
 
-    return new BlockState(text.slice(0, bracket), entries);
+    return new BlockState(name, entries);
   }
 
   /**
@@ -155,6 +156,8 @@ export class BlockState {
    *
    * `TARGET_DATA_VERSION`の形式で書く
    * DataVersionを指定するときは`toNbtForDataVersion`を使う
+   *
+   * @throws SpringNbtError ブロックかプロパティの名前、またはプロパティの値が、MUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）
    */
   toNbt(): NbtTag {
     return this.toNbtForDataVersion(TARGET_DATA_VERSION);
@@ -168,10 +171,12 @@ export class BlockState {
    * いずれもMinecraftと同じ振る舞い
    *
    * @param dataVersion 書き込み先のチャンクのDataVersion（1519以上）
-   * @throws SpringNbtError `dataVersion`が1519未満の場合（INVALID_ARGUMENT）
+   * @throws SpringNbtError `dataVersion`が1519未満の場合と、
+   * ブロックかプロパティの名前、またはプロパティの値が、MUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）
    */
   toNbtForDataVersion(dataVersion: number): NbtTag {
     checkDataVersion(dataVersion);
+    checkPropertyNames(this);
 
     // 26.3より前は、Name / Propertiesの形式で書く
     if (dataVersion < PALETTE_ID_FORMAT_DATA_VERSION) {
@@ -278,6 +283,23 @@ export class BlockState {
 }
 
 /**
+ * プロパティの名前がNBTに書ける長さであることを確かめる
+ * ブロックの名前とプロパティの値は、文字列のタグを作るときに確かめる
+ *
+ * @internal
+ * @throws SpringNbtError MUTF-8で65535バイトを超える名前がある場合（INVALID_ARGUMENT）
+ */
+export function checkPropertyNames(state: BlockState): void {
+  // 長い名前のままNBTにすると、そのNBTを書き出せなくなる
+  for (const key of state.properties.keys()) {
+    // 長さはMUTF-8のバイト数で数える
+    if (byteLength(key) > MAX_BYTE_LENGTH) {
+      throw SpringNbtError.invalidArgument(`プロパティの名前が長すぎる: MUTF-8で${MAX_BYTE_LENGTH}バイトを超える`);
+    }
+  }
+}
+
+/**
  * 異種リストの包みを外す
  * 包みでなければそのまま返す
  *
@@ -290,6 +312,15 @@ function unwrapListElement(tag: NbtTag): NbtTag {
   }
 
   return tag;
+}
+
+/** 解析する文字列のブロック名で、名前空間とパスのどちらも空でないことを確かめる */
+function checkName(name: string): void {
+  const colon = name.indexOf(":");
+
+  if (name.length === 0 || colon === 0 || colon === name.length - 1) {
+    throw SpringNbtError.invalidArgument(`ブロック名が不正: '${name}'`);
+  }
 }
 
 /** 名前空間が省略されていたら`minecraft:`を補う */

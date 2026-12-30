@@ -25,8 +25,14 @@ public sealed class PalettedContainer
     private readonly bool alwaysHasData;
     private BitStorage? storage;
 
+    /// <summary>記憶域の配列をNBTなどと共有しているか
+    /// 共有している間は、書き換える前に複製する</summary>
+    private bool sharesData;
+
     private PalettedContainer(int entryCount, int minBits, bool spanning, bool alwaysHasData)
     {
+        BitStorage.CheckBits(minBits);
+        BitStorage.CheckEntryCount(entryCount);
         EntryCount = entryCount;
         MinBits = minBits;
         this.spanning = spanning;
@@ -41,8 +47,15 @@ public sealed class PalettedContainer
     /// ブロックなら4、バイオームなら1</summary>
     public int MinBits { get; }
 
+    /// <summary><c>Set</c> / <c>Fill</c> / <c>Compact</c>で中身が変わったか</summary>
+    internal bool IsModified { get; private set; }
+
+    /// <summary>変更の印を下ろす</summary>
+    internal void ClearModified() => IsModified = false;
+
     /// <summary>パレット
-    /// 読み取り専用</summary>
+    /// 読み取り専用
+    /// 要素はコンテナが持つタグそのものなので、書き換えないこと</summary>
     public IReadOnlyList<NbtTag> Palette => palette;
 
     /// <summary>現在のビット幅
@@ -62,25 +75,56 @@ public sealed class PalettedContainer
 
     /// <summary>
     /// 単一の値で埋めたコンテナを作る
+    /// 値は複製して持つ
     /// </summary>
+    /// <exception cref="SpringNbtException">
+    /// <paramref name="minBits"/>が1〜31の外の場合と、<paramref name="entryCount"/>が負の場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// </exception>
     public static PalettedContainer Filled(NbtTag value, int entryCount, int minBits)
     {
         ArgumentNullException.ThrowIfNull(value);
         PalettedContainer result = new PalettedContainer(entryCount, minBits, false, false);
-        result.palette.Add(value);
+        result.palette.Add(value.Copy());
         return result;
     }
 
     /// <summary>
     /// NBTから読み込む
+    /// パレットの要素とdataの配列は複製して持つので、渡したNBTとは何も共有しない
     /// </summary>
     /// <exception cref="SpringNbtException">
-    /// パレットが空、dataの長さが合わない、添字がパレット範囲外のいずれか
+    /// <paramref name="minBits"/>が1〜31の外の場合、<paramref name="entryCount"/>が負の場合、
+    /// メモリを確保できない場合（<see cref="ErrorCode.InvalidArgument"/>）、
+    /// パレットが空、dataの長さが合わない、添字がパレット範囲外のいずれか（<see cref="ErrorCode.MalformedData"/>）
     /// </exception>
     public static PalettedContainer FromNbt(
         NbtCompound nbt, int entryCount, int minBits, bool lenientBitStorage = false)
     {
+        PalettedContainer result = FromChunkNbt(nbt, entryCount, minBits, lenientBitStorage);
+
+        // 渡されたNBTの配列やパレットの要素を後から書き換えられても変わらないよう、複製して持つ
+        result.OwnData();
+
+        // パレットの要素を1つずつ複製に置き換える
+        for (int index = 0; index < result.palette.Count; index++)
+        {
+            result.palette[index] = result.palette[index].Copy();
+        }
+
+        return result;
+    }
+
+    /// <summary>
+    /// チャンクの読み込みで使う<see cref="FromNbt"/>
+    /// 読み込みを速くするため、パレットの要素はチャンクのNBTと共有し、dataの配列も書き換えるまで共有する
+    /// </summary>
+    internal static PalettedContainer FromChunkNbt(
+        NbtCompound nbt, int entryCount, int minBits, bool lenientBitStorage)
+    {
         ArgumentNullException.ThrowIfNull(nbt);
+        // 引数の誤りは、NBTの中身より先に知らせる
+        BitStorage.CheckBits(minBits);
+        BitStorage.CheckEntryCount(entryCount);
         NbtList? paletteTag = nbt.OptList("palette");
 
         if (paletteTag is null || paletteTag.Count == 0)
@@ -147,7 +191,17 @@ public sealed class PalettedContainer
         }
 
         int bits = Math.Max(minBits, CeilLog2(result.palette.Count));
-        result.storage = BitStorage.FromLongs(data, bits, entryCount, lenientBitStorage, spanning);
+
+        // 寛容モードで長さが合わなければ、幅を逆算して本来の幅へ詰め直す
+        if (lenientBitStorage && data.Length != BitStorage.LongCount(bits, entryCount, spanning))
+        {
+            result.storage = RecoverStorage(data, bits, entryCount, spanning, result.palette.Count);
+            return result;
+        }
+
+        // 渡された配列は、書き換える前に複製する
+        result.storage = BitStorage.FromLongs(data, bits, entryCount, false, spanning);
+        result.sharesData = true;
 
         // 取り出した添字がパレットの範囲に収まっているか確かめる
         // エラーを出さずに0番目で代替すると、おかしくなったデータをそうと分からない形で書き戻してしまう
@@ -166,6 +220,49 @@ public sealed class PalettedContainer
     }
 
     /// <summary>
+    /// 長さの合わないdataを読み、本来の幅へ詰め直した記憶域を返す
+    /// </summary>
+    /// <remarks>
+    /// 長さに合う幅のうち、パレットの長さを表せて、すべての添字がパレットに収まるものを探す
+    /// そのような幅が2つ以上あっても、どれで読んでも中身が同じなら読む
+    /// </remarks>
+    /// <exception cref="SpringNbtException">
+    /// そのような幅が無いか、幅によって中身が変わる場合（<see cref="ErrorCode.MalformedData"/>）
+    /// </exception>
+    private static BitStorage RecoverStorage(
+        long[] data, int bits, int entryCount, bool spanning, int paletteLength)
+    {
+        List<BitStorage> found = new List<BitStorage>();
+
+        // 長さに合う幅を順に試す
+        foreach (int candidate in BitStorage.WidthsForLength(data.Length, entryCount, spanning))
+        {
+            // パレットの添字を表しきれない幅は対象外
+            if ((1L << candidate) < paletteLength)
+            {
+                continue;
+            }
+
+            BitStorage storage = BitStorage.FromLongs(data, candidate, entryCount, false, spanning);
+
+            // すべての添字がパレットに収まる幅だけを残す
+            if (Enumerable.Range(0, entryCount).All(index => storage.Get(index) < paletteLength))
+            {
+                found.Add(storage);
+            }
+        }
+
+        // 幅によって中身が変わると値を取り違えうるので、読まない
+        if (found.Count == 0 || !BitStorage.HaveSameContent(found))
+        {
+            throw SpringNbtException.Malformed(
+                $"dataの長さ{data.Length}に合うビット幅が無いか、幅によって中身が変わる（候補{found.Count}個、パレット{paletteLength}要素）");
+        }
+
+        return found[0].Resize(bits);
+    }
+
+    /// <summary>
     /// パレットとdataに分けて返す
     /// パレットの要素は異種リストの包みを掛けないまま返す
     /// dataは、パレットが1要素なら（<c>alwaysHasData</c>でない限り）null
@@ -177,6 +274,8 @@ public sealed class PalettedContainer
         // パレットが2要素以上なら、記憶域をそのまま返す
         if (storage is not null && palette.Count > 1)
         {
+            // 配列を渡すので、次に書き換える前に複製する
+            sharesData = true;
             return (entries, storage.ToLongs());
         }
 
@@ -192,19 +291,44 @@ public sealed class PalettedContainer
     }
 
     /// <summary>NBTへ変換する</summary>
-    public NbtCompound ToNbt()
+    /// <remarks>パレットの要素とdataの配列は複製して返すので、コンテナとは何も共有しない</remarks>
+    public NbtCompound ToNbt() => BuildNbt(true);
+
+    /// <summary>パレットの要素とdataの配列を複製せずにNBTへ変換する
+    /// チャンクの書き戻しで使う</summary>
+    internal NbtCompound ToNbtShared() => BuildNbt(false);
+
+    private NbtCompound BuildNbt(bool detached)
     {
         NbtCompound result = new NbtCompound();
 
         // パレットの要素は読んだときのまま書き出す
         // 型が混ざっていれば、Minecraftと同じく包んでCompoundのリストにする
         NbtList paletteTag = PaletteToList(palette);
+        // 呼び出し側へ返すときは、要素を共有しない
+        if (detached)
+        {
+            paletteTag = (NbtList)paletteTag.Copy();
+        }
 
         // パレットが1要素ならdataは書かない
         // Minecraftと同じ振る舞い
         if (storage is not null && palette.Count > 1)
         {
-            result.Set("data", new NbtLongArray(storage.ToLongs()));
+            long[] data = storage.ToLongs();
+
+            // 呼び出し側へ返すときは、記憶域の配列を共有しない
+            // 複製せずに渡すときは、次に書き換える前に複製する
+            if (detached)
+            {
+                data = (long[])data.Clone();
+            }
+            else
+            {
+                sharesData = true;
+            }
+
+            result.Set("data", new NbtLongArray(data));
         }
 
         result.Set("palette", paletteTag);
@@ -277,6 +401,7 @@ public sealed class PalettedContainer
     }
 
     /// <summary>添字の値を取り出す</summary>
+    /// <remarks>返すタグはコンテナが持つものそのものなので、書き換えないこと</remarks>
     public NbtTag Get(int index)
     {
         if (index < 0 || index >= EntryCount)
@@ -294,17 +419,44 @@ public sealed class PalettedContainer
     }
 
     /// <summary>添字の値を書き換える
-    /// パレットに無ければ追加する</summary>
+    /// パレットに無ければ、複製して追加する</summary>
+    /// <exception cref="SpringNbtException">
+    /// 添字が範囲外の場合と、記憶域のメモリを確保できない場合（<see cref="ErrorCode.InvalidArgument"/>）
+    /// </exception>
     public void Set(int index, NbtTag value)
     {
         ArgumentNullException.ThrowIfNull(value);
+        Put(index, value, copy: true);
+    }
 
+    /// <summary>ほかで使わないタグか、パレットの要素を渡す<see cref="Set"/>
+    /// 追加するときも複製しない</summary>
+    internal void SetOwned(int index, NbtTag value) => Put(index, value, copy: false);
+
+    private void Put(int index, NbtTag value, bool copy)
+    {
         if (index < 0 || index >= EntryCount)
         {
             throw SpringNbtException.InvalidArgument($"添字が範囲外: {index} (0..{EntryCount - 1})");
         }
 
-        int paletteIndex = IndexOfOrAdd(value);
+        int paletteLength = palette.Count;
+        int paletteIndex = IndexOf(value);
+
+        // パレットに無い値は末尾へ追加する
+        if (paletteIndex < 0)
+        {
+            NbtTag added = value;
+
+            // 呼び出し側が持つタグは、あとで書き換えられても変わらないよう複製する
+            if (copy)
+            {
+                added = value.Copy();
+            }
+
+            palette.Add(added);
+            paletteIndex = paletteLength;
+        }
 
         // 記憶域が無く、書き込む値も0番目なら何もしなくてよい
         if (storage is null && paletteIndex == 0)
@@ -312,17 +464,57 @@ public sealed class PalettedContainer
             return;
         }
 
-        EnsureStorage();
+        try
+        {
+            EnsureStorage();
+
+            // 指す添字が変わらなければ、中身は変わらない
+            if (storage!.Get(index) == paletteIndex)
+            {
+                return;
+            }
+
+            OwnData();
+        }
+        catch (SpringNbtException)
+        {
+            // 記憶域を用意できなければ、足した要素を取り除いて元のまま残す
+            palette.RemoveRange(paletteLength, palette.Count - paletteLength);
+            throw;
+        }
+
         storage!.Set(index, paletteIndex);
+        IsModified = true;
     }
 
     /// <summary>全エントリを1つの値で埋める
-    /// パレットもその1要素だけにする</summary>
+    /// パレットもその1要素だけにする
+    /// パレットに無い値は複製して持つ</summary>
     public void Fill(NbtTag value)
     {
         ArgumentNullException.ThrowIfNull(value);
+
+        // パレットがその値1つだけなら、中身は変わらない
+        if (palette.Count != 1 || !palette[0].Equals(value))
+        {
+            IsModified = true;
+        }
+
+        int found = IndexOf(value);
+        NbtTag kept;
+
+        // パレットにある値はその要素を使い、無ければ複製する
+        if (found >= 0)
+        {
+            kept = palette[found];
+        }
+        else
+        {
+            kept = value.Copy();
+        }
+
         palette.Clear();
-        palette.Add(value);
+        palette.Add(kept);
         storage = null;
     }
 
@@ -380,6 +572,7 @@ public sealed class PalettedContainer
 
         palette.Clear();
         palette.AddRange(compacted);
+        IsModified = true;
 
         if (compacted.Count == 1)
         {
@@ -389,12 +582,13 @@ public sealed class PalettedContainer
         else
         {
             storage = rebuilt;
+            sharesData = false;
         }
     }
 
     /// <summary>パレット内の位置を返す
-    /// 無ければ末尾へ追加する</summary>
-    private int IndexOfOrAdd(NbtTag value)
+    /// 無ければ-1</summary>
+    private int IndexOf(NbtTag value)
     {
         // パレットは高々4096要素なので線形探索で足りる
         for (int index = 0; index < palette.Count; index++)
@@ -405,8 +599,18 @@ public sealed class PalettedContainer
             }
         }
 
-        palette.Add(value);
-        return palette.Count - 1;
+        return -1;
+    }
+
+    /// <summary>記憶域の配列をほかと共有していれば複製する</summary>
+    private void OwnData()
+    {
+        // 共有している配列は書き換えない
+        if (sharesData && storage is not null)
+        {
+            storage = storage.Copy();
+            sharesData = false;
+        }
     }
 
     /// <summary>現在のパレット長に合うビット幅の記憶域を用意する</summary>
@@ -418,6 +622,7 @@ public sealed class PalettedContainer
         {
             // これまで単一値だったので、全エントリが0番目のまま始まる
             storage = BitStorage.Create(required, EntryCount, spanning);
+            sharesData = false;
             return;
         }
 
@@ -428,6 +633,7 @@ public sealed class PalettedContainer
 
         // パレットが増えてビット幅が足りなくなったら、全体を詰め直す
         storage = storage.Resize(required);
+        sharesData = false;
     }
 
     /// <summary><paramref name="count"/>個の値を表すのに必要な最小ビット数
@@ -437,7 +643,8 @@ public sealed class PalettedContainer
         int bits = 0;
 
         // 1を超える分だけシフトして数える
-        while ((1 << bits) < count)
+        // intでシフトすると2の30乗を超える個数で値が巡るので、longで比べる
+        while ((1L << bits) < count)
         {
             bits += 1;
         }

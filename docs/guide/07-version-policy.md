@@ -141,7 +141,7 @@ chunk.ToNbt(options);   // 読んだNBTのまま、1343で書き出される
 | `GetBiome` / `SetBiome` | 1.17まで（C1〜C3） | `GetBiomeId` / `SetBiomeId`（[05](05-blocks-and-biomes.md#117までのバイオームid)） |
 | `GetBiomeId` / `SetBiomeId` | 1.18以降（C4〜C6） | `GetBiome` / `SetBiome` |
 | `InvalidateLighting` | `isLightOn`を持たない1.17までのチャンク | 無い |
-| `LevelData.SpawnDimension` | 1.21.xまでの`level.dat`（L1） | 無い |
+| `LevelData.SpawnDimension` | `Data.spawn`を持たない1.21.8までの`level.dat` | 無い |
 
 ---
 

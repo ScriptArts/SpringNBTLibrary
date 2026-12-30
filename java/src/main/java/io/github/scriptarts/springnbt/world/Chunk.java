@@ -3,6 +3,7 @@ package io.github.scriptarts.springnbt.world;
 import io.github.scriptarts.springnbt.ErrorCode;
 import io.github.scriptarts.springnbt.SpringNbt;
 import io.github.scriptarts.springnbt.SpringNbtException;
+import io.github.scriptarts.springnbt.anvil.ChunkPos;
 import io.github.scriptarts.springnbt.nbt.NbtByte;
 import io.github.scriptarts.springnbt.nbt.NbtCompound;
 import io.github.scriptarts.springnbt.nbt.NbtInt;
@@ -77,6 +78,18 @@ public final class Chunk {
      * 読み込みのオプションで指定していればその値、指定が無ければチャンク自身のDataVersion
      */
     private int formatDataVersion;
+
+    /**
+     * 次元がこのチャンクを読んだ位置
+     * 次元を通さずに作ったチャンクはnull
+     */
+    private ChunkPos readPosition;
+
+    /**
+     * 次元が読んだときのxPosとzPos
+     * 読んだあとに書き換えられたかを調べるのに使う
+     */
+    private ChunkPos readCoordinates;
 
     private Chunk(NbtCompound root) {
         this.root = root;
@@ -278,10 +291,52 @@ public final class Chunk {
         return status;
     }
 
+    /** 次元がこのチャンクを読んだ位置 */
+    ChunkPos readPosition() {
+        return readPosition;
+    }
+
+    /** 次元が読んだ位置を覚える */
+    void markRead(ChunkPos position) {
+        readPosition = position;
+        readCoordinates = storedCoordinates();
+    }
+
+    /**
+     * 次元がこのチャンクを書き戻す位置
+     * 読んだあとにxPosとzPosを書き換えていないチャンクは読んだ位置、ほかはxPosとzPosの位置
+     */
+    ChunkPos saveTarget() {
+        // xPosやzPosが位置と食い違うチャンクで、ほかのチャンクを上書きしないようにする
+        if (readPosition != null && Objects.equals(storedCoordinates(), readCoordinates)) {
+            return readPosition;
+        }
+
+        return new ChunkPos(x(), z());
+    }
+
+    /** xPosとzPos、どちらかが無いかIntでなければnull */
+    private ChunkPos storedCoordinates() {
+        NbtCompound body = root;
+
+        // 1.17までの形式は、本体がLevelの中にある
+        if (root.opt("Level") instanceof NbtCompound level) {
+            body = level;
+        }
+
+        // 型の違う値は読み込みを失敗させないように無いものとする
+        if (body.opt("xPos") instanceof NbtInt x && body.opt("zPos") instanceof NbtInt z) {
+            return new ChunkPos(x.value(), z.value());
+        }
+
+        return null;
+    }
+
     /**
      * このチャンクに変更が加わったか
      *
      * <p>ブロックやバイオームを書き換えると立つ
+     * セクションのコンテナを直接書き換えた場合も立つ
      * {@link Dimension#flush()}はこれが立っているチャンクだけを書き戻す
      *
      * <p>{@link #raw()}を直接いじった場合は立たないので、自分で{@link #setIsModified(boolean)}を呼ぶこと
@@ -289,7 +344,8 @@ public final class Chunk {
      * @return 変更があればtrue
      */
     public boolean isModified() {
-        return modified;
+        // コンテナを直接書き換えた場合は、コンテナの側に印がある
+        return modified || sections.values().stream().anyMatch(ChunkSection::isModified);
     }
 
     /**
@@ -299,6 +355,11 @@ public final class Chunk {
      */
     public void setIsModified(boolean value) {
         modified = value;
+
+        // 下ろすときは、コンテナの印もあわせて下ろす
+        if (!value) {
+            sections.values().forEach(ChunkSection::clearModified);
+        }
     }
 
     /**
@@ -470,6 +531,7 @@ public final class Chunk {
     /**
      * NBTへ書き戻す
      * 全セクションを読んだときの世代の形式で、読んだときの並びのまま書き戻し、他のキーはそのまま残す
+     * 戻り値は元のNBTと何も共有しない複製
      *
      * @param options 書き込みオプション
      * nullなら既定値
@@ -477,6 +539,14 @@ public final class Chunk {
      * @throws SpringNbtException DataVersionが扱える形式より古く、かつ書き戻しが許可されていない場合
      */
     public NbtCompound toNbt(ChunkWriteOptions options) {
+        return (NbtCompound) buildNbt(options).copy();
+    }
+
+    /**
+     * セクションを元のNBTへ書き戻し、そのNBTを返す
+     * 次元の書き戻しは、複製を作らずにこれを使う
+     */
+    NbtCompound buildNbt(ChunkWriteOptions options) {
         ChunkWriteOptions effective;
         if (options == null) {
             effective = ChunkWriteOptions.defaults();
@@ -508,7 +578,7 @@ public final class Chunk {
 
         // 読んだときの並びで書き出す
         for (int sectionY : readOrder) {
-            sectionList.add(sections.get(sectionY).toNbt());
+            sectionList.add(sections.get(sectionY).buildNbt());
         }
 
         body().set(format.sectionsKey(), sectionList);
@@ -647,7 +717,8 @@ public final class Chunk {
      * @param y     絶対Y座標
      * @param z     チャンク内相対Z座標 (0..15)
      * @param state ブロック
-     * @throws SpringNbtException 対象のセクションが無い、またはblock_statesを持たない場合
+     * @throws SpringNbtException 対象のセクションが無い、またはblock_statesを持たない場合と、
+     * ブロックやプロパティの名前、値がMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）
      */
     public void setBlock(int x, int y, int z, String state) {
         Objects.requireNonNull(state, "state");
@@ -657,8 +728,9 @@ public final class Chunk {
     /**
      * ブロックを設定する
      *
-     * <p>置き換えによって不整合になる付随データ（{@code block_entities} /
+     * <p>別の種類のブロックへ置き換えると不整合になる付随データ（{@code block_entities} /
      * {@code block_ticks} / {@code fluid_ticks}のうち、その座標を指すもの）は同時に取り除く
+     * 同じ種類でプロパティだけを変えた場合は残す
      * 1.17までの形式では、{@code Level}の中の{@code TileEntities} / {@code TileTicks} / {@code LiquidTicks}から取り除く
      * 残すとブロックと中身が食い違い、Minecraft側で予期しない挙動になるため
      *
@@ -668,7 +740,8 @@ public final class Chunk {
      * @param y     絶対Y座標
      * @param z     チャンク内相対Z座標 (0..15)
      * @param state ブロック
-     * @throws SpringNbtException 対象のセクションが無い、またはblock_statesを持たない場合、
+     * @throws SpringNbtException 対象のセクションが無い、またはblock_statesを持たない場合と、
+     * 名前、プロパティ名、値のどれかがMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）、
      * 元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）
      */
     public void setBlock(int x, int y, int z, BlockState state) {
@@ -692,11 +765,29 @@ public final class Chunk {
             return;
         }
 
+        // 同じ種類のブロックなら、中身やティックの予約はそのまま有効
+        List<BlockData> removals = List.of();
+
+        // 途中で失敗してチャンクが半端に変わらないよう、取り除く要素はブロックを置く前に調べる
+        if (current == null || !current.name().equals(state.name())) {
+            removals = findBlockData(chunkFormat, x, y, z);
+        }
+
         // 書き戻すときに読んだときと同じ形式になるよう、世代ごとに決めたDataVersionで読み書きする
         NbtTag entry = paletteEntryFor(section.blockStates(), state, chunkFormat.paletteDataVersion());
-        section.blockStates().set(blockIndex(x, y, z), entry);
-        removeBlockData(chunkFormat, x, y, z);
+        // entryは、パレットにある要素か、ここで作ったばかりのタグなので、複製しない
+        section.blockStates().setOwned(blockIndex(x, y, z), entry);
+
+        // 後ろの位置から並んでいるので、削除しても残りの位置はずれない
+        for (BlockData removal : removals) {
+            removal.list().removeAt(removal.position());
+        }
+
         modified = true;
+    }
+
+    /** 取り除く付随データの、リストと位置 */
+    private record BlockData(NbtList list, int position) {
     }
 
     /**
@@ -718,15 +809,17 @@ public final class Chunk {
     }
 
     /**
-     * その座標を指す付随データを取り除く
+     * その座標を指す付随データの、リストと位置の組を返す
      *
      * <p>{@code block_entities} / {@code block_ticks} / {@code fluid_ticks}の要素は
      * いずれも{@code x} {@code y} {@code z}を<b>絶対座標</b>で持つ
      * 1.17までの形式の{@code TileEntities} / {@code TileTicks} / {@code LiquidTicks}も同じ
      */
-    private void removeBlockData(ChunkFormat chunkFormat, int x, int y, int z) {
-        int absoluteX = (x() * 16) + x;
-        int absoluteZ = (z() * 16) + z;
+    private List<BlockData> findBlockData(ChunkFormat chunkFormat, int x, int y, int z) {
+        List<BlockData> found = new ArrayList<>();
+        // xPosとzPosはデータの値なので、16倍しても桁あふれしないlongで計算する
+        long absoluteX = (x() * 16L) + x;
+        long absoluteZ = (z() * 16L) + z;
         NbtCompound body = body();
 
         // 3つのリストは形が同じなので、まとめて同じ処理をかける
@@ -737,31 +830,28 @@ public final class Chunk {
                 continue;
             }
 
-            // 後ろから削ると、削除しても残りの添字がずれない
+            // 後ろから順に集める
             for (int position = list.size() - 1; position >= 0; position--) {
                 NbtTag element = list.get(position);
 
-                // 座標を持つ要素のうち、指定の位置を指すものだけを取り除く
+                // 座標を持つ要素のうち、指定の位置を指すものだけが対象
                 if (element instanceof NbtCompound entry
                         && matchesPosition(entry, absoluteX, y, absoluteZ)) {
-                    list.removeAt(position);
+                    found.add(new BlockData(list, position));
                 }
             }
         }
+
+        return found;
     }
 
     /** 付随データの要素が、指定の絶対座標を指しているか */
-    private static boolean matchesPosition(NbtCompound entry, int x, int y, int z) {
-        Integer entryX = entry.optInt("x");
-        Integer entryY = entry.optInt("y");
-        Integer entryZ = entry.optInt("z");
-
-        // 座標を持たない要素は、対象かどうか判断できないので触らない
-        if (entryX == null || entryY == null || entryZ == null) {
-            return false;
-        }
-
-        return entryX == x && entryY == y && entryZ == z;
+    private static boolean matchesPosition(NbtCompound entry, long x, int y, long z) {
+        // 座標がそろっていないか、Intでない要素は、対象かどうか判断できないので触らない
+        return entry.opt("x") instanceof NbtInt entryX
+                && entry.opt("y") instanceof NbtInt entryY
+                && entry.opt("z") instanceof NbtInt entryZ
+                && entryX.value() == x && entryY.value() == y && entryZ.value() == z;
     }
 
     /**
@@ -804,7 +894,8 @@ public final class Chunk {
      * @param y     絶対Y座標
      * @param z     チャンク内相対Z座標 (0..15)
      * @param biome バイオームID
-     * @throws SpringNbtException 対象のセクションが無い、またはバイオームを持たない場合、
+     * @throws SpringNbtException 対象のセクションが無い、またはバイオームを持たない場合と、
+     * バイオーム名がMUTF-8で65535バイトを超える場合（INVALID_ARGUMENT）、
      * 元のNBTだけを持つチャンクの場合（UNSUPPORTED_DATA_VERSION）、
      * バイオームを数値のIDで持つ1.17までの形式の場合（UNSUPPORTED_FEATURE）
      */
@@ -821,7 +912,7 @@ public final class Chunk {
                     + "）が無いか、バイオームを持たない");
         }
 
-        section.biomes().set(namedBiomeIndex(chunkFormat, x, y, z), new NbtString(biome));
+        section.biomes().setOwned(namedBiomeIndex(chunkFormat, x, y, z), new NbtString(biome));
         modified = true;
     }
 

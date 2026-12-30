@@ -225,6 +225,43 @@ test("BlockState: 名前空間を省略すると minecraft が補われる", () 
   assert.equal(state.toString(), "minecraft:stone");
 });
 
+test("BlockState: 空の指定や空の名前はINVALID_ARGUMENT", () => {
+  const sources = [
+    "", "x[a=b,]", "x[,]", "x[a=b,,]", "x[,a=b]", "[]", "[a=b]", "minecraft:", ":x", "x:[a=b]",
+  ];
+
+  // どれも呼び出し側の文字列の誤りになる
+  for (const source of sources) {
+    assert.throws(
+      () => BlockState.parse(source),
+      (error: unknown) => error instanceof SpringNbtError && error.code === ErrorCode.InvalidArgument,
+      source,
+    );
+  }
+});
+
+test("BlockState: 空白は決まった文字だけを取り除く", () => {
+  assert.equal(BlockState.parse("x[]").toString(), "minecraft:x");
+  assert.equal(BlockState.parse("x[ a = b\u3000]").toString(), "minecraft:x[a=b]");
+  assert.equal(BlockState.parse("x[\u001Ca=\u2028b]").toString(), "minecraft:x[a=b]");
+  assert.equal(BlockState.parse("x[a=b\u00A0]").toString(), "minecraft:x[a=b\u00A0]");
+  assert.equal(BlockState.parse("x[a=\u0085b\uFEFF]").toString(), "minecraft:x[a=\u0085b\uFEFF]");
+});
+
+test("BlockState: プロパティはUTF-16の順に並ぶ", () => {
+  // U+1F600はサロゲートペアなので、UTF-16の順ではU+FFFFより前になる
+  const state = BlockState.parse("a[\uFFFF=2,\u{1F600}=1]");
+  assert.equal(state.toString(), "minecraft:a[\u{1F600}=1,\uFFFF=2]");
+
+  const current = state.toNbtForDataVersion(5023) as NbtCompound;
+  const currentProperties = current.getCompound("properties");
+  assert.deepEqual([...currentProperties.entries()].map(([key]) => key), ["\u{1F600}", "\uFFFF"]);
+
+  const old = state.toNbtForDataVersion(4903) as NbtCompound;
+  const oldProperties = old.getCompound("Properties");
+  assert.deepEqual([...oldProperties.entries()].map(([key]) => key), ["\u{1F600}", "\uFFFF"]);
+});
+
 test("BlockState: プロパティは名前の昇順に並ぶ", () => {
   const state = BlockState.parse("minecraft:oak_stairs[waterlogged=false,facing=north,half=top]");
   assert.equal(state.toString(), "minecraft:oak_stairs[facing=north,half=top,waterlogged=false]");
@@ -264,6 +301,29 @@ test("BlockState: NBT との相互変換でプロパティが保たれる", () =
 
 test("BlockState: プロパティ無しのブロックは文字列になる", () => {
   assert.ok(BlockState.parse("minecraft:air").toNbt().equals(new NbtString("minecraft:air")));
+});
+
+test("BlockState: 65535バイトを超える名前と値は、NBTにするときにINVALID_ARGUMENT", () => {
+  // MUTF-8では1文字が2バイトになる
+  const long = "\u00e9".repeat(32768);
+  const states = [
+    new BlockState(`minecraft:${long}`),
+    new BlockState(`minecraft:${long}`, [["facing", "north"]]),
+    new BlockState("minecraft:chest", [[long, "north"]]),
+    new BlockState("minecraft:chest", [["facing", long]]),
+  ];
+
+  // 26.2までと26.3以降の、どちらの形式でも書けない
+  for (const state of states) {
+    assertErrorCode(ErrorCode.InvalidArgument, () => state.toNbt());
+    assertErrorCode(ErrorCode.InvalidArgument, () => state.toNbtForDataVersion(2844));
+  }
+
+  // ちょうど65535バイトなら書ける
+  const longest = "a".repeat(65535);
+  const widest = new BlockState(`minecraft:${"a".repeat(65525)}`, [[longest, longest]]);
+  assert.ok(BlockState.fromNbt(widest.toNbt()).equals(widest));
+  assert.ok(BlockState.fromNbtForDataVersion(widest.toNbtForDataVersion(2844), 2844).equals(widest));
 });
 
 test("BlockState: 文字列のパレット要素を読める", () => {
@@ -1950,18 +2010,17 @@ test("LegacyChunk: DataVersion 1976 のバイオーム ID は高さに関係な�
   assert.equal(biomes[3 * 16 + 7], biome2D(3 * 16 + 7));
 });
 
-test("LegacyChunk: DataVersion 1976のバイオームIDは小数の座標を切り捨てた列で読み書きする", () => {
+test("LegacyChunk: DataVersion 1976のバイオームIDは小数の座標を受け付けない", () => {
   const chunk = Chunk.fromNbt(biomes2DVector());
+  const invalid = (error: unknown): boolean =>
+    error instanceof SpringNbtError && error.code === ErrorCode.InvalidArgument;
 
-  // 小数の座標は、整数に切り捨てた列を指す
-  assert.equal(chunk.getBiomeId(3.5, 0, 7.25), biome2D(7 * 16 + 3));
+  assert.throws(() => chunk.getBiomeId(3.5, 0, 7.25), invalid);
+  assert.throws(() => chunk.setBiomeId(3.5, 0, 7.25, 42), invalid);
 
-  chunk.setBiomeId(3.5, 0, 7.25, 42);
-
-  // 書き込みも切り捨てた列に入り、空振りしない
-  assert.equal(chunk.getBiomeId(3, 0, 7), 42);
-  const biomes = chunk.toNbt().getCompound("Level").getIntArray("Biomes");
-  assert.equal(biomes[7 * 16 + 3], 42);
+  // 書き込みは何も変えない
+  assert.equal(chunk.getBiomeId(3, 0, 7), biome2D(7 * 16 + 3));
+  assert.equal(chunk.isModified, false);
 });
 
 const unreadable2DBiomes: [string, NbtTag | undefined][] = [
@@ -2324,6 +2383,9 @@ test("WorldLayout: level_data_l1_getters", () => {
       assert.equal(world.level.difficulty, "normal");
       assert.equal(world.level.isHardcore, true);
       assertErrorCode(ErrorCode.UnsupportedFeature, () => world.level.spawnDimension);
+      assert.throws(() => world.level.spawnDimension, {
+        message: /Data\.spawnの無いlevel\.dat（1\.21\.8まで）には、スポーン地点の次元が無い/,
+      });
     } finally {
       world.close();
     }
@@ -2366,7 +2428,7 @@ test("WorldLayout: world_l2_unchanged", () => {
     settings.set("hardcore", new NbtByte(1));
     writeLevel(work, { DataVersion: new NbtInt(5023), spawn, difficulty_settings: settings });
 
-    mkdirSync(join(work, "dimensions", "minecraft", "overworld"), { recursive: true });
+    mkdirSync(join(work, "dimensions", "minecraft", "overworld", "region"), { recursive: true });
     mkdirSync(join(work, "dimensions", "minecraft", "the_end"), { recursive: true });
     writeDat(join(work, "players", "data", "u.dat"), { Health: new NbtInt(3) });
     writeDat(join(work, "data", "minecraft", "weather.dat"), { Value: new NbtInt(4) });

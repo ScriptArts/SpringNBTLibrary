@@ -9,9 +9,11 @@
 from __future__ import annotations
 
 import os
-from typing import List, Optional
+from typing import FrozenSet, Hashable, List, Optional, Sequence
 
-from ..errors import SpringNbtError
+from .._integers import describe
+from ..anvil._files import is_directory
+from ..errors import ErrorCode, SpringNbtError
 from ..nbt import NbtCompound
 from ._chunk_format import OLDEST_FORMAT_DATA_VERSION
 
@@ -26,6 +28,10 @@ _L1_STANDARD_DIMENSIONS = (
     ("minecraft:the_end", "DIM1"),
 )
 
+#: 次元のフォルダの中身にあたるフォルダ
+#: どれかを直接持つフォルダを次元とする
+_DIMENSION_CONTENTS = ("region", "entities", "poi", "data")
+
 #: L1の``Difficulty``の数値と名前
 _L1_DIFFICULTIES = ("peaceful", "easy", "normal", "hard")
 
@@ -38,6 +44,130 @@ def _is_l1_standard(dimension_id: str) -> bool:
             return True
 
     return False
+
+
+def _identity(path: str) -> Hashable:
+    """フォルダを綴りによらず見分けるための値
+
+    大文字と小文字を区別しないファイルシステムでは同じフォルダを違う綴りで指せるので、
+    パスの文字列ではなく、デバイスとinodeで見分ける
+    """
+    try:
+        info = os.stat(path)
+    except OSError:
+        return os.path.normcase(path)
+
+    # inodeを返さないファイルシステムでは、パスで見分ける
+    if info.st_ino == 0:
+        return os.path.normcase(path)
+
+    return (info.st_dev, info.st_ino)
+
+
+def _lineage(path: str) -> FrozenSet[Hashable]:
+    """実体のパスpathのフォルダと、その上の階層すべてを見分ける値
+
+    リンクの先がこの中にあれば、そのリンクは上の階層を指している
+    """
+    found = []
+    current = path
+
+    # ルートまで、親を順にたどる
+    while True:
+        found.append(_identity(current))
+        parent = os.path.dirname(current)
+
+        # ルートの親はルート自身
+        if parent == current:
+            return frozenset(found)
+
+        current = parent
+
+
+def _holds_dimension(directory: str) -> bool:
+    """次元の中身にあたるフォルダを直接持つか"""
+    for name in _DIMENSION_CONTENTS:
+        # 1つでもあれば次元
+        if is_directory(os.path.join(directory, name)):
+            return True
+
+    return False
+
+
+def _names(directory: str) -> List[str]:
+    """直下にあるものの名前を返す"""
+    try:
+        return os.listdir(directory)
+    except OSError as error:
+        raise SpringNbtError(ErrorCode.IO, "dimensionsを走査できない: %s" % directory) from error
+
+
+def _child_directories(directory: str) -> List[str]:
+    """直下のフォルダの名前を返す"""
+    return [name for name in _names(directory) if is_directory(os.path.join(directory, name))]
+
+
+def _walk_dimension(world_directory: str, names: Sequence[str]) -> Optional[str]:
+    """dimensions/の下をnamesの順にたどり、着いたフォルダのパスを返す
+
+    列挙でたどらないフォルダを通る場合はNoneを返す
+    """
+    current = os.path.join(world_directory, "dimensions")
+
+    # dimensionsが無ければ、たどる次元も無い
+    if not is_directory(current):
+        return None
+
+    passed = _lineage(os.path.realpath(world_directory)) | _lineage(os.path.realpath(current))
+
+    # 名前を1つずつ下る
+    for name in names:
+        # 大文字小文字を区別しないファイルシステムでも、一覧にある書き方だけを認める
+        if name not in _names(current):
+            return None
+
+        current = os.path.join(current, name)
+
+        # ファイルは次元の途中にならない
+        if not is_directory(current):
+            return None
+
+        real = os.path.realpath(current)
+
+        # 列挙と同じく、上の階層を指すリンクは通らない
+        if _identity(real) in passed:
+            return None
+
+        passed |= _lineage(real)
+
+    return current
+
+
+def _collect_dimensions(directory: str, prefix: str, passed: FrozenSet[Hashable],
+                        found: List[str]) -> None:
+    """directoryの下をたどり、次元のパスをfoundへ足す
+
+    ``passed``は、ワールドのフォルダと、ここまでに通ってきたフォルダと、それらの上の階層を見分ける値
+    """
+    for name in _child_directories(directory):
+        # 次元の中身のフォルダへは降りない
+        if name in _DIMENSION_CONTENTS:
+            continue
+
+        child = os.path.join(directory, name)
+        real = os.path.realpath(child)
+
+        # 上の階層を指すリンクをたどると、終わらなくなるか、ワールドの外まで調べることになる
+        if _identity(real) in passed:
+            continue
+
+        relative = prefix + name
+
+        # 次元の中にさらに次元があることもあるので、下もたどる
+        if _holds_dimension(child):
+            found.append(relative)
+
+        _collect_dimensions(child, relative + "/", passed | _lineage(real), found)
 
 
 class WorldLayout:
@@ -78,8 +208,8 @@ class WorldLayout:
         if override is not None:
             if override < OLDEST_FORMAT_DATA_VERSION:
                 raise SpringNbtError.invalid_argument(
-                    "世代を選ぶDataVersionは%d以上でなければならない: %d"
-                    % (OLDEST_FORMAT_DATA_VERSION, override))
+                    "世代を選ぶDataVersionは%d以上でなければならない: %s"
+                    % (OLDEST_FORMAT_DATA_VERSION, describe(override)))
 
             return WorldLayout.for_data_version(override)
 
@@ -110,17 +240,37 @@ class WorldLayout:
 
                     return os.path.join(world_directory, relative)
 
-        return os.path.join(world_directory, "dimensions", namespace, path)
+        # IDの区切りは"/"なので、OSの区切りに直してつなげる
+        return os.path.join(world_directory, "dimensions", namespace, *path.split("/"))
 
     def has_dimension(self, world_directory: str, dimension_id: str) -> bool:
-        """次元が存在するか"""
-        directory = self.dimension_directory(world_directory, dimension_id)
+        """次元が存在するか
+        :meth:`dimension_ids`が返すIDだけを、存在するものとする
+        """
+        # L1の標準の次元は、専用の場所で判断する
+        if self.legacy and _is_l1_standard(dimension_id):
+            directory = self.dimension_directory(world_directory, dimension_id)
 
-        # L1のオーバーワールドはワールド直下なので、``region/``の有無で判断する
-        if self.legacy and dimension_id == _L1_STANDARD_DIMENSIONS[0][0]:
-            return os.path.isdir(os.path.join(directory, "region"))
+            # オーバーワールドはワールド直下なので、``region/``の有無で判断する
+            if dimension_id == _L1_STANDARD_DIMENSIONS[0][0]:
+                return is_directory(os.path.join(directory, "region"))
 
-        return os.path.isdir(directory)
+            return is_directory(directory)
+
+        colon = dimension_id.index(":")
+        namespace = dimension_id[:colon]
+        parts = dimension_id[colon + 1:].split("/")
+
+        # 名前空間に区切りがあるIDと、空の部分や"." ".."を含むIDは列挙で返らないので、フォルダを調べない
+        if "/" in namespace or any(part in ("", ".", "..") for part in [namespace, *parts]):
+            return False
+
+        # 次元の中身のフォルダは、次元のパスにならない
+        if any(part in _DIMENSION_CONTENTS for part in parts):
+            return False
+
+        directory = _walk_dimension(world_directory, [namespace, *parts])
+        return directory is not None and _holds_dimension(directory)
 
     def dimension_ids(self, world_directory: str) -> List[str]:
         """存在する次元のIDを返す
@@ -138,22 +288,30 @@ class WorldLayout:
         extra = []
         root = os.path.join(world_directory, "dimensions")
 
-        if os.path.isdir(root):
-            # dimensions/<名前空間>/<パス>/の2段を辿る
-            for namespace_name in os.listdir(root):
-                namespace_dir = os.path.join(root, namespace_name)
+        # dimensionsが無いワールドには、追加の次元が無い
+        if is_directory(root):
+            # ワールドのフォルダやその上を指すリンクもたどらないよう、ワールドの実体から比べる
+            above = _lineage(os.path.realpath(world_directory)) | _lineage(os.path.realpath(root))
 
-                # 名前空間はディレクトリだけ
-                if not os.path.isdir(namespace_dir):
+            # dimensions/<名前空間>/の下を、次元のパスの深さまでたどる
+            for namespace_name in _child_directories(root):
+                # 名前にコロンを含むと、次元のIDが別の名前空間として読まれるので数えない
+                if ":" in namespace_name:
                     continue
 
-                # 2段目が次元のパス
-                for path_name in os.listdir(namespace_dir):
-                    dimension_id = "%s:%s" % (namespace_name, path_name)
+                namespace_dir = os.path.join(root, namespace_name)
+                real = os.path.realpath(namespace_dir)
 
-                    # ディレクトリだけを次元として数える
-                    if not os.path.isdir(os.path.join(namespace_dir, path_name)):
-                        continue
+                # 名前空間のフォルダが上の階層を指すリンクなら、たどらない
+                if _identity(real) in above:
+                    continue
+
+                paths: List[str] = []
+                _collect_dimensions(namespace_dir, "", above | _lineage(real), paths)
+
+                # 見つけたパスに名前空間を付ける
+                for path_name in paths:
+                    dimension_id = "%s:%s" % (namespace_name, path_name)
 
                     # L1では標準の次元をdimensions/の下からは探さない
                     if self.legacy and _is_l1_standard(dimension_id):
@@ -175,8 +333,9 @@ class WorldLayout:
 
     def spawn_pos(self, data: NbtCompound) -> List[int]:
         """スポーン地点の``[x, y, z]``"""
-        # L1は3つの整数に分かれて入っている
-        if self.legacy:
+        # 1.21.8までは3つの整数に分かれて入っている
+        # 1.21.9からは``spawn``にまとまっているので、あればそちらを読む
+        if self.legacy and "spawn" not in data:
             return [data.get_int("SpawnX"), data.get_int("SpawnY"), data.get_int("SpawnZ")]
 
         return data.get_compound("spawn").get_int_array("pos")
@@ -186,10 +345,10 @@ class WorldLayout:
 
         :raises SpringNbtError: この世代の``level.dat``に無い場合（``UNSUPPORTED_FEATURE``）
         """
-        # L1にはスポーン地点の次元を持つキーが無い
-        if self.legacy:
+        # 1.21.8までのlevel.datには、スポーン地点の次元を持つキーが無い
+        if self.legacy and "spawn" not in data:
             raise SpringNbtError.unsupported_feature(
-                "26.1より前のlevel.datにはスポーン地点の次元が無い")
+                "Data.spawnの無いlevel.dat（1.21.8まで）には、スポーン地点の次元が無い")
 
         return data.get_compound("spawn").get_string("dimension")
 

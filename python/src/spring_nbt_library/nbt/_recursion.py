@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import sys
+import threading
 
 from ..errors import SpringNbtError
 
@@ -28,21 +29,57 @@ _FRAMES_PER_LEVEL = 6
 #: 再帰上限に上乗せする余白
 _RECURSION_MARGIN = 400
 
+#: setrecursionlimitに渡せる最大の値
+_LARGEST_LIMIT = 2 ** 31 - 1
+
+# 再帰上限はプロセス全体で1つなので、ライブラリ全体で利用数を数え、鍵をかけて変える
+_lock = threading.Lock()
+_users = 0
+_original_limit = 0
+_raised_limit = 0
+
 
 @contextlib.contextmanager
 def headroom(max_depth: int):
-    """仕様上の深さ上限まで再帰できるよう、一時的にPythonの再帰上限を引き上げる"""
-    required = (max_depth * _FRAMES_PER_LEVEL) + _RECURSION_MARGIN
-    previous = sys.getrecursionlimit()
+    """仕様上の深さ上限まで再帰できるよう、一時的にPythonの再帰上限を引き上げる
 
-    # 既に十分大きい場合は触らない
-    if required > previous:
-        sys.setrecursionlimit(required)
+    引き上げた上限は、ほかのスレッドも含めた最後の利用が終わったときに元へ戻す
+    """
+    global _users, _original_limit, _raised_limit
+
+    required = min((max_depth * _FRAMES_PER_LEVEL) + _RECURSION_MARGIN, _LARGEST_LIMIT)
+
+    with _lock:
+        # 最初の利用で、元の上限を覚えておく
+        if _users == 0:
+            _original_limit = sys.getrecursionlimit()
+            _raised_limit = 0
+
+        # 既に十分大きい場合は触らない
+        if required > sys.getrecursionlimit():
+            sys.setrecursionlimit(required)
+            _raised_limit = required
+
+        _users += 1
 
     try:
         yield
     finally:
-        sys.setrecursionlimit(previous)
+        with _lock:
+            _users -= 1
+
+            # 最後の利用が終わり、上限がライブラリの引き上げた値のままなら元へ戻す
+            if _users == 0 and sys.getrecursionlimit() == _raised_limit:
+                _restore_limit(_original_limit)
+
+
+def _restore_limit(limit: int) -> None:
+    """再帰上限を元の値へ戻す"""
+    try:
+        sys.setrecursionlimit(limit)
+    except RecursionError:
+        # 呼び出しの深さが元の上限を超えていると戻せないので、引き上げたままにする
+        pass
 
 
 @contextlib.contextmanager

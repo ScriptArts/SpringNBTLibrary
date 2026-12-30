@@ -11,17 +11,11 @@ public sealed class WorldOpenOptions
 
     /// <summary>読み書きで開くか
     /// 既定は読み取り専用</summary>
-    public bool Writable { get; set; }
-
-    /// <summary>
-    /// <c>session.lock</c>の確認を飛ばすか
-    /// </summary>
     /// <remarks>
-    /// Minecraftが起動中のワールドへ書き込むとデータがおかしくなる
-    /// 既定では書き込みモードで開くときに必ず確認する
-    /// これを立てるのは自己責任
+    /// Minecraftが起動中かは確かめない
+    /// 起動中のワールドへ書き込むとデータがおかしくなるので、Minecraftを終了してから開くこと
     /// </remarks>
-    public bool IgnoreSessionLock { get; set; }
+    public bool Writable { get; set; }
 
     /// <summary>チャンク読み込みのオプション</summary>
     public ChunkReadOptions ChunkRead { get; set; } = ChunkReadOptions.Default;
@@ -75,8 +69,8 @@ public sealed class MinecraftWorld : IDisposable
     /// ワールドを開く
     /// </summary>
     /// <exception cref="SpringNbtException">
-    /// ディレクトリや<c>level.dat</c>が無い場合、
-    /// または書き込みモードで<c>session.lock</c>を取得できない場合、
+    /// ディレクトリや<c>level.dat</c>が無い場合と、
+    /// <c>level.dat</c>が通常のファイルでない場合（<see cref="ErrorCode.Io"/>）、
     /// または<see cref="WorldOpenOptions.FormatDataVersion"/>が1519未満の場合
     /// </exception>
     public static MinecraftWorld Open(string directory, WorldOpenOptions? options = null)
@@ -101,46 +95,14 @@ public sealed class MinecraftWorld : IDisposable
 
         string levelPath = Path.Combine(directory, "level.dat");
 
-        if (!File.Exists(levelPath))
+        // FIFOなどは開くと止まるので、通常のファイルだけを読む
+        if (!WorldLayout.IsRegularFile(levelPath))
         {
             throw new SpringNbtException(ErrorCode.Io, $"level.dat が無い: {levelPath}");
         }
 
-        // 書き込むなら、Minecraftが起動中でないことを先に確かめる
-        if (effective.Writable && !effective.IgnoreSessionLock)
-        {
-            CheckSessionLock(directory);
-        }
-
         NamedTag level = NbtIo.ReadFile(levelPath);
         return new MinecraftWorld(directory, effective, level);
-    }
-
-    /// <summary>
-    /// <c>session.lock</c>を排他で開けるか確かめる
-    /// </summary>
-    private static void CheckSessionLock(string directory)
-    {
-        string lockPath = Path.Combine(directory, "session.lock");
-
-        if (!File.Exists(lockPath))
-        {
-            return;
-        }
-
-        try
-        {
-            using FileStream stream = new FileStream(
-                lockPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-        }
-        catch (IOException error)
-        {
-            throw new SpringNbtException(
-                ErrorCode.Io,
-                "session.lock を排他で開けない。Minecraft が起動中の可能性がある。"
-                    + "無視するなら WorldOpenOptions.IgnoreSessionLock を立てること",
-                error);
-        }
     }
 
     /// <summary>
@@ -154,9 +116,11 @@ public sealed class MinecraftWorld : IDisposable
     public NbtCompound? DataFile(string name)
     {
         EnsureOpen();
+        ArgumentNullException.ThrowIfNull(name);
         string path = layout.DataFilePath(Directory, name);
 
-        if (!File.Exists(path))
+        // 通常のファイルでなければ、無いものとする
+        if (!WorldLayout.IsRegularFile(path))
         {
             return null;
         }
@@ -189,7 +153,8 @@ public sealed class MinecraftWorld : IDisposable
 
         string normalized = NormalizeDimensionId(dimensionId);
 
-        if (dimensions.TryGetValue(normalized, out Dimension? cached))
+        // 閉じられた次元は使えないので、開き直す
+        if (dimensions.TryGetValue(normalized, out Dimension? cached) && !cached.IsClosed)
         {
             return cached;
         }
@@ -212,27 +177,35 @@ public sealed class MinecraftWorld : IDisposable
         EnsureOpen();
         string directory = layout.PlayerDirectory(Directory);
 
-        // プレイヤーのフォルダが無ければプレイヤーは1人もいない
-        if (!System.IO.Directory.Exists(directory))
-        {
-            yield break;
-        }
-
         List<string> found = new List<string>();
 
-        // <uuid>.datの名前部分がUUIDにあたる
-        foreach (string path in System.IO.Directory.EnumerateFiles(directory, "*.dat"))
+        // プレイヤーのフォルダが無ければプレイヤーは1人もいない
+        if (!WorldLayout.IsDirectory(directory))
         {
-            found.Add(Path.GetFileNameWithoutExtension(path));
+            return found;
+        }
+
+        try
+        {
+            // <uuid>.datの名前部分がUUIDにあたる
+            foreach (string path in System.IO.Directory.EnumerateFiles(directory))
+            {
+                string name = Path.GetFileName(path);
+
+                // 拡張子は小文字の.datだけを対象にする
+                if (name.EndsWith(".dat", StringComparison.Ordinal) && WorldLayout.IsRegularFile(path))
+                {
+                    found.Add(name.Substring(0, name.Length - 4));
+                }
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            throw new SpringNbtException(ErrorCode.Io, $"プレイヤーのフォルダを走査できない: {directory}", error);
         }
 
         found.Sort(StringComparer.Ordinal);
-
-        // 並べ替えたものを1件ずつ返す
-        foreach (string id in found)
-        {
-            yield return id;
-        }
+        return found;
     }
 
     /// <summary>プレイヤーデータを読む
@@ -244,7 +217,8 @@ public sealed class MinecraftWorld : IDisposable
 
         string path = Path.Combine(layout.PlayerDirectory(Directory), uuid + ".dat");
 
-        if (!File.Exists(path))
+        // 通常のファイルでなければ、無いものとする
+        if (!WorldLayout.IsRegularFile(path))
         {
             return null;
         }
@@ -256,9 +230,18 @@ public sealed class MinecraftWorld : IDisposable
     /// <c>level.dat</c>を書き戻す
     /// </summary>
     /// <remarks>
-    /// <c>level.dat</c>がおかしくなるとワールド全体が開けなくなるため、
-    /// 一時ファイルへ書いて内容をディスクへ確実に書き出してから、既存の<c>level.dat</c>を<c>level.dat_old</c>へ退避し、最後に置き換える
+    /// <para>
+    /// <c>level.dat</c>がおかしくなるとワールド全体が開けなくなるため、リージョンと同じく一時ファイルに書いてから置き換える
+    /// 既存の<c>level.dat</c>は<c>level.dat_old</c>へ退避し、<c>level.dat_old</c>、<c>level.dat</c>の順に置き換える
+    /// </para>
+    /// <para>
+    /// シンボリックリンクはリンク先を置き換え、権限と所有者は引き継ぐ
+    /// 書き込み禁止のファイルも置き換える
+    /// </para>
     /// </remarks>
+    /// <exception cref="SpringNbtException">
+    /// 書き込めない場合と、<c>level.dat</c>か<c>level.dat_old</c>がフォルダの場合（<see cref="ErrorCode.Io"/>）
+    /// </exception>
     public void SaveLevel()
     {
         EnsureOpen();
@@ -269,35 +252,43 @@ public sealed class MinecraftWorld : IDisposable
         }
 
         string path = Path.Combine(Directory, "level.dat");
-        string temporary = path + ".tmp";
-        string backup = path + "_old";
 
         try
         {
             byte[] encoded = NbtIo.WriteBytes(Level.ToNamedTag());
+            string target = RegionFiles.ResolveLink(path);
+            string backup = RegionFiles.ResolveLink(path + "_old");
 
-            // 一時ファイルへ書き、置き換える前に内容をディスクへ確実に書き出す
-            using (FileStream stream = new FileStream(temporary, FileMode.Create, FileAccess.Write))
+            // フォルダは置き換えられないので、何も変える前に調べる
+            if (System.IO.Directory.Exists(target) || System.IO.Directory.Exists(backup))
             {
-                stream.Write(encoded);
-                stream.Flush(flushToDisk: true);
+                throw new SpringNbtException(ErrorCode.Io, $"level.datかlevel.dat_oldがフォルダ: {path}");
             }
+
+            List<(string Path, byte[] Data)> writes = new List<(string, byte[])>();
 
             // 既存のlevel.datは、置き換える前にlevel.dat_oldへ退避する
-            if (File.Exists(path))
+            if (WorldLayout.IsRegularFile(target))
             {
-                File.Copy(path, backup, overwrite: true);
+                writes.Add((backup, File.ReadAllBytes(target)));
             }
 
-            File.Move(temporary, path, overwrite: true);
+            writes.Add((target, encoded));
+            // 新しく作るlevel.dat_oldは、level.datの権限と所有者を引き継ぐ
+            RegionFiles.Replace(writes, newFileModel: target);
         }
-        catch (IOException error)
+        // ファイルの大きさの上限を超えた書き込みは、ArgumentOutOfRangeExceptionになる
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentOutOfRangeException)
         {
             throw new SpringNbtException(ErrorCode.Io, $"level.dat を書けない: {path}", error);
         }
     }
 
     /// <summary>開いている次元をすべて閉じる</summary>
+    /// <remarks>
+    /// 1つ失敗しても残りをすべて閉じ、最初のエラーを返す
+    /// 失敗した場合はワールドを閉じた扱いにしないので、もう一度呼べばやり直せる
+    /// </remarks>
     public void Close()
     {
         if (closed)
@@ -305,12 +296,27 @@ public sealed class MinecraftWorld : IDisposable
             return;
         }
 
+        SpringNbtException? firstError = null;
+
         // 開いている次元をすべて閉じる
+        // 前の呼び出しで閉じ終わった次元のCloseは何もしない
         foreach (Dimension dimension in dimensions.Values)
         {
-            dimension.Close();
+            try
+            {
+                dimension.Close();
+            }
+            catch (SpringNbtException error)
+            {
+                // 残りを閉じてから、最初のエラーを知らせる
+                if (firstError is null)
+                {
+                    firstError = error;
+                }
+            }
         }
 
+        Anvil.RegionFolder.Rethrow(firstError);
         dimensions.Clear();
         closed = true;
     }
@@ -343,7 +349,6 @@ public sealed class MinecraftWorld : IDisposable
         return new WorldOpenOptions
         {
             Writable = source.Writable,
-            IgnoreSessionLock = source.IgnoreSessionLock,
             ChunkRead = new ChunkReadOptions
             {
                 OnVersionMismatch = read.OnVersionMismatch,
@@ -418,7 +423,7 @@ public sealed class LevelData
     /// <summary>
     /// スポーン地点の次元ID
     /// </summary>
-    /// <remarks>26.1より前の<c>level.dat</c>には無いので、<c>UnsupportedFeature</c>になる</remarks>
+    /// <remarks><c>Data.spawn</c>の無い<c>level.dat</c>（1.21.8まで）でだけ、<c>UnsupportedFeature</c>になる</remarks>
     public string SpawnDimension => Layout.SpawnDimension(Data);
 
     /// <summary>

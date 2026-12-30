@@ -10,10 +10,10 @@
 | コード | 意味 | 例 |
 |---|---|---|
 | `IO` | 入出力の失敗 | ファイルが無い、権限が無い |
-| `MALFORMED_DATA` | バイト列が仕様に反する | 未知のタグID、途中で入力が尽きた |
+| `MALFORMED_DATA` | バイト列が仕様に反する | 未知のタグID、途中で入力が尽きた、圧縮データのチェックサムが合わない |
 | `UNEXPECTED_TAG_TYPE` | 期待した型と違うタグを取り出した | `GetInt("x")`にStringが入っていた |
 | `UNSUPPORTED_FEATURE` | 仕様上は妥当だが本ビルドで扱えない | 圧縮ID=127のチャンクを`ReadChunk`で読んだ、圧縮ID=4（LZ4）を指定してチャンクを書こうとした、1.17までのチャンクで`GetBiome`を呼んだ |
-| `LIMIT_EXCEEDED` | 安全上限を超えた | ネスト深さ512超 |
+| `LIMIT_EXCEEDED` | 安全上限を超えた | ネスト深さ512超、展開後のサイズが上限超、リージョンのチャンク1つが展開後に1GiB超 |
 | `INVALID_ARGUMENT` | 呼び出し側の引数が不正 | 座標がチャンク範囲外、`i8`に300を渡した |
 | `UNSUPPORTED_DATA_VERSION` | 扱える形式より古いデータ | DataVersion 1519未満（1.13より前）のチャンクを既定設定で書き戻そうとした、そのチャンクのブロックを読もうとした |
 
@@ -36,7 +36,7 @@
 | `GetBiome` / `SetBiome` | バイオームを数値のIDで持つ1.17までのチャンク |
 | `GetBiomeId` / `SetBiomeId` | バイオームを名前で持つ1.18以降のチャンク |
 | `InvalidateLighting` | `isLightOn`を持たない1.17までのチャンク |
-| `LevelData.SpawnDimension` | 1.21.xまでの`level.dat` |
+| `LevelData.SpawnDimension` | `Data.spawn`を持たない1.21.8までの`level.dat` |
 
 1.13より前のチャンクは中身を解釈しないので、ブロックとバイオームを扱うメソッド、`MinSectionY`、`ClearHeightmaps`、`InvalidateLighting`が`UNSUPPORTED_DATA_VERSION`になります。
 
@@ -87,9 +87,13 @@ match read_file(path, &NbtReadOptions::default()) {
 
 | 項目 | 既定値 | 超過時 |
 |---|---|---|
-| ネスト深さ | 512 | `LIMIT_EXCEEDED` |
+| ネスト深さ（読み込みと書き出し） | 512 | `LIMIT_EXCEEDED` |
 | 配列・リストの要素数 | 制限なし（宣言長 > 残り入力長なら即エラー） | `MALFORMED_DATA` |
 | 展開後の総バイト数 | 制限なし（設定可） | `LIMIT_EXCEEDED` |
+| リージョンのチャンク1つを展開したバイト数 | 1GiB（変更できない） | `LIMIT_EXCEEDED` |
+
+展開後の総バイト数は展開しながら調べ、上限を超えた時点で打ち切ります。小さな入力が巨大に膨らむデータでも、全部を展開することはありません。
+この上限は圧縮データを展開するときだけ当てます。無圧縮の入力には当てません。
 
 ```csharp
 NbtReadOptions options = new NbtReadOptions
@@ -99,6 +103,8 @@ NbtReadOptions options = new NbtReadOptions
 };
 ```
 
+書き出しの深さは`NbtWriteOptions`の`MaxDepth`で変えます。
+
 ### 宣言長は確保前に検証する
 
 `TAG_Byte_Array`の長さに`0x7FFFFFFF`と書いてあっても、実際の残り入力がそれに足りなければ、確保する前にエラーにします。
@@ -106,15 +112,15 @@ NbtReadOptions options = new NbtReadOptions
 
 ---
 
-## 4. Rustのスタックに注意
+## 4. 深さの上限とスタック
 
-読み込み・書き出し・SNBTはいずれも再帰で実装しています。
-既定の深さ512はどの言語でも安全に扱えますが、Rustだけは事情があります。
+バイナリの読み込みと書き出し、SNBTの書き出しは再帰で実装しています。
+既定の深さ512はどの言語でも扱えます。
+Rustでは、512段を読むのにreleaseビルドで約0.5 MiB、debugビルドで約1 MiBのスタックを使います。
 
-debugビルドでは1段あたり約8 KBを使います（releaseでは約1 KB）。
-512段で4 MBになり、既定のスレッドスタックによっては足りません。
-
-深いデータを扱うなら、大きめのスタックを持つスレッドで走らせてください。
+`MaxDepth`を512より大きくすると、深いデータを読み書きしたときにスタックが尽きることがあります。
+C#とRustではプロセスが終わり、例外としては捕まえられません。
+大きくするなら、大きめのスタックを持つスレッドで動かしてください。次はRustの例です。
 
 ```rust
 std::thread::Builder::new()
@@ -125,6 +131,7 @@ std::thread::Builder::new()
 ```
 
 Pythonも既定の再帰上限（1000）では深さ512に届きませんが、ライブラリ側で一時的に引き上げているので、利用者の対応は不要です。
+引き上げた上限は、ライブラリの読み書きがすべて終わったときに元へ戻します。
 
 詳細は[spec/00 5.1](../spec/00-conventions.md#51-深さ上限と実行スタック)。
 

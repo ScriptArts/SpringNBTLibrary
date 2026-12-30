@@ -80,6 +80,7 @@ public readonly struct RegionPos : IEquatable<RegionPos>
     /// <c>r.X.Z.mca</c>形式のファイル名から座標を得る
     /// 解釈できなければnull
     /// </summary>
+    /// <remarks>読んだ座標から<see cref="FileName"/>で作り直した名前が、入力と同じものだけを受け付ける</remarks>
     public static RegionPos? FromFileName(string fileName)
     {
         ArgumentNullException.ThrowIfNull(fileName);
@@ -102,7 +103,15 @@ public readonly struct RegionPos : IEquatable<RegionPos>
             return null;
         }
 
-        return new RegionPos(x, z);
+        RegionPos position = new RegionPos(x, z);
+
+        // +1や007のような別の書き方は受け付けない
+        if (position.FileName != fileName)
+        {
+            return null;
+        }
+
+        return position;
     }
 
     /// <inheritdoc/>

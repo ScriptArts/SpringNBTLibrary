@@ -17,7 +17,9 @@ public static class Snbt
     private const string IndentUnit = "    ";
 
     /// <summary>SNBT文字列をタグへ変換する</summary>
-    /// <exception cref="SpringNbtException">構文が不正な場合</exception>
+    /// <exception cref="SpringNbtException">
+    /// 構文が不正な場合、ネストが512段を超える場合、またはMUTF-8で65535バイトを超える文字列がある場合
+    /// </exception>
     public static NbtTag Parse(string text)
     {
         ArgumentNullException.ThrowIfNull(text);
@@ -43,30 +45,39 @@ public static class Snbt
     }
 
     /// <summary>タグを1行のSNBTへ変換する</summary>
+    /// <exception cref="SpringNbtException">
+    /// ネストが512段を超える場合（<see cref="ErrorCode.LimitExceeded"/>）
+    /// </exception>
     public static string Write(NbtTag tag)
     {
         ArgumentNullException.ThrowIfNull(tag);
         StringBuilder builder = new StringBuilder();
-        WriteTag(builder, tag, -1);
+        WriteTag(builder, tag, -1, 1);
         return builder.ToString();
     }
 
     /// <summary>タグを整形したSNBTへ変換する
     /// インデントは空白4個</summary>
+    /// <exception cref="SpringNbtException">
+    /// ネストが512段を超える場合（<see cref="ErrorCode.LimitExceeded"/>）
+    /// </exception>
     public static string WritePretty(NbtTag tag)
     {
         ArgumentNullException.ThrowIfNull(tag);
         StringBuilder builder = new StringBuilder();
-        WriteTag(builder, tag, 0);
+        WriteTag(builder, tag, 0, 1);
         return builder.ToString();
     }
 
     /// <summary>
     /// タグを書き出す
     /// <paramref name="depth"/>が負なら1行、0以上なら整形して出力する
+    /// <paramref name="level"/>はルートを1とする入れ子の段数で、解析と同じ上限を当てる
     /// </summary>
-    private static void WriteTag(StringBuilder builder, NbtTag tag, int depth)
+    private static void WriteTag(StringBuilder builder, NbtTag tag, int depth, int level)
     {
+        SnbtParser.CheckDepth(level);
+
         switch (tag)
         {
             case NbtByte value:
@@ -100,17 +111,17 @@ public static class Snbt
                 WriteLongArray(builder, value);
                 break;
             case NbtList value:
-                WriteList(builder, value, depth);
+                WriteList(builder, value, depth, level);
                 break;
             case NbtCompound value:
-                WriteCompound(builder, value, depth);
+                WriteCompound(builder, value, depth, level);
                 break;
             default:
                 throw SpringNbtException.UnexpectedTagType($"SNBT へ書けないタグ: {tag.Type.AsString()}");
         }
     }
 
-    private static void WriteCompound(StringBuilder builder, NbtCompound compound, int depth)
+    private static void WriteCompound(StringBuilder builder, NbtCompound compound, int depth, int level)
     {
         // 空のcompoundは改行もインデントも入れず{}と書く
         if (compound.Count == 0)
@@ -142,14 +153,14 @@ public static class Snbt
                 builder.Append(' ');
             }
 
-            WriteTag(builder, entry.Value, NextDepth(depth));
+            WriteTag(builder, entry.Value, NextDepth(depth), level + 1);
         }
 
         AppendSeparator(builder, depth);
         builder.Append('}');
     }
 
-    private static void WriteList(StringBuilder builder, NbtList list, int depth)
+    private static void WriteList(StringBuilder builder, NbtList list, int depth, int level)
     {
         // 空のリストは改行もインデントも入れず[]と書く
         if (list.Count == 0)
@@ -172,7 +183,7 @@ public static class Snbt
 
             first = false;
             AppendSeparator(builder, NextDepth(depth));
-            WriteTag(builder, item, NextDepth(depth));
+            WriteTag(builder, item, NextDepth(depth), level + 1);
         }
 
         AppendSeparator(builder, depth);
